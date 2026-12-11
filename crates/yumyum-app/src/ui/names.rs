@@ -1,20 +1,37 @@
 pub fn summoner_spell_name(spell_id: u32) -> &'static str {
     match spell_id {
-        1 => "Cleanse",
-        3 => "Exhaust",
-        4 => "Flash",
-        6 => "Ghost",
-        7 => "Heal",
-        11 => "Smite",
-        12 => "Teleport",
-        13 => "Clarity",
-        14 => "Ignite",
-        21 => "Barrier",
+        1 | 71 => "Cleanse",
+        3 | 73 => "Exhaust",
+        4 | 74 | 2202 => "Flash",
+        6 | 76 => "Ghost",
+        7 | 77 => "Heal",
+        11 | 711 => "Smite",
+        12 | 712 => "Teleport",
+        13 | 713 => "Clarity",
+        14 | 714 => "Ignite",
+        21 | 721 => "Barrier",
         30 => "To the King",
         31 => "Poro Toss",
-        32 => "Mark",
-        39 => "Mark",
+        32 | 39 => "Mark",
+        2201 => "Flee",
         _ => "Spell",
+    }
+}
+
+pub fn summoner_spell_short(spell_id: u32) -> &'static str {
+    match spell_id {
+        1 | 71 => "Cl",
+        3 | 73 => "Ex",
+        4 | 74 | 2202 => "Fl",
+        6 | 76 => "Gh",
+        7 | 77 => "Hl",
+        11 | 711 => "Sm",
+        12 | 712 => "TP",
+        13 | 713 => "Mn",
+        14 | 714 => "Ig",
+        21 | 721 => "Br",
+        32 | 39 => "Mk",
+        _ => "Sp",
     }
 }
 

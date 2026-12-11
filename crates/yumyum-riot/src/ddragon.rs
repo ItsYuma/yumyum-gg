@@ -158,7 +158,12 @@ pub fn parse_champion_catalog_json(raw_json: &str) -> Result<ChampionCatalog> {
             .name
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| key.clone());
-        entries.push(ChampionInfo { id, key, name });
+        let info = champ.info.unwrap_or_default();
+        entries.push(
+            ChampionInfo::new(id, key, name)
+                .with_tags(champ.tags)
+                .with_info(info.attack, info.defense, info.magic, info.difficulty),
+        );
     }
     Ok(ChampionCatalog::from_entries(entries))
 }
@@ -210,6 +215,22 @@ struct RawChampion {
     id: Option<String>,
     key: Option<String>,
     name: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    info: Option<RawChampionInfo>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawChampionInfo {
+    #[serde(default)]
+    attack: u8,
+    #[serde(default)]
+    defense: u8,
+    #[serde(default)]
+    magic: u8,
+    #[serde(default)]
+    difficulty: u8,
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,7 +381,7 @@ mod tests {
     fn parses_champion_ids_names_and_keys() {
         let raw = r#"{
             "data": {
-                "Jinx": {"id": "Jinx", "key": "222", "name": "Jinx"},
+                "Jinx": {"id": "Jinx", "key": "222", "name": "Jinx", "tags": ["Marksman"], "info": {"attack": 9, "defense": 2, "magic": 3, "difficulty": 6}},
                 "MonkeyKing": {"id": "MonkeyKing", "key": "62", "name": "Wukong"}
             }
         }"#;
@@ -371,6 +392,13 @@ mod tests {
         assert_eq!(catalog.find_id_by_name("Wukong"), Some(62));
         assert_eq!(catalog.find_id_by_name("monkeyking"), Some(62));
         assert_eq!(catalog.by_id[&62].key, "MonkeyKing");
+        assert_eq!(catalog.by_id[&222].tags, vec!["Marksman".to_string()]);
+        assert_eq!(catalog.by_id[&222].attack, 9);
+        assert_eq!(catalog.by_id[&222].defense, 2);
+        assert_eq!(catalog.by_id[&222].magic, 3);
+        assert_eq!(catalog.by_id[&222].difficulty, 6);
+        assert!(catalog.by_id[&62].tags.is_empty());
+        assert_eq!(catalog.find_id_loose("Kai'Sa"), None);
     }
 
     #[test]

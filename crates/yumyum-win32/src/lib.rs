@@ -4,10 +4,12 @@
 //! hotkeys via `windows-sys` only. Non-Windows targets compile the same API
 //! as no-ops so the crate stays portable.
 
+mod dialog;
 mod hotkeys;
 mod league_window;
 mod overlay;
 
+pub use dialog::show_error_dialog;
 pub use hotkeys::{HotkeyHandle, spawn_hotkey_listener};
 pub use league_window::{TrackerHandle, find_league_game_window, spawn_league_window_tracker};
 pub use overlay::{apply_click_through_overlay_styles, set_overlay_rect, set_overlay_visible};

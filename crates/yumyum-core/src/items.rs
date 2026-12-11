@@ -129,6 +129,55 @@ pub struct ChampionInfo {
     pub id: u32,
     pub key: String,
     pub name: String,
+    /// Data Dragon tags such as Fighter, Tank, Mage, Assassin, Marksman, and Support.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Data Dragon `info.attack` on a 0–10 scale.
+    #[serde(default)]
+    pub attack: u8,
+    /// Data Dragon `info.defense` on a 0–10 scale.
+    #[serde(default)]
+    pub defense: u8,
+    /// Data Dragon `info.magic` on a 0–10 scale.
+    #[serde(default)]
+    pub magic: u8,
+    /// Data Dragon `info.difficulty` on a 0–10 scale.
+    #[serde(default)]
+    pub difficulty: u8,
+}
+
+impl ChampionInfo {
+    pub fn new(id: u32, key: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            key: key.into(),
+            name: name.into(),
+            tags: Vec::new(),
+            attack: 0,
+            defense: 0,
+            magic: 0,
+            difficulty: 0,
+        }
+    }
+
+    pub fn with_tags(mut self, tags: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tags = tags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_info(mut self, attack: u8, defense: u8, magic: u8, difficulty: u8) -> Self {
+        self.attack = attack;
+        self.defense = defense;
+        self.magic = magic;
+        self.difficulty = difficulty;
+        self
+    }
+}
+
+impl Default for ChampionInfo {
+    fn default() -> Self {
+        Self::new(0, "", "")
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -157,8 +206,82 @@ impl ChampionCatalog {
             .unwrap_or("Unknown")
     }
 
+    pub fn key(&self, id: u32) -> Option<&str> {
+        self.by_id.get(&id).map(|c| c.key.as_str())
+    }
+
     pub fn find_id_by_name(&self, raw: &str) -> Option<u32> {
         let needle = raw.trim().to_ascii_lowercase();
         self.id_by_name.get(&needle).copied()
+    }
+
+    /// Name or key lookup that ignores spaces, apostrophes, and punctuation.
+    pub fn find_id_loose(&self, raw: &str) -> Option<u32> {
+        if let Some(id) = self.find_id_by_name(raw) {
+            return Some(id);
+        }
+        let needle = normalize_champion_token(raw);
+        if needle.is_empty() {
+            return None;
+        }
+        self.by_id
+            .values()
+            .find(|champion| {
+                normalize_champion_token(&champion.name) == needle
+                    || normalize_champion_token(&champion.key) == needle
+            })
+            .map(|champion| champion.id)
+    }
+
+    pub fn find_key_by_name(&self, raw: &str) -> Option<&str> {
+        let id = self.find_id_by_name(raw)?;
+        self.key(id)
+    }
+}
+
+fn normalize_champion_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_champion_keys_by_id_and_name() {
+        let catalog = ChampionCatalog::from_entries(vec![
+            ChampionInfo::new(62, "MonkeyKing", "Wukong"),
+            ChampionInfo::new(103, "Ahri", "Ahri"),
+        ]);
+
+        assert_eq!(catalog.key(62), Some("MonkeyKing"));
+        assert_eq!(catalog.key(103), Some("Ahri"));
+        assert_eq!(catalog.key(9999), None);
+
+        assert_eq!(catalog.find_key_by_name("Wukong"), Some("MonkeyKing"));
+        assert_eq!(catalog.find_key_by_name("monkeyking"), Some("MonkeyKing"));
+        assert_eq!(catalog.find_key_by_name("  ahri "), Some("Ahri"));
+        assert_eq!(catalog.find_key_by_name("Missing"), None);
+        assert_eq!(catalog.find_id_loose("Kai'Sa"), None);
+        assert_eq!(catalog.find_id_loose("wukong"), Some(62));
+    }
+
+    #[test]
+    fn champion_info_defaults_and_serde_stay_compatible() {
+        let bare = ChampionInfo::new(103, "Ahri", "Ahri")
+            .with_tags(["Mage"])
+            .with_info(3, 4, 8, 5);
+        let json = serde_json::to_string(&bare).unwrap();
+        let decoded: ChampionInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.tags, vec!["Mage"]);
+        assert_eq!(decoded.magic, 8);
+
+        let legacy: ChampionInfo =
+            serde_json::from_str(r#"{"id":1,"key":"Annie","name":"Annie"}"#).unwrap();
+        assert!(legacy.tags.is_empty());
+        assert_eq!(legacy.attack, 0);
     }
 }

@@ -366,7 +366,7 @@ fn build_detail(
     let Some(detail) = &model.detail else {
         return card()
             .child(muted(
-                "Pick a champion and role. Recommended, AP, Tank, AD, and the other U.GG styles show up as tabs with win rate and match count.",
+                "Pick a champion and role. The recommended OP.GG build shows up with win rate and match count.",
             ))
             .into_any_element();
     };

@@ -150,7 +150,7 @@ impl ProfileProvider for RiotApiProvider {
     async fn fetch_profile(&self, riot_id: &RiotId, game: GameId) -> Result<PlayerProfile> {
         if self.api_key.trim().is_empty() {
             anyhow::bail!(
-                "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or U.GG Public."
+                "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or OP.GG."
             );
         }
         let account_url = Self::account_url(riot_id.region, &riot_id.game_name, &riot_id.tag_line);
@@ -266,7 +266,7 @@ impl ProfileProvider for RiotApiProvider {
     async fn fetch_live_scouting(&self, riot_id: &RiotId) -> Result<Option<LiveGameScouting>> {
         if self.api_key.trim().is_empty() {
             anyhow::bail!(
-                "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or U.GG Public."
+                "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or OP.GG."
             );
         }
         let account = self
@@ -302,7 +302,7 @@ impl ProfileProvider for RiotApiProvider {
     async fn search_suggestions(&self, query: &str, region: Region) -> Result<Vec<RiotId>> {
         if self.api_key.trim().is_empty() {
             anyhow::bail!(
-                "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or U.GG Public."
+                "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or OP.GG."
             );
         }
         let Some(riot_id) = RiotId::parse(query, region) else {
@@ -426,12 +426,27 @@ pub(crate) fn parse_lol_match(
         catalog.name(champion_id),
     )
     .to_string();
-    let items = (0..7)
+    let items = (0..6)
         .filter_map(|slot| {
             let id = json_u32(player.get(&format!("item{slot}")));
             if id == 0 { None } else { Some(id) }
         })
         .collect();
+    let trinket_id = json_u32(player.get("item6"));
+    let summoner_spells = [
+        json_u32(player.get("summoner1Id")),
+        json_u32(player.get("summoner2Id")),
+    ];
+    let keystone_id = {
+        let perk = json_u32(player.pointer("/perks/styles/0/selections/0/perk"));
+        if perk != 0 {
+            perk
+        } else {
+            json_u32(player.pointer("/perks/styles/0/style"))
+        }
+    };
+    let sub_style_id = json_u32(player.pointer("/perks/styles/1/style"));
+    let max_multikill = json_u32(player.get("largestMultiKill"));
     let roster = participants
         .iter()
         .map(|participant| {
@@ -479,6 +494,21 @@ pub(crate) fn parse_lol_match(
         duration_secs: duration,
         creation_epoch_ms: normalize_epoch_ms(json_i64(info.get("gameCreation"))),
         items,
+        trinket_id,
+        summoner_spells,
+        keystone_id,
+        sub_style_id,
+        max_multikill,
+        version: {
+            let gv = json_str(info.get("gameVersion"));
+            let mut parts = gv.split('.');
+            match (parts.next(), parts.next()) {
+                (Some(maj), Some(min)) if !maj.is_empty() && !min.is_empty() => {
+                    format!("{maj}_{min}")
+                }
+                _ => String::new(),
+            }
+        },
         lp_delta: None,
         carry_score: None,
         participants: roster,
@@ -538,6 +568,12 @@ pub(crate) fn parse_tft_match(body: &Value, puuid: &str, _region: Region) -> Opt
         duration_secs: duration,
         creation_epoch_ms: normalize_epoch_ms(json_i64(info.get("game_datetime"))),
         items: Vec::new(),
+        trinket_id: 0,
+        summoner_spells: [0, 0],
+        keystone_id: 0,
+        sub_style_id: 0,
+        max_multikill: 0,
+        version: String::new(),
         lp_delta: None,
         carry_score: None,
         participants: Vec::new(),
@@ -652,6 +688,12 @@ mod tests {
     #[test]
     fn parses_lol_match_league_entry_and_spectator() {
         let catalog = ChampionCatalog::default();
+        let perks = serde_json::json!({
+            "styles": [
+                { "style": 8200, "selections": [{ "perk": 8230 }] },
+                { "style": 8400, "selections": [] }
+            ]
+        });
         let body = serde_json::json!({
             "metadata": { "matchId": "KR_8421752997" },
             "info": {
@@ -681,6 +723,11 @@ mod tests {
                         "item0": 3152,
                         "item1": 0,
                         "item2": 2055,
+                        "item6": 3364,
+                        "summoner1Id": 12,
+                        "summoner2Id": 4,
+                        "largestMultiKill": 3,
+                        "perks": perks,
                         "challenges": { "killParticipation": 0.45 }
                     },
                     {
@@ -707,6 +754,11 @@ mod tests {
         assert_eq!(summary.cs, 123);
         assert_eq!(summary.jungle_cs, 4);
         assert_eq!(summary.items, vec![3152, 2055]);
+        assert_eq!(summary.trinket_id, 3364);
+        assert_eq!(summary.summoner_spells, [12, 4]);
+        assert_eq!(summary.keystone_id, 8230);
+        assert_eq!(summary.sub_style_id, 8400);
+        assert_eq!(summary.max_multikill, 3);
         assert!((summary.kill_participation - 45.0).abs() < 0.01);
         assert_eq!(summary.participants.len(), 2);
         assert_eq!(summary.creation_epoch_ms, 1792168583474);

@@ -6,6 +6,43 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+/// One champ-select seat. `champion_id` is a lock; `pick_intent` is a hover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChampSelectSeat {
+    pub cell_id: i64,
+    pub champion_id: u32,
+    pub pick_intent: u32,
+    pub locked: bool,
+    pub is_local: bool,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChampSelectActionKind {
+    Pick,
+    Ban,
+}
+
+/// The local player's current champ-select action, when one is in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChampSelectAction {
+    pub id: i64,
+    pub kind: ChampSelectActionKind,
+    pub champion_id: u32,
+    pub in_progress: bool,
+    pub completed: bool,
+}
+
+/// LCU `timer` snapshot. `epoch_ms` is `internalNowInEpochMs` from that payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChampSelectTimer {
+    pub phase: String,
+    pub adjusted_time_left_ms: u64,
+    pub total_time_ms: u64,
+    pub epoch_ms: u64,
+}
+
 /// Champ-select summary emitted from LCU WebSocket events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChampSelectState {
@@ -16,6 +53,44 @@ pub struct ChampSelectState {
     pub ally_champions: Vec<u32>,
     pub enemy_champions: Vec<u32>,
     pub ally_names: Vec<String>,
+    #[serde(default)]
+    pub local_cell: Option<i64>,
+    #[serde(default)]
+    pub local_action: Option<ChampSelectAction>,
+    #[serde(default)]
+    pub allies: Vec<ChampSelectSeat>,
+    #[serde(default)]
+    pub enemies: Vec<ChampSelectSeat>,
+    #[serde(default)]
+    pub ally_bans: Vec<u32>,
+    #[serde(default)]
+    pub enemy_bans: Vec<u32>,
+    #[serde(default)]
+    pub bench: Vec<u32>,
+    #[serde(default)]
+    pub timer: Option<ChampSelectTimer>,
+}
+
+impl Default for ChampSelectState {
+    fn default() -> Self {
+        Self {
+            queue: QueueType::RankedSolo,
+            local_champion_id: None,
+            local_role: Role::Mid,
+            opponent_champion_id: None,
+            ally_champions: Vec::new(),
+            enemy_champions: Vec::new(),
+            ally_names: Vec::new(),
+            local_cell: None,
+            local_action: None,
+            allies: Vec::new(),
+            enemies: Vec::new(),
+            ally_bans: Vec::new(),
+            enemy_bans: Vec::new(),
+            bench: Vec::new(),
+            timer: None,
+        }
+    }
 }
 
 /// Detected local Riot summoner from LCU.

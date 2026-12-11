@@ -1,7 +1,7 @@
-use gpui::{AnyElement, Context, div, prelude::*, px};
+use gpui::{AnyElement, Context, CursorStyle, div, prelude::*, px};
 use yumyum_core::{
-    GoldDiffSnapshot, LiveGameScouting, LiveScoutingPlayer, RankedEntry, Role,
-    compute_head_to_head_score, tier_elo_score,
+    GoldDiffSnapshot, LiveGameScouting, LivePlayer, LiveScoutingPlayer, RankedEntry, Role,
+    compute_head_to_head_score, strip_riot_tag, tier_elo_score,
 };
 
 use crate::theme;
@@ -18,6 +18,11 @@ pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> Any
             loading: state.scouting_loading,
             error: state.scouting_error.clone(),
             gold: state.gold_diff.clone(),
+            players: state
+                .live_state
+                .as_ref()
+                .map(|live| live.players.clone())
+                .unwrap_or_default(),
             scouting: state.live_scouting.clone(),
             preview: state.preview_overlay_mode,
         }
@@ -30,7 +35,7 @@ pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> Any
         .gap(px(12.))
         .child(header(&model, cx))
         .child(match model.gold.clone() {
-            Some(snapshot) => gold_panel(snapshot, cx),
+            Some(snapshot) => gold_panel(snapshot, &model.players, cx),
             None => card()
                 .child(section_label("TEAM GOLD"))
                 .child(muted(
@@ -38,7 +43,7 @@ pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> Any
                 ))
                 .into_any_element(),
         })
-        .child(scouting_panel(&model))
+        .child(scouting_panel(&model, cx))
         .into_any_element()
 }
 
@@ -48,6 +53,7 @@ struct LiveModel {
     loading: bool,
     error: Option<String>,
     gold: Option<GoldDiffSnapshot>,
+    players: Vec<LivePlayer>,
     scouting: Option<LiveGameScouting>,
     preview: bool,
 }
@@ -84,7 +90,11 @@ fn header(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement {
         .into_any_element()
 }
 
-fn gold_panel(snapshot: GoldDiffSnapshot, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn gold_panel(
+    snapshot: GoldDiffSnapshot,
+    players: &[LivePlayer],
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
     let personal = format!(
         "You  ·  Lv {}  ·  {} GPM  ·  {} CS/m  ·  {} KP  ·  {} vis/m",
         snapshot.local_level,
@@ -149,12 +159,15 @@ fn gold_panel(snapshot: GoldDiffSnapshot, cx: &mut Context<MainWindowView>) -> A
                         .text_color(theme::text_muted())
                         .child(t(lane.role.short_label())),
                 )
-                .child(div().flex_1().child(t(format!(
-                    "{} {}  {}",
-                    lane.order_champion,
-                    format_gold(lane.order_gold),
-                    if local { "· you" } else { "" }
-                ))))
+                .child(lane_identity(
+                    ("lane-order", index),
+                    &lane.order_player,
+                    &lane.order_champion,
+                    lane.order_gold,
+                    local,
+                    riot_raw_for_label(players, &lane.order_player),
+                    cx,
+                ))
                 .child(
                     div()
                         .w(px(72.))
@@ -162,11 +175,15 @@ fn gold_panel(snapshot: GoldDiffSnapshot, cx: &mut Context<MainWindowView>) -> A
                         .text_color(theme::signed_delta_color(lane.ally_diff))
                         .child(t(format_signed(lane.ally_diff))),
                 )
-                .child(div().flex_1().child(t(format!(
-                    "{} {}",
-                    lane.chaos_champion,
-                    format_gold(lane.chaos_gold)
-                ))))
+                .child(lane_identity(
+                    ("lane-chaos", index),
+                    &lane.chaos_player,
+                    &lane.chaos_champion,
+                    lane.chaos_gold,
+                    false,
+                    riot_raw_for_label(players, &lane.chaos_player),
+                    cx,
+                ))
                 .child(pill_button(
                     ("swap-lane", index),
                     "Swap Lane",
@@ -180,7 +197,7 @@ fn gold_panel(snapshot: GoldDiffSnapshot, cx: &mut Context<MainWindowView>) -> A
         .into_any_element()
 }
 
-fn scouting_panel(model: &LiveModel) -> AnyElement {
+fn scouting_panel(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     card()
         .flex()
         .flex_col()
@@ -199,7 +216,7 @@ fn scouting_panel(model: &LiveModel) -> AnyElement {
                 "Not in a live game. Connect to League, start a match, then Fetch Live Scouting. Rank, champion W/L, main vs off-role, tags, and head-to-head lane advantage show up here.",
             )
         } else if let Some(scouting) = &model.scouting {
-            roster(scouting)
+            roster(scouting, cx)
         } else {
             muted(if model.loading {
                 "Fetching scouting..."
@@ -210,7 +227,7 @@ fn scouting_panel(model: &LiveModel) -> AnyElement {
         .into_any_element()
 }
 
-fn roster(scouting: &LiveGameScouting) -> AnyElement {
+fn roster(scouting: &LiveGameScouting, cx: &mut Context<MainWindowView>) -> AnyElement {
     let pairs = pair_roles(&scouting.team_order, &scouting.team_chaos);
     div()
         .flex()
@@ -229,29 +246,40 @@ fn roster(scouting: &LiveGameScouting) -> AnyElement {
                     scouting.game_length_secs % 60
                 ))),
         )
-        .children(pairs.into_iter().map(|(order, chaos)| {
-            let (badge, color) = match (order, chaos) {
-                (Some(order), Some(chaos)) => head_to_head_badge(order, chaos),
-                _ => ("Open lane".to_string(), theme::text_muted()),
-            };
-            div()
-                .flex()
-                .gap(px(8.))
-                .items_start()
-                .child(player_cell(order, true))
-                .child(
+        .child(muted("Click a player to open their profile dashboard."))
+        .children(
+            pairs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (order, chaos))| {
+                    let (badge, color) = match (order, chaos) {
+                        (Some(order), Some(chaos)) => head_to_head_badge(order, chaos),
+                        _ => ("Open lane".to_string(), theme::text_muted()),
+                    };
                     div()
-                        .w(px(110.))
-                        .text_xs()
-                        .text_color(color)
-                        .child(t(badge)),
-                )
-                .child(player_cell(chaos, false))
-        }))
+                        .flex()
+                        .gap(px(8.))
+                        .items_start()
+                        .child(player_cell(index * 2, order, true, cx))
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .text_xs()
+                                .text_color(color)
+                                .child(t(badge)),
+                        )
+                        .child(player_cell(index * 2 + 1, chaos, false, cx))
+                }),
+        )
         .into_any_element()
 }
 
-fn player_cell(player: Option<&LiveScoutingPlayer>, order: bool) -> AnyElement {
+fn player_cell(
+    slot: usize,
+    player: Option<&LiveScoutingPlayer>,
+    order: bool,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
     let Some(player) = player else {
         return div().flex_1().child(muted("—")).into_any_element();
     };
@@ -261,60 +289,129 @@ fn player_cell(player: Option<&LiveScoutingPlayer>, order: bool) -> AnyElement {
     } else {
         100.0 * player.champ_wins as f32 / games as f32
     };
-    div()
+    let clickable = !player.is_anonymous
+        && !player.riot_id.game_name.is_empty()
+        && !player.riot_id.tag_line.is_empty();
+    let rows = vec![
+        div()
+            .text_sm()
+            .text_color(if order {
+                theme::blue_order()
+            } else {
+                theme::red_chaos()
+            })
+            .child(t(format!(
+                "{}  {}",
+                player.champion_name,
+                player.role.short_label()
+            )))
+            .into_any_element(),
+        div()
+            .text_xs()
+            .text_color(theme::text_muted())
+            .child(t(format!(
+                "{}  ·  {}  ·  {}W {}L",
+                player.riot_id.display(),
+                rank_line(player.rank.as_ref()),
+                player.champ_wins,
+                player.champ_losses
+            )))
+            .into_any_element(),
+        div()
+            .text_xs()
+            .text_color(theme::winrate_color(wr))
+            .child(t(format!(
+                "{}  ·  {}",
+                format_percent(wr),
+                if player.on_role { "Main" } else { "Off-Role" }
+            )))
+            .into_any_element(),
+        div()
+            .flex()
+            .gap(px(4.))
+            .flex_wrap()
+            .children(player.tags.iter().map(|tag| {
+                div()
+                    .text_xs()
+                    .text_color(sentiment_color(&tag.sentiment))
+                    .child(t(tag.label.clone()))
+            }))
+            .into_any_element(),
+    ];
+    let cell = div()
         .flex_1()
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(
-            div()
-                .text_sm()
-                .text_color(if order {
-                    theme::blue_order()
-                } else {
-                    theme::red_chaos()
-                })
-                .child(t(format!(
-                    "{}  {}",
-                    player.champion_name,
-                    player.role.short_label()
-                ))),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .child(t(format!(
-                    "{}  ·  {}  ·  {}W {}L",
-                    player.riot_id.display(),
-                    rank_line(player.rank.as_ref()),
-                    player.champ_wins,
-                    player.champ_losses
-                ))),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::winrate_color(wr))
-                .child(t(format!(
-                    "{}  ·  {}",
-                    format_percent(wr),
-                    if player.on_role { "Main" } else { "Off-Role" }
-                ))),
-        )
-        .child(
-            div()
-                .flex()
-                .gap(px(4.))
-                .flex_wrap()
-                .children(player.tags.iter().map(|tag| {
-                    div()
-                        .text_xs()
-                        .text_color(sentiment_color(&tag.sentiment))
-                        .child(t(tag.label.clone()))
-                })),
-        )
-        .into_any_element()
+        .px(px(6.))
+        .py(px(4.))
+        .rounded(px(8.));
+    if clickable {
+        let name = player.riot_id.game_name.clone();
+        let tag = player.riot_id.tag_line.clone();
+        let region = player.riot_id.region;
+        cell.id(("scout-player", slot))
+            .cursor(CursorStyle::PointingHand)
+            .hover(|style| style.bg(theme::elevated()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let name = name.clone();
+                let tag = tag.clone();
+                this.state.update(cx, |state, cx| {
+                    state.open_participant_profile(name, tag, region, cx);
+                });
+            }))
+            .children(rows)
+            .into_any_element()
+    } else {
+        cell.children(rows).into_any_element()
+    }
+}
+
+fn lane_identity(
+    id: (&'static str, usize),
+    player: &str,
+    champion: &str,
+    gold: u32,
+    you: bool,
+    riot_raw: Option<String>,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let line = format!(
+        "{player} · {champion} {}{}",
+        format_gold(gold),
+        if you { " · you" } else { "" }
+    );
+    let mut node = div().flex_1().min_w(px(0.)).text_sm().id(id);
+    if let Some(riot_raw) = riot_raw {
+        node = node
+            .cursor(CursorStyle::PointingHand)
+            .rounded(px(6.))
+            .px(px(4.))
+            .hover(|style| style.bg(theme::canvas()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let riot_raw = riot_raw.clone();
+                this.state
+                    .update(cx, |state, cx| state.open_live_player(&riot_raw, cx));
+            }));
+    }
+    node.child(t(line)).into_any_element()
+}
+
+fn riot_raw_for_label(players: &[LivePlayer], label: &str) -> Option<String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    players.iter().find_map(|player| {
+        let matches = player.display_name.eq_ignore_ascii_case(label)
+            || player.riot_id.eq_ignore_ascii_case(label)
+            || strip_riot_tag(&player.riot_id).eq_ignore_ascii_case(label);
+        if matches && player.riot_id.contains('#') {
+            Some(player.riot_id.clone())
+        } else {
+            None
+        }
+    })
 }
 
 fn rank_line(rank: Option<&RankedEntry>) -> String {

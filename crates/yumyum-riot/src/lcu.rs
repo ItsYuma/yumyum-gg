@@ -2,7 +2,8 @@
 //!
 //! Credentials come from the Riot lockfile, `RiotClientInstalls.json`, or the newest
 //! `LeagueClientUx` log. Writes are allowlisted: item sets, one rune page, and the
-//! current champ-select summoner spells. The websocket accepts `127.0.0.1` only.
+//! current champ-select summoner spells, hover or lock on the local action, and
+//! an ARAM bench swap. The websocket accepts `127.0.0.1` only.
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
@@ -26,7 +27,8 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
 };
 use yumyum_core::{
-    AppRuntimeEvent, ChampSelectState, ChampionBuild, GameId, GameflowPhase, ItemOption,
+    AppRuntimeEvent, ChampSelectAction, ChampSelectActionKind, ChampSelectSeat, ChampSelectState,
+    ChampSelectTimer, ChampionBuild, GameId, GameflowPhase, ItemOption, LocalMasteryEntry,
     LocalSummoner, QueueType, Region, RiotId, Role, order_summoner_spells,
     summoner_spell_unlock_level,
 };
@@ -450,6 +452,48 @@ impl LcuClient {
         Ok(true)
     }
 
+    /// Champions the local player can pick: owned, rented, or free this queue.
+    pub async fn fetch_owned_champion_ids(&self) -> Result<Vec<u32>> {
+        let body = self
+            .get_text("/lol-champ-select/v1/all-grid-champions")
+            .await?;
+        let value: Value = serde_json::from_str(&body).context("champion grid")?;
+        Ok(parse_owned_champion_ids(&value))
+    }
+
+    /// `GET /lol-champion-mastery/v1/local-player/champion-mastery`.
+    pub async fn fetch_local_champion_mastery(&self) -> Result<Vec<LocalMasteryEntry>> {
+        let body = self
+            .get_text("/lol-champion-mastery/v1/local-player/champion-mastery")
+            .await?;
+        let value: Value = serde_json::from_str(&body).context("champion mastery")?;
+        Ok(parse_local_mastery(&value))
+    }
+
+    /// Hover (`completed: false`) or lock (`completed: true`) the local action.
+    pub async fn hover_or_lock_action(
+        &self,
+        action_id: i64,
+        champion_id: u32,
+        lock: bool,
+    ) -> Result<()> {
+        let path = format!("/lol-champ-select/v1/session/actions/{action_id}");
+        let body = json!({ "championId": champion_id, "completed": lock }).to_string();
+        self.exchange(reqwest::Method::PATCH, &path, Some(body))
+            .await?
+            .into_success_text(&path)?;
+        Ok(())
+    }
+
+    /// `POST /lol-champ-select/v1/session/bench/swap/{championId}` for ARAM.
+    pub async fn swap_bench_champion(&self, champion_id: u32) -> Result<()> {
+        let path = format!("/lol-champ-select/v1/session/bench/swap/{champion_id}");
+        self.exchange(reqwest::Method::POST, &path, Some("{}".to_string()))
+            .await?
+            .into_success_text(&path)?;
+        Ok(())
+    }
+
     async fn champ_state_from_session(
         &self,
         session: &Value,
@@ -687,6 +731,11 @@ fn assemble_champ_select(
         .map(Role::from_riot_str)
         .unwrap_or(Role::None);
     let local_champion_id = local_member.and_then(|member| member_champion(session, member));
+    let my_cells = my_team
+        .iter()
+        .filter_map(|member| member.get("cellId").and_then(value_i64))
+        .collect::<std::collections::HashSet<_>>();
+    let (ally_bans, enemy_bans) = bans_of(session, &my_cells);
     let opponent_champion_id = if is_lane(local_role) {
         their_team.iter().find_map(|member| {
             let role = member
@@ -711,7 +760,277 @@ fn assemble_champ_select(
         ally_champions: champions_of(session, my_team),
         enemy_champions: champions_of(session, their_team),
         ally_names: ally_names(my_team, names),
+        local_cell,
+        local_action: local_action_of(session, local_cell),
+        allies: seats_of(session, my_team, local_cell),
+        enemies: seats_of(session, their_team, local_cell),
+        ally_bans,
+        enemy_bans,
+        bench: bench_of(session),
+        timer: timer_of(session),
     })
+}
+
+fn seats_of(session: &Value, team: &[Value], local_cell: Option<i64>) -> Vec<ChampSelectSeat> {
+    team.iter()
+        .map(|member| {
+            let cell_id = member.get("cellId").and_then(value_i64).unwrap_or(-1);
+            let locked_id = nonzero_champ(member.get("championId")).unwrap_or(0);
+            let pick_intent = nonzero_champ(member.get("championPickIntent"))
+                .or_else(|| {
+                    if locked_id == 0 {
+                        hovered_champion(session, cell_id)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let role = member
+                .get("assignedPosition")
+                .and_then(Value::as_str)
+                .map(Role::from_riot_str)
+                .unwrap_or(Role::None);
+            ChampSelectSeat {
+                cell_id,
+                champion_id: locked_id,
+                pick_intent,
+                locked: locked_id != 0,
+                is_local: local_cell == Some(cell_id),
+                role,
+            }
+        })
+        .collect()
+}
+
+fn bans_of(session: &Value, my_cells: &std::collections::HashSet<i64>) -> (Vec<u32>, Vec<u32>) {
+    let mut ally = Vec::new();
+    let mut enemy = Vec::new();
+    let mut saw_completed = false;
+    if let Some(groups) = session.get("actions").and_then(Value::as_array) {
+        for group in groups {
+            let Some(actions) = group.as_array() else {
+                continue;
+            };
+            for action in actions {
+                let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+                if !kind.eq_ignore_ascii_case("ban") {
+                    continue;
+                }
+                if !action
+                    .get("completed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                saw_completed = true;
+                let id = action.get("championId").and_then(value_u32).unwrap_or(0);
+                let ally_action = action
+                    .get("isAllyAction")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| {
+                        action
+                            .get("actorCellId")
+                            .and_then(value_i64)
+                            .is_some_and(|cell| my_cells.contains(&cell))
+                    });
+                if ally_action {
+                    ally.push(id);
+                } else {
+                    enemy.push(id);
+                }
+            }
+        }
+    }
+    let listed_ally = champ_id_list(session.pointer("/bans/myTeamBans"));
+    let listed_enemy = champ_id_list(session.pointer("/bans/theirTeamBans"));
+    if !saw_completed {
+        return (listed_ally, listed_enemy);
+    }
+    (
+        pad_ban_slots(ally, listed_ally),
+        pad_ban_slots(enemy, listed_enemy),
+    )
+}
+
+fn pad_ban_slots(mut from_actions: Vec<u32>, from_array: Vec<u32>) -> Vec<u32> {
+    if from_array.len() > from_actions.len() {
+        from_actions.extend_from_slice(&from_array[from_actions.len()..]);
+    }
+    from_actions
+}
+
+fn champ_id_list(value: Option<&Value>) -> Vec<u32> {
+    let Some(rows) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .map(|item| {
+            if item.is_object() {
+                item.get("championId").and_then(value_u32).unwrap_or(0)
+            } else {
+                value_u32(item).unwrap_or(0)
+            }
+        })
+        .collect()
+}
+
+fn local_action_of(session: &Value, local_cell: Option<i64>) -> Option<ChampSelectAction> {
+    let cell = local_cell?;
+    let planning = session
+        .pointer("/timer/phase")
+        .and_then(Value::as_str)
+        .is_some_and(|phase| phase.eq_ignore_ascii_case("PLANNING"));
+    let groups = session.get("actions")?.as_array()?;
+    let mut planning_pick = None;
+    let mut in_progress = None;
+    for group in groups {
+        let Some(actions) = group.as_array() else {
+            continue;
+        };
+        for action in actions {
+            let actor = action
+                .get("actorCellId")
+                .or_else(|| action.get("cellId"))
+                .and_then(value_i64);
+            if actor != Some(cell) {
+                continue;
+            }
+            let Some(parsed) = parse_select_action(action) else {
+                continue;
+            };
+            if planning && parsed.kind == ChampSelectActionKind::Pick && !parsed.completed {
+                planning_pick = Some(parsed.clone());
+            }
+            if parsed.in_progress && !parsed.completed {
+                in_progress = Some(parsed);
+            }
+        }
+    }
+    if planning {
+        planning_pick.or(in_progress)
+    } else {
+        in_progress
+    }
+}
+
+fn parse_select_action(action: &Value) -> Option<ChampSelectAction> {
+    let kind_raw = action.get("type").and_then(Value::as_str)?;
+    let kind = if kind_raw.eq_ignore_ascii_case("ban") {
+        ChampSelectActionKind::Ban
+    } else if kind_raw.eq_ignore_ascii_case("pick") {
+        ChampSelectActionKind::Pick
+    } else {
+        return None;
+    };
+    Some(ChampSelectAction {
+        id: action.get("id").and_then(value_i64).unwrap_or(0),
+        kind,
+        champion_id: action.get("championId").and_then(value_u32).unwrap_or(0),
+        in_progress: action
+            .get("isInProgress")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        completed: action
+            .get("completed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn timer_of(session: &Value) -> Option<ChampSelectTimer> {
+    let timer = session.get("timer")?;
+    if !timer.is_object() {
+        return None;
+    }
+    let phase = timer
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if phase.is_empty() && timer.get("adjustedTimeLeftInPhase").is_none() {
+        return None;
+    }
+    Some(ChampSelectTimer {
+        phase,
+        adjusted_time_left_ms: timer
+            .get("adjustedTimeLeftInPhase")
+            .and_then(value_u64)
+            .unwrap_or(0),
+        total_time_ms: timer
+            .get("totalTimeInPhase")
+            .and_then(value_u64)
+            .unwrap_or(0),
+        epoch_ms: timer
+            .get("internalNowInEpochMs")
+            .and_then(value_u64)
+            .unwrap_or(0),
+    })
+}
+
+fn bench_of(session: &Value) -> Vec<u32> {
+    let Some(rows) = session.get("benchChampions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|item| {
+            if item.is_object() {
+                nonzero_champ(item.get("championId"))
+            } else {
+                nonzero_champ(Some(item))
+            }
+        })
+        .collect()
+}
+
+fn parse_owned_champion_ids(value: &Value) -> Vec<u32> {
+    let Some(rows) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for row in rows {
+        let id = row
+            .get("championId")
+            .or_else(|| row.get("id"))
+            .and_then(value_u32)
+            .unwrap_or(0);
+        if id == 0 {
+            continue;
+        }
+        let playable = row.get("owned").and_then(Value::as_bool).unwrap_or(false)
+            || row.get("rented").and_then(Value::as_bool).unwrap_or(false)
+            || row
+                .get("freeToPlay")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || row
+                .get("freeToPlayForQueue")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if playable {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn parse_local_mastery(value: &Value) -> Vec<LocalMasteryEntry> {
+    let Some(rows) = value.as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let champion_id = row.get("championId").and_then(value_u32).unwrap_or(0);
+            if champion_id == 0 {
+                return None;
+            }
+            Some(LocalMasteryEntry {
+                champion_id,
+                level: row.get("championLevel").and_then(value_u32).unwrap_or(0),
+                points: row.get("championPoints").and_then(value_u64).unwrap_or(0),
+            })
+        })
+        .collect()
 }
 
 fn member_champion(session: &Value, member: &Value) -> Option<u32> {
@@ -1191,7 +1510,7 @@ impl Default for WsState {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ChampSig {
     local_champion_id: Option<u32>,
     local_role: Role,
@@ -1199,10 +1518,26 @@ struct ChampSig {
     ally_champions: Vec<u32>,
     enemy_champions: Vec<u32>,
     queue: QueueType,
+    local_cell: Option<i64>,
+    ally_bans: Vec<u32>,
+    enemy_bans: Vec<u32>,
+    bench: Vec<u32>,
+    seats: Vec<(i64, u32, u32, bool, bool)>,
+    local_action: Option<(i64, u8, u32, bool, bool)>,
 }
 
 impl ChampSig {
     fn from_state(state: &ChampSelectState) -> Self {
+        let mut seats = Vec::new();
+        for seat in state.allies.iter().chain(state.enemies.iter()) {
+            seats.push((
+                seat.cell_id,
+                seat.champion_id,
+                seat.pick_intent,
+                seat.locked,
+                seat.is_local,
+            ));
+        }
         Self {
             local_champion_id: state.local_champion_id,
             local_role: state.local_role,
@@ -1210,6 +1545,24 @@ impl ChampSig {
             ally_champions: state.ally_champions.clone(),
             enemy_champions: state.enemy_champions.clone(),
             queue: state.queue,
+            local_cell: state.local_cell,
+            ally_bans: state.ally_bans.clone(),
+            enemy_bans: state.enemy_bans.clone(),
+            bench: state.bench.clone(),
+            seats,
+            local_action: state.local_action.as_ref().map(|action| {
+                let kind = match action.kind {
+                    ChampSelectActionKind::Pick => 0,
+                    ChampSelectActionKind::Ban => 1,
+                };
+                (
+                    action.id,
+                    kind,
+                    action.champion_id,
+                    action.in_progress,
+                    action.completed,
+                )
+            }),
         }
     }
 }
@@ -1805,6 +2158,95 @@ mod tests {
         assert_eq!(state.local_role, Role::Mid);
         assert_eq!(state.opponent_champion_id, Some(238));
         assert_eq!(state.ally_names, vec!["Mid#EUW"]);
+        assert!(!state.allies[0].locked);
+        assert_eq!(state.allies[0].pick_intent, 103);
+        assert_eq!(state.local_cell, Some(0));
+    }
+
+    #[test]
+    fn assembles_bans_hover_lock_bench_and_timer() {
+        let session = json!({
+            "localPlayerCellId": 1,
+            "timer": {
+                "phase": "BAN_PICK",
+                "adjustedTimeLeftInPhase": 18000,
+                "totalTimeInPhase": 30000,
+                "internalNowInEpochMs": 1_700_000_000_000u64
+            },
+            "bans": {
+                "myTeamBans": [17, 0, 0, 0, 0],
+                "theirTeamBans": [35, 0]
+            },
+            "benchChampions": [{"championId": 99}, 63, {"championId": 0}],
+            "myTeam": [
+                {"cellId": 0, "championId": 103, "championPickIntent": 0, "assignedPosition": "top"},
+                {"cellId": 1, "championId": 0, "championPickIntent": 222, "assignedPosition": "bottom"}
+            ],
+            "theirTeam": [
+                {"cellId": 5, "championId": 0, "assignedPosition": "bottom"}
+            ],
+            "actions": [
+                [
+                    {"id": 10, "actorCellId": 0, "championId": 17, "type": "ban", "completed": true, "isInProgress": false, "isAllyAction": true},
+                    {"id": 11, "actorCellId": 5, "championId": 35, "type": "ban", "completed": true, "isInProgress": false, "isAllyAction": false}
+                ],
+                [
+                    {"id": 20, "actorCellId": 1, "championId": 222, "type": "pick", "completed": false, "isInProgress": true},
+                    {"id": 21, "actorCellId": 5, "championId": 51, "type": "pick", "completed": false, "isInProgress": true}
+                ]
+            ]
+        });
+        let state = assemble_champ_select(&session, QueueType::RankedSolo, &[]).unwrap();
+        assert_eq!(state.local_cell, Some(1));
+        assert_eq!(state.local_champion_id, Some(222));
+        assert_eq!(state.local_role, Role::Adc);
+        assert!(!state.allies[1].locked);
+        assert_eq!(state.allies[1].pick_intent, 222);
+        assert!(state.allies[1].is_local);
+        assert!(state.allies[0].locked);
+        assert_eq!(state.allies[0].champion_id, 103);
+        assert_eq!(state.ally_bans[0], 17);
+        assert_eq!(state.enemy_bans[0], 35);
+        assert!(state.ally_bans.len() >= 5);
+        assert_eq!(state.bench, vec![99, 63]);
+        let action = state.local_action.clone().unwrap();
+        assert_eq!(action.id, 20);
+        assert_eq!(action.kind, ChampSelectActionKind::Pick);
+        assert!(action.in_progress);
+        assert!(!action.completed);
+        assert_eq!(state.timer.as_ref().unwrap().phase, "BAN_PICK");
+        assert_eq!(state.timer.as_ref().unwrap().adjusted_time_left_ms, 18000);
+        assert_eq!(state.enemies[0].pick_intent, 51);
+
+        let mut banned = state.clone();
+        let before = super::ChampSig::from_state(&state);
+        banned.ally_bans.push(1);
+        assert_ne!(before, super::ChampSig::from_state(&banned));
+        banned.ally_bans.pop();
+        banned.local_action.as_mut().unwrap().champion_id = 51;
+        assert_ne!(before, super::ChampSig::from_state(&banned));
+    }
+
+    #[test]
+    fn parses_owned_grid_and_local_mastery() {
+        let grid = json!([
+            {"championId": 103, "owned": true},
+            {"id": 222, "freeToPlay": true},
+            {"championId": 238, "owned": false, "rented": false, "freeToPlay": false, "freeToPlayForQueue": false},
+            {"championId": 412, "freeToPlayForQueue": true},
+            {"championId": 0, "owned": true}
+        ]);
+        assert_eq!(parse_owned_champion_ids(&grid), vec![103, 222, 412]);
+        let mastery = json!([
+            {"championId": 103, "championLevel": 7, "championPoints": 250000},
+            {"championId": 0, "championLevel": 1, "championPoints": 10},
+            {"championId": 222, "championLevel": 5, "championPoints": 80000}
+        ]);
+        let rows = parse_local_mastery(&mastery);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].level, 7);
+        assert_eq!(rows[0].points, 250000);
+        assert_eq!(rows[1].champion_id, 222);
     }
 
     #[test]

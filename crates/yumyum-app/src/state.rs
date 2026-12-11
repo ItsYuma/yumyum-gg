@@ -5,21 +5,26 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use gpui::Context;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::runtime::Handle;
 use tokio::sync::{RwLock, mpsc, watch};
 use yumyum_core::{
-    AppConfig, AppHotkey, AppRuntimeEvent, BuildProgress, BuildProvider, ChampionBuild,
-    ChampionCatalog, ChampionPoolEntry, DataSourceMode, GameId, GameflowPhase, GoldDiffSnapshot,
+    AppConfig, AppHotkey, AppRuntimeEvent, BuildProgress, BuildProvider, ChampSelectState,
+    ChampionBuild, ChampionCatalog, ChampionMatchupIntel, ChampionPoolEntry, DataSourceMode,
+    DraftMetaTable, DraftQuestion, GameId, GameflowPhase, GoldDiffPoint, GoldDiffSnapshot,
     ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect, LiveGameScouting, LiveGameState,
-    LiveItem, LivePlayer, LocalSummoner, LpSnapshot, MatchParticipant, MatchSummary,
-    OverlayDisplayMode, PlayerProfile, PlayerTag, ProfileProvider, QueueType, RankedEntry, Region,
-    RiotId, Role, TagSentiment, TeamSide, ThemeId, compute_build_progress, compute_gold_diff,
-    strip_riot_tag,
+    LiveItem, LivePlayer, LocalMasteryEntry, LocalSummoner, LpSnapshot, MatchDetail,
+    MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode, PlayerProfile,
+    PlayerTag, ProfileProvider, QueueType, RankedEntry, Region, RiotId, Role, TagSentiment,
+    TeamObjectives, TeamSide, ThemeId, apply_sandbox_bench_swap, apply_sandbox_champion,
+    compute_build_progress, compute_cs_per_min, compute_gold_diff, draft_stage, next_lane,
+    sample_draft_state, strip_riot_tag,
 };
 use yumyum_providers::HybridProvider;
 use yumyum_riot::LcuClient;
 use yumyum_storage::Storage;
 
+use crate::icons::{IconKey, IconStore, resolve_champion_key};
 use crate::update::{self, UpdateOffer, UpdatePhase};
 
 const POPULAR_CHAMPIONS: &[&str] = &[
@@ -30,9 +35,75 @@ const POPULAR_CHAMPIONS: &[&str] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AppTab {
     Profile,
+    Draft,
     LiveGame,
     Builds,
     Settings,
+}
+
+/// Live scoreboard slice for the profile currently open as a dashboard.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProfileLiveScore {
+    pub level: u32,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub creep_score: u32,
+    pub cs_per_min: f32,
+    pub is_dead: bool,
+    pub current_gold: Option<u32>,
+    pub gold_per_min: Option<f32>,
+    pub kill_participation: Option<f32>,
+    pub vision_per_min: Option<f32>,
+    pub items: Vec<String>,
+}
+
+/// In-progress match context shown on a profile dashboard.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProfileLiveSeat {
+    pub champion: String,
+    pub role: String,
+    pub team: &'static str,
+    pub queue: String,
+    pub clock: String,
+    pub is_local: bool,
+    pub score: Option<ProfileLiveScore>,
+    pub rank: Option<String>,
+    pub champion_record: Option<String>,
+    pub on_role: Option<bool>,
+    pub tags: Vec<String>,
+}
+
+/// Client session plus the live seat for one Riot ID.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProfileDashboard {
+    pub show_client: bool,
+    pub connected: bool,
+    pub phase: GameflowPhase,
+    pub preview: bool,
+    pub client_champion: Option<String>,
+    pub client_role: Option<String>,
+    pub seat: Option<ProfileLiveSeat>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ExpandedMatchTab {
+    #[default]
+    PostGame,
+    Build,
+    Graphs,
+}
+
+impl ExpandedMatchTab {
+    pub const ALL: &'static [Self] = &[Self::PostGame, Self::Build, Self::Graphs];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PostGame => "Post-Game",
+            Self::Build => "Build & Runes",
+            Self::Graphs => "Gold & Stats",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -130,6 +201,10 @@ pub(crate) enum AppEvent {
         request: u64,
         result: std::result::Result<ProfileBundle, String>,
     },
+    MatchDetailReady {
+        match_id: String,
+        result: std::result::Result<MatchDetail, String>,
+    },
     ScoutingReady {
         request: u64,
         result: std::result::Result<Option<LiveGameScouting>, String>,
@@ -138,8 +213,24 @@ pub(crate) enum AppEvent {
         request: u64,
         result: std::result::Result<Vec<ChampionBuild>, String>,
     },
+    DraftMetaReady {
+        request: u64,
+        result: std::result::Result<DraftMetaTable, String>,
+    },
+    DraftMatchupReady {
+        champion_id: u32,
+        role: Role,
+        result: std::result::Result<ChampionMatchupIntel, String>,
+    },
+    DraftRosterReady {
+        request: u64,
+        owned: std::result::Result<Vec<u32>, String>,
+        mastery: std::result::Result<Vec<LocalMasteryEntry>, String>,
+    },
+    DraftActionReady(String),
     ImportReady(ImportOutcome),
     CatalogReady(String),
+    IconsReady,
     UpdateChecked {
         request: u64,
         result: std::result::Result<UpdateOffer, String>,
@@ -173,6 +264,7 @@ pub(crate) struct AppDeps {
     pub lane_swaps: Arc<RwLock<Vec<(usize, usize)>>>,
     pub config_tx: watch::Sender<AppConfig>,
     pub ui_tx: mpsc::Sender<AppEvent>,
+    pub icons: IconStore,
     pub config: AppConfig,
     pub patch: String,
 }
@@ -181,6 +273,7 @@ pub(crate) struct AppState {
     pub config: AppConfig,
     pub storage: Storage,
     pub provider: Arc<HybridProvider>,
+    pub icons: IconStore,
     pub lcu_slot: Arc<RwLock<Option<LcuClient>>>,
     pub item_catalog: Arc<RwLock<ItemCatalog>>,
     pub champ_catalog: Arc<StdRwLock<ChampionCatalog>>,
@@ -197,8 +290,25 @@ pub(crate) struct AppState {
     pub lcu_connected: bool,
     pub gameflow_phase: GameflowPhase,
     pub current_queue: QueueType,
-    pub champ_select: Option<yumyum_core::ChampSelectState>,
+    pub champ_select: Option<ChampSelectState>,
     pub ddragon_patch: String,
+    pub draft_meta: Option<DraftMetaTable>,
+    pub draft_meta_loading: bool,
+    pub draft_meta_error: Option<String>,
+    pub draft_matchups: FxHashMap<(u32, Role), ChampionMatchupIntel>,
+    pub owned_champions: Option<FxHashSet<u32>>,
+    pub local_mastery: Vec<LocalMasteryEntry>,
+    pub pre_draft_tab: Option<AppTab>,
+    pub last_draft_snapshot: Option<ChampSelectState>,
+    pub draft_sandbox: bool,
+    pub sandbox_state: ChampSelectState,
+    pub draft_question: Option<DraftQuestion>,
+    pub draft_off_meta: bool,
+    pub draft_pool_only: bool,
+    pub draft_search: String,
+    pub draft_role_override: Option<Role>,
+    pub enemy_lane_overrides: FxHashMap<u32, Role>,
+    pub draft_status: Option<String>,
 
     pub current_profile: Option<PlayerProfile>,
     pub profile_loading: bool,
@@ -208,6 +318,12 @@ pub(crate) struct AppState {
     pub search_text: String,
     pub search_region: Region,
     pub profile_queue_filter: ProfileQueueFilter,
+    pub profile_champion_filter: Option<u32>,
+    pub expanded_match_id: Option<String>,
+    pub expanded_match_tab: ExpandedMatchTab,
+    pub match_details: FxHashMap<String, MatchDetail>,
+    pub match_detail_loading: Option<String>,
+    pub match_detail_error: Option<String>,
     pub last_lp_delta: Option<i32>,
 
     pub live_state: Option<LiveGameState>,
@@ -249,6 +365,12 @@ pub(crate) struct AppState {
     build_request: u64,
     last_auto_import_key: Option<String>,
     using_preview_samples: bool,
+    draft_meta_request: u64,
+    draft_roster_request: u64,
+    draft_meta_attempted: bool,
+    draft_roster_attempted: bool,
+    draft_matchup_inflight: FxHashSet<(u32, Role)>,
+    draft_matchup_failed: FxHashSet<(u32, Role)>,
 }
 
 impl AppState {
@@ -263,6 +385,7 @@ impl AppState {
             lane_swaps,
             config_tx,
             ui_tx,
+            icons,
             config,
             patch,
         } = deps;
@@ -282,6 +405,7 @@ impl AppState {
             config,
             storage,
             provider,
+            icons,
             lcu_slot,
             item_catalog,
             champ_catalog,
@@ -298,6 +422,23 @@ impl AppState {
             current_queue: QueueType::RankedSolo,
             champ_select: None,
             ddragon_patch: patch,
+            draft_meta: None,
+            draft_meta_loading: false,
+            draft_meta_error: None,
+            draft_matchups: FxHashMap::default(),
+            owned_champions: None,
+            local_mastery: Vec::new(),
+            pre_draft_tab: None,
+            last_draft_snapshot: None,
+            draft_sandbox: false,
+            sandbox_state: ChampSelectState::default(),
+            draft_question: None,
+            draft_off_meta: false,
+            draft_pool_only: false,
+            draft_search: String::new(),
+            draft_role_override: None,
+            enemy_lane_overrides: FxHashMap::default(),
+            draft_status: None,
             current_profile: None,
             profile_loading: false,
             profile_error: None,
@@ -306,6 +447,12 @@ impl AppState {
             search_text,
             search_region,
             profile_queue_filter: ProfileQueueFilter::All,
+            profile_champion_filter: None,
+            expanded_match_id: None,
+            expanded_match_tab: ExpandedMatchTab::PostGame,
+            match_details: FxHashMap::default(),
+            match_detail_loading: None,
+            match_detail_error: None,
             last_lp_delta: None,
             live_state: None,
             gold_diff: None,
@@ -342,6 +489,12 @@ impl AppState {
             build_request: 0,
             last_auto_import_key: None,
             using_preview_samples: false,
+            draft_meta_request: 0,
+            draft_roster_request: 0,
+            draft_meta_attempted: false,
+            draft_roster_attempted: false,
+            draft_matchup_inflight: FxHashSet::default(),
+            draft_matchup_failed: FxHashSet::default(),
         };
         state.refresh_overlay_flags();
         state
@@ -352,10 +505,29 @@ impl AppState {
         let change = match event {
             AppEvent::Runtime(event) => self.apply_runtime(event),
             AppEvent::ProfileReady { request, result } => self.apply_profile(request, result),
+            AppEvent::MatchDetailReady { match_id, result } => {
+                self.apply_match_detail(match_id, result)
+            }
             AppEvent::ScoutingReady { request, result } => self.apply_scouting(request, result),
             AppEvent::BuildsReady { request, result } => self.apply_builds(request, result),
+            AppEvent::DraftMetaReady { request, result } => self.apply_draft_meta(request, result),
+            AppEvent::DraftMatchupReady {
+                champion_id,
+                role,
+                result,
+            } => self.apply_draft_matchup(champion_id, role, result),
+            AppEvent::DraftRosterReady {
+                request,
+                owned,
+                mastery,
+            } => self.apply_draft_roster(request, owned, mastery),
+            AppEvent::DraftActionReady(message) => {
+                self.draft_status = Some(message);
+                Change::Desktop
+            }
             AppEvent::ImportReady(outcome) => self.apply_import(outcome),
             AppEvent::CatalogReady(patch) => self.apply_catalog(patch),
+            AppEvent::IconsReady => Change::Desktop,
             AppEvent::UpdateChecked { request, result } => {
                 self.apply_update_checked(request, result)
             }
@@ -405,11 +577,18 @@ impl AppState {
     }
 
     pub fn set_tab(&mut self, tab: AppTab, cx: &mut Context<Self>) {
-        if self.active_tab == tab {
+        let changed = self.active_tab != tab;
+        self.active_tab = tab;
+        if tab == AppTab::Draft {
+            self.queue_draft_meta(false);
+            self.queue_relevant_matchups();
+            self.prefetch_draft_icons();
+            self.finish(Change::Desktop, cx);
             return;
         }
-        self.active_tab = tab;
-        self.finish(Change::Desktop, cx);
+        if changed {
+            self.finish(Change::Desktop, cx);
+        }
     }
 
     pub fn set_profile_queue_filter(&mut self, filter: ProfileQueueFilter, cx: &mut Context<Self>) {
@@ -437,8 +616,19 @@ impl AppState {
         self.profile_loading = false;
         self.profile_error = None;
         self.profile_queue_filter = ProfileQueueFilter::All;
-        self.current_profile = Some(demo_profile(&riot_id));
+        self.profile_champion_filter = None;
+        self.expanded_match_id = None;
+        self.expanded_match_tab = ExpandedMatchTab::PostGame;
+        self.match_detail_loading = None;
+        self.match_detail_error = None;
+        let profile = demo_profile(&riot_id);
+        self.match_details = demo_match_details(&riot_id, &profile.recent_matches);
+        self.current_profile = Some(profile);
         self.lp_history = demo_lp_history(&riot_id);
+        self.prefetch_profile_icons();
+        for detail in self.match_details.values() {
+            self.prefetch_match_detail_icons(detail);
+        }
         self.finish(Change::Desktop, cx);
     }
 
@@ -451,6 +641,11 @@ impl AppState {
         self.current_profile = None;
         self.lp_history.clear();
         self.profile_error = None;
+        self.profile_champion_filter = None;
+        self.expanded_match_id = None;
+        self.match_details.clear();
+        self.match_detail_loading = None;
+        self.match_detail_error = None;
         self.recent_searches = self
             .storage
             .get_recent_searches(game, 8)
@@ -513,16 +708,206 @@ impl AppState {
             self.finish(Change::Desktop, cx);
             return;
         };
+        self.provider.invalidate_profile(&riot_id, self.active_game);
         self.queue_profile_fetch(riot_id);
         self.finish(Change::Desktop, cx);
     }
 
     pub fn open_recent(&mut self, riot_id: RiotId, cx: &mut Context<Self>) {
+        self.open_profile_dashboard(riot_id, cx);
+    }
+
+    /// Opens one summoner as the profile dashboard. A different Riot ID drops the
+    /// previous profile so the loading state belongs to the player just chosen.
+    pub fn open_profile_dashboard(&mut self, riot_id: RiotId, cx: &mut Context<Self>) {
+        let same = self
+            .current_profile
+            .as_ref()
+            .is_some_and(|profile| riot_ids_match(&profile.riot_id, &riot_id));
         self.search_text = riot_id.display();
         self.search_region = riot_id.region;
         self.active_tab = AppTab::Profile;
+        if same {
+            self.profile_error = None;
+            self.finish(Change::Desktop, cx);
+            return;
+        }
+        self.current_profile = None;
+        self.lp_history.clear();
+        self.profile_queue_filter = ProfileQueueFilter::All;
+        self.profile_champion_filter = None;
+        self.expanded_match_id = None;
+        self.match_details.clear();
+        self.match_detail_loading = None;
+        self.match_detail_error = None;
         self.queue_profile_fetch(riot_id);
         self.finish(Change::Desktop, cx);
+    }
+
+    /// Profile nav and the client pill: the logged-in summoner, or the local
+    /// player in the current live game when the client has not identified itself.
+    pub fn open_client_profile(&mut self, cx: &mut Context<Self>) {
+        if let Some(riot_id) = self.client_riot_id() {
+            self.open_profile_dashboard(riot_id, cx);
+            return;
+        }
+        self.active_tab = AppTab::Profile;
+        self.profile_error =
+            Some("Connect the League client, or start a live game, to open that profile.".into());
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn open_live_player(&mut self, riot_raw: &str, cx: &mut Context<Self>) {
+        let region = self
+            .local_summoner
+            .as_ref()
+            .map(|summoner| summoner.riot_id.region)
+            .unwrap_or(self.search_region);
+        let Some(riot_id) = RiotId::parse(riot_raw, region) else {
+            return;
+        };
+        self.open_profile_dashboard(riot_id, cx);
+    }
+
+    pub(crate) fn client_riot_id(&self) -> Option<RiotId> {
+        if let Some(summoner) = &self.local_summoner {
+            return Some(summoner.riot_id.clone());
+        }
+        let live = self.live_state.as_ref()?;
+        RiotId::parse(&live.active_player_riot_id, self.search_region)
+    }
+
+    pub(crate) fn profile_dashboard(&self, profile: &RiotId) -> ProfileDashboard {
+        let show_client = self
+            .client_riot_id()
+            .is_some_and(|riot_id| riot_ids_match(&riot_id, profile));
+        let mut seat = self.live_state.as_ref().and_then(|live| {
+            live_seat_for_profile(profile, live, self.gold_diff.as_ref(), |item_id| {
+                self.item_label(item_id)
+            })
+        });
+        if let Some(scouting) = &self.live_scouting
+            && let Some(scout) = scouting_seat_for_profile(profile, scouting, false)
+        {
+            match seat.as_mut() {
+                Some(existing) => merge_scout_into(existing, scout),
+                None => seat = Some(scout),
+            }
+        }
+        if let Some(existing) = seat.as_mut() {
+            if self.using_preview_samples {
+                existing.is_local = false;
+            } else if self.local_summoner.is_some() {
+                existing.is_local = show_client;
+            } else if show_client {
+                existing.is_local = true;
+            }
+        }
+        let (client_champion, client_role) = self.champ_select_summary();
+        ProfileDashboard {
+            show_client,
+            connected: self.lcu_connected,
+            phase: self.gameflow_phase,
+            preview: self.using_preview_samples,
+            client_champion,
+            client_role,
+            seat,
+        }
+    }
+
+    fn champ_select_summary(&self) -> (Option<String>, Option<String>) {
+        let Some(select) = self.champ_select.as_ref() else {
+            return (None, None);
+        };
+        let champion = select.local_champion_id.and_then(|id| {
+            let name = self.champion_name(id);
+            if name.is_empty() || name == "Unknown" {
+                None
+            } else {
+                Some(name)
+            }
+        });
+        let role = match select.local_role {
+            Role::Top | Role::Jungle | Role::Mid | Role::Adc | Role::Support => {
+                Some(select.local_role.short_label().to_string())
+            }
+            Role::None | Role::All => None,
+        };
+        (champion, role)
+    }
+
+    pub fn toggle_profile_champion_filter(&mut self, champion_id: u32, cx: &mut Context<Self>) {
+        if self.profile_champion_filter == Some(champion_id) {
+            self.profile_champion_filter = None;
+        } else {
+            self.profile_champion_filter = Some(champion_id);
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn clear_profile_champion_filter(&mut self, cx: &mut Context<Self>) {
+        if self.profile_champion_filter.is_some() {
+            self.profile_champion_filter = None;
+            self.finish(Change::Desktop, cx);
+        }
+    }
+
+    pub fn toggle_expanded_match(&mut self, match_id: String, cx: &mut Context<Self>) {
+        if self.expanded_match_id.as_deref() == Some(match_id.as_str()) {
+            self.expanded_match_id = None;
+            self.match_detail_error = None;
+        } else {
+            self.expanded_match_id = Some(match_id.clone());
+            self.expanded_match_tab = ExpandedMatchTab::PostGame;
+            self.match_detail_error = None;
+            if let Some(detail) = self.match_details.get(&match_id).cloned() {
+                self.prefetch_match_detail_icons(&detail);
+            } else if let Some(profile) = self.current_profile.as_ref() {
+                let riot_id = profile.riot_id.clone();
+                let version = profile
+                    .recent_matches
+                    .iter()
+                    .find(|m| m.match_id == match_id)
+                    .map(|m| m.version.clone())
+                    .unwrap_or_default();
+                self.match_detail_loading = Some(match_id.clone());
+                let provider = Arc::clone(&self.provider);
+                let tx = self.ui_tx.clone();
+                self.rt.spawn(async move {
+                    let result = provider
+                        .fetch_match_detail(&riot_id, &match_id, &version)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = tx
+                        .send(AppEvent::MatchDetailReady { match_id, result })
+                        .await;
+                });
+            }
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_expanded_match_tab(&mut self, tab: ExpandedMatchTab, cx: &mut Context<Self>) {
+        if self.expanded_match_tab == tab {
+            return;
+        }
+        self.expanded_match_tab = tab;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn open_participant_profile(
+        &mut self,
+        name: String,
+        tag: String,
+        region: Region,
+        cx: &mut Context<Self>,
+    ) {
+        let name = name.trim();
+        let tag = tag.trim();
+        if name.is_empty() || tag.is_empty() {
+            return;
+        }
+        self.open_profile_dashboard(RiotId::new(name, tag, region), cx);
     }
 
     pub fn fetch_live_scouting(&mut self, cx: &mut Context<Self>) {
@@ -844,6 +1229,398 @@ impl AppState {
         self.finish(Change::Desktop, cx);
     }
 
+    pub fn set_draft_auto_switch(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.draft_auto_switch = enabled;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_draft_show_hovers(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.draft_show_hover_picks = enabled;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.prefetch_draft_icons();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_draft_min_mastery(&mut self, level: u8, cx: &mut Context<Self>) {
+        self.config.draft_min_mastery = level;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_draft_off_meta(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.draft_off_meta = enabled;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_draft_pool_only(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.draft_pool_only = enabled;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_draft_search(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let text = text.into();
+        if self.draft_search == text {
+            return;
+        }
+        self.draft_search = text;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_draft_role(&mut self, role: Role, cx: &mut Context<Self>) {
+        self.draft_role_override = Some(role);
+        if self.draft_sandbox {
+            self.sandbox_state.local_role = role;
+            if let Some(seat) = self
+                .sandbox_state
+                .allies
+                .iter_mut()
+                .find(|seat| seat.is_local)
+            {
+                seat.role = role;
+            }
+        }
+        self.queue_relevant_matchups();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_draft_question(&mut self, question: DraftQuestion, cx: &mut Context<Self>) {
+        self.draft_question = Some(question);
+        if question == DraftQuestion::Build {
+            self.ensure_draft_build();
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn refresh_draft_meta(&mut self, cx: &mut Context<Self>) {
+        self.draft_meta_attempted = false;
+        self.draft_matchup_failed.clear();
+        self.draft_matchups.clear();
+        self.queue_draft_meta(true);
+        self.queue_relevant_matchups();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn load_sample_draft(&mut self, cx: &mut Context<Self>) {
+        self.install_sample_draft();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn reset_sandbox(&mut self, cx: &mut Context<Self>) {
+        self.install_sample_draft();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn toggle_sandbox(&mut self, cx: &mut Context<Self>) {
+        if self.draft_is_live() {
+            return;
+        }
+        self.draft_sandbox = !self.draft_sandbox;
+        if self.draft_sandbox && self.sandbox_state.allies.is_empty() {
+            self.install_sample_draft();
+        }
+        self.queue_relevant_matchups();
+        self.prefetch_draft_icons();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn draft_choose(&mut self, champion_id: u32, lock: bool, cx: &mut Context<Self>) {
+        if champion_id == 0 {
+            return;
+        }
+        if self.draft_is_live() {
+            self.queue_lcu_champion(champion_id, lock);
+        } else {
+            if !self.draft_sandbox {
+                self.install_sample_draft();
+            }
+            let role = self
+                .draft_role_override
+                .filter(|role| is_draft_lane(*role))
+                .unwrap_or(self.sandbox_state.local_role);
+            apply_sandbox_champion(&mut self.sandbox_state, champion_id, role, lock);
+            self.draft_sandbox = true;
+            if lock {
+                self.draft_question = Some(DraftQuestion::Build);
+                self.ensure_draft_build();
+            }
+            self.queue_relevant_matchups();
+            self.prefetch_draft_icons();
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn cycle_enemy_lane(&mut self, champion_id: u32, current: Role, cx: &mut Context<Self>) {
+        if champion_id == 0 {
+            return;
+        }
+        let current = self
+            .enemy_lane_overrides
+            .get(&champion_id)
+            .copied()
+            .unwrap_or(current);
+        self.enemy_lane_overrides
+            .insert(champion_id, next_lane(current));
+        self.queue_relevant_matchups();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn swap_aram_bench(&mut self, champion_id: u32, cx: &mut Context<Self>) {
+        if champion_id == 0 {
+            return;
+        }
+        if self.draft_is_live() {
+            self.queue_bench_swap(champion_id);
+        } else {
+            if !self.draft_sandbox {
+                self.install_sample_draft();
+            }
+            apply_sandbox_bench_swap(&mut self.sandbox_state, champion_id);
+            self.draft_question = Some(DraftQuestion::Build);
+            self.ensure_draft_build();
+            self.prefetch_draft_icons();
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn draft_is_live(&self) -> bool {
+        self.gameflow_phase == GameflowPhase::ChampSelect && self.champ_select.is_some()
+    }
+
+    pub fn draft_board(&self) -> Option<&ChampSelectState> {
+        if self.draft_is_live() {
+            self.champ_select.as_ref()
+        } else if self.draft_sandbox {
+            Some(&self.sandbox_state)
+        } else {
+            self.last_draft_snapshot.as_ref()
+        }
+    }
+
+    pub fn draft_question_now(&self) -> DraftQuestion {
+        if let Some(question) = self.draft_question {
+            return question;
+        }
+        match self
+            .draft_board()
+            .map(draft_stage)
+            .unwrap_or(yumyum_core::DraftStage::Idle)
+        {
+            yumyum_core::DraftStage::Ban => DraftQuestion::Ban,
+            yumyum_core::DraftStage::Locked => DraftQuestion::Build,
+            _ => DraftQuestion::Pick,
+        }
+    }
+
+    pub fn current_draft_analysis(&self) -> Option<yumyum_core::DraftAnalysis> {
+        let state = self.draft_board()?;
+        let catalog = self
+            .champ_catalog
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let matchups: Vec<_> = self.draft_matchups.values().cloned().collect();
+        let personal = self
+            .current_profile
+            .as_ref()
+            .map(|profile| profile.champion_pool.clone())
+            .unwrap_or_default();
+        let question = self.draft_question_now();
+        let owned = self
+            .owned_champions
+            .as_ref()
+            .filter(|_| self.draft_is_live() && question == DraftQuestion::Pick);
+        Some(yumyum_core::analyze_draft(&yumyum_core::DraftInput {
+            state,
+            catalog: &catalog,
+            meta: self.draft_meta.as_ref(),
+            matchups: &matchups,
+            mastery: &self.local_mastery,
+            personal: &personal,
+            owned,
+            champion_pool: &self.config.draft_champion_pool,
+            ban_list: &self.config.draft_ban_list,
+            min_mastery: self.config.draft_min_mastery,
+            off_meta: self.draft_off_meta,
+            pool_only: self.draft_pool_only,
+            search: &self.draft_search,
+            question,
+            role_override: self.draft_role_override,
+            enemy_lane_overrides: &self.enemy_lane_overrides,
+            show_hover_picks: self.config.draft_show_hover_picks,
+        }))
+    }
+
+    pub fn prefetch_profile_icons(&self) {
+        let Some(profile) = self.current_profile.as_ref() else {
+            return;
+        };
+        let mut keys = Vec::new();
+        keys.push(IconKey::Profile(profile.profile_icon_id));
+
+        let mut has_solo = false;
+        let mut has_flex = false;
+        for rank in &profile.ranks {
+            if rank.queue == QueueType::RankedSolo {
+                has_solo = true;
+            } else if rank.queue == QueueType::RankedFlex {
+                has_flex = true;
+            }
+            keys.push(IconKey::rank(&rank.tier));
+        }
+        if !has_solo || !has_flex {
+            keys.push(IconKey::rank("unranked"));
+        }
+
+        let catalog = self
+            .champ_catalog
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        for entry in &profile.champion_pool {
+            if let Some(key) =
+                resolve_champion_key(&catalog, entry.champion_id, &entry.champion_name)
+            {
+                keys.push(IconKey::Champion(key));
+            }
+        }
+        for summary in &profile.recent_matches {
+            if let Some(key) =
+                resolve_champion_key(&catalog, summary.champion_id, &summary.champion_name)
+            {
+                keys.push(IconKey::Champion(key));
+            }
+            for &item_id in &summary.items {
+                if item_id > 0 {
+                    keys.push(IconKey::Item(item_id));
+                }
+            }
+            if summary.trinket_id > 0 {
+                keys.push(IconKey::Item(summary.trinket_id));
+            }
+            for spell_id in summary.summoner_spells {
+                if spell_id > 0 {
+                    keys.push(IconKey::Spell(spell_id));
+                }
+            }
+            if summary.keystone_id > 0 {
+                keys.push(IconKey::Rune(summary.keystone_id));
+            }
+            if summary.sub_style_id > 0 {
+                keys.push(IconKey::Rune(summary.sub_style_id));
+            }
+            for participant in &summary.participants {
+                if let Some(key) = resolve_champion_key(
+                    &catalog,
+                    participant.champion_id,
+                    &participant.champion_name,
+                ) {
+                    keys.push(IconKey::Champion(key));
+                }
+            }
+        }
+        drop(catalog);
+
+        self.icons
+            .ensure_batch(keys, &self.ddragon_patch, &self.rt, self.ui_tx.clone());
+    }
+
+    pub fn prefetch_match_detail_icons(&self, detail: &MatchDetail) {
+        let mut keys = Vec::new();
+        let catalog = self
+            .champ_catalog
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        for player in &detail.players {
+            if let Some(key) =
+                resolve_champion_key(&catalog, player.champion_id, &player.champion_name)
+            {
+                keys.push(IconKey::Champion(key));
+            }
+            for &item_id in &player.items {
+                if item_id > 0 {
+                    keys.push(IconKey::Item(item_id));
+                }
+            }
+            if player.trinket_id > 0 {
+                keys.push(IconKey::Item(player.trinket_id));
+            }
+            if player.role_bound_item > 0 {
+                keys.push(IconKey::Item(player.role_bound_item));
+            }
+            for spell_id in player.summoner_spells {
+                if spell_id > 0 {
+                    keys.push(IconKey::Spell(spell_id));
+                }
+            }
+            if player.keystone_id > 0 {
+                keys.push(IconKey::Rune(player.keystone_id));
+            }
+            if player.sub_style_id > 0 {
+                keys.push(IconKey::Rune(player.sub_style_id));
+            }
+            if let Some(tier) = player.rank_tier.as_deref() {
+                keys.push(IconKey::rank(tier));
+            }
+        }
+        drop(catalog);
+
+        if detail.primary_style > 0 {
+            keys.push(IconKey::Rune(detail.primary_style));
+        }
+        if detail.sub_style > 0 {
+            keys.push(IconKey::Rune(detail.sub_style));
+        }
+        for &rune_id in &detail.runes {
+            if rune_id > 0 {
+                keys.push(IconKey::Rune(rune_id));
+            }
+        }
+        for &shard_id in &detail.stat_shards {
+            if shard_id > 0 {
+                keys.push(IconKey::Rune(shard_id));
+            }
+        }
+
+        self.icons
+            .ensure_batch(keys, &self.ddragon_patch, &self.rt, self.ui_tx.clone());
+    }
+
+    fn repair_profile_champion_names(&mut self) {
+        let Some(profile) = self.current_profile.as_mut() else {
+            return;
+        };
+        let catalog = self
+            .champ_catalog
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        for entry in &mut profile.champion_pool {
+            if entry.champion_id != 0 && entry.champion_name == "Unknown" {
+                let name = catalog.name(entry.champion_id);
+                if name != "Unknown" {
+                    entry.champion_name = name.to_string();
+                }
+            }
+        }
+        for summary in &mut profile.recent_matches {
+            if summary.champion_id != 0 && summary.champion_name == "Unknown" {
+                let name = catalog.name(summary.champion_id);
+                if name != "Unknown" {
+                    summary.champion_name = name.to_string();
+                }
+            }
+            for participant in &mut summary.participants {
+                if participant.champion_id != 0 && participant.champion_name == "Unknown" {
+                    let name = catalog.name(participant.champion_id);
+                    if name != "Unknown" {
+                        participant.champion_name = name.to_string();
+                    }
+                }
+            }
+        }
+    }
+
     pub fn champion_name(&self, id: u32) -> String {
         self.champ_catalog
             .read()
@@ -947,13 +1724,42 @@ impl AppState {
                 queue,
                 game_id,
             } => {
+                let previous = self.gameflow_phase;
                 self.gameflow_phase = phase;
                 self.client_game = game_id;
                 if queue != QueueType::Other(0) {
                     self.current_queue = queue;
                 }
+                let supported = game_id == GameId::Lol && !queue.is_tft();
                 if phase != GameflowPhase::ChampSelect {
-                    self.champ_select = None;
+                    if let Some(session) = self.champ_select.take() {
+                        self.last_draft_snapshot = Some(session);
+                    }
+                    self.draft_roster_attempted = false;
+                }
+                if self.config.draft_auto_switch && phase == GameflowPhase::ChampSelect && supported
+                {
+                    if self.active_tab != AppTab::Draft {
+                        self.pre_draft_tab = Some(self.active_tab);
+                        self.active_tab = AppTab::Draft;
+                    }
+                    self.draft_sandbox = false;
+                    self.queue_draft_meta(false);
+                    self.queue_draft_roster();
+                }
+                if matches!(phase, GameflowPhase::GameStart | GameflowPhase::InProgress)
+                    && (previous == GameflowPhase::ChampSelect || self.active_tab == AppTab::Draft)
+                {
+                    self.active_tab = AppTab::LiveGame;
+                }
+                if matches!(
+                    phase,
+                    GameflowPhase::None | GameflowPhase::Lobby | GameflowPhase::EndOfGame
+                ) && previous != phase
+                    && matches!(self.active_tab, AppTab::Draft | AppTab::LiveGame)
+                    && let Some(tab) = self.pre_draft_tab.take()
+                {
+                    self.active_tab = tab;
                 }
                 Change::Overlay
             }
@@ -976,7 +1782,21 @@ impl AppState {
                     let opponent = champ_select.opponent_champion_id;
                     self.queue_build_fetch(champion_id, role, opponent);
                 }
+                let supported = self.client_game == GameId::Lol && !champ_select.queue.is_tft();
+                if self.config.draft_auto_switch
+                    && self.gameflow_phase == GameflowPhase::ChampSelect
+                    && supported
+                    && self.active_tab != AppTab::Draft
+                {
+                    self.pre_draft_tab = Some(self.active_tab);
+                    self.active_tab = AppTab::Draft;
+                    self.draft_sandbox = false;
+                }
                 self.champ_select = Some(champ_select);
+                self.queue_draft_meta(false);
+                self.queue_draft_roster();
+                self.queue_relevant_matchups();
+                self.prefetch_draft_icons();
                 Change::Overlay
             }
             AppRuntimeEvent::LiveGameUpdated { state, gold_diff } => {
@@ -1061,6 +1881,13 @@ impl AppState {
                 self.lp_history = bundle.lp_history;
                 self.recent_searches = bundle.recent;
                 self.profile_error = None;
+                self.profile_champion_filter = None;
+                self.expanded_match_id = None;
+                self.match_details.clear();
+                self.match_detail_loading = None;
+                self.match_detail_error = None;
+                self.repair_profile_champion_names();
+                self.prefetch_profile_icons();
                 if let Err(err) = self.persist_config() {
                     self.settings_status = Some(format!("Couldn't save settings: {err}"));
                 }
@@ -1068,6 +1895,44 @@ impl AppState {
             }
             Err(err) => {
                 self.profile_error = Some(err);
+                Change::Desktop
+            }
+        }
+    }
+
+    fn apply_match_detail(
+        &mut self,
+        match_id: String,
+        result: std::result::Result<MatchDetail, String>,
+    ) -> Change {
+        if self.match_detail_loading.as_deref() == Some(match_id.as_str()) {
+            self.match_detail_loading = None;
+        }
+        match result {
+            Ok(mut detail) => {
+                {
+                    let catalog = self
+                        .champ_catalog
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner());
+                    for player in &mut detail.players {
+                        if player.champion_id != 0 && player.champion_name == "Unknown" {
+                            let name = catalog.name(player.champion_id);
+                            if name != "Unknown" {
+                                player.champion_name = name.to_string();
+                            }
+                        }
+                    }
+                }
+                self.prefetch_match_detail_icons(&detail);
+                self.match_details.insert(match_id, detail);
+                self.match_detail_error = None;
+                Change::Desktop
+            }
+            Err(err) => {
+                if self.expanded_match_id.as_deref() == Some(match_id.as_str()) {
+                    self.match_detail_error = Some(err);
+                }
                 Change::Desktop
             }
         }
@@ -1113,6 +1978,7 @@ impl AppState {
                 self.build_error = None;
                 self.recompute_build_progress();
                 self.maybe_auto_import();
+                self.prefetch_draft_icons();
                 Change::Overlay
             }
             Err(err) => {
@@ -1131,7 +1997,13 @@ impl AppState {
     }
 
     fn apply_catalog(&mut self, patch: String) -> Change {
+        self.provider.set_ddragon_patch(patch.clone());
         self.ddragon_patch = patch;
+        if self.active_tab == AppTab::Draft || self.draft_sandbox || self.champ_select.is_some() {
+            self.prefetch_draft_icons();
+        }
+        self.repair_profile_champion_names();
+        self.prefetch_profile_icons();
         self.recompute_gold();
         self.recompute_build_progress();
         if self.session_active() {
@@ -1230,6 +2102,328 @@ impl AppState {
                 .map_err(|err| err.to_string());
             let _ = tx.send(AppEvent::ScoutingReady { request, result }).await;
         });
+    }
+
+    fn apply_draft_meta(
+        &mut self,
+        request: u64,
+        result: std::result::Result<DraftMetaTable, String>,
+    ) -> Change {
+        if request != self.draft_meta_request {
+            return Change::Silent;
+        }
+        self.draft_meta_loading = false;
+        match result {
+            Ok(table) => {
+                self.draft_meta = Some(table);
+                self.draft_meta_error = None;
+                self.prefetch_draft_icons();
+            }
+            Err(err) => self.draft_meta_error = Some(err),
+        }
+        Change::Desktop
+    }
+
+    fn apply_draft_matchup(
+        &mut self,
+        champion_id: u32,
+        role: Role,
+        result: std::result::Result<ChampionMatchupIntel, String>,
+    ) -> Change {
+        self.draft_matchup_inflight.remove(&(champion_id, role));
+        match result {
+            Ok(intel) => {
+                self.draft_matchups.insert((champion_id, role), intel);
+                self.draft_matchup_failed.remove(&(champion_id, role));
+            }
+            Err(_) => {
+                self.draft_matchup_failed.insert((champion_id, role));
+            }
+        }
+        Change::Desktop
+    }
+
+    fn apply_draft_roster(
+        &mut self,
+        request: u64,
+        owned: std::result::Result<Vec<u32>, String>,
+        mastery: std::result::Result<Vec<LocalMasteryEntry>, String>,
+    ) -> Change {
+        if request != self.draft_roster_request {
+            return Change::Silent;
+        }
+        if let Ok(ids) = owned {
+            self.owned_champions = Some(ids.into_iter().collect());
+        }
+        if let Ok(rows) = mastery {
+            self.local_mastery = rows;
+        }
+        self.prefetch_draft_icons();
+        Change::Desktop
+    }
+
+    fn install_sample_draft(&mut self) {
+        let state = {
+            let catalog = self
+                .champ_catalog
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            sample_draft_state(&catalog)
+        };
+        self.sandbox_state = state;
+        self.draft_sandbox = true;
+        self.enemy_lane_overrides.clear();
+        self.draft_role_override = Some(self.sandbox_state.local_role);
+        self.draft_question = None;
+        self.queue_draft_meta(false);
+        self.queue_relevant_matchups();
+        self.ensure_draft_build();
+        self.prefetch_draft_icons();
+    }
+
+    fn ensure_draft_build(&mut self) {
+        let Some(board) = self.draft_board().cloned() else {
+            return;
+        };
+        let Some(champion_id) = board.local_champion_id else {
+            return;
+        };
+        let role = self
+            .draft_role_override
+            .filter(|role| is_draft_lane(*role))
+            .unwrap_or(lane_or(board.local_role, Role::Mid));
+        self.manual_champion_id = Some(champion_id);
+        self.manual_role = role;
+        self.manual_opponent_id = board.opponent_champion_id;
+        self.queue_build_fetch(champion_id, role, board.opponent_champion_id);
+    }
+
+    fn queue_draft_meta(&mut self, force: bool) {
+        if self.draft_meta_loading {
+            return;
+        }
+        if !force && (self.draft_meta.is_some() || self.draft_meta_attempted) {
+            return;
+        }
+        self.draft_meta_attempted = true;
+        self.draft_meta_loading = true;
+        self.draft_meta_error = None;
+        self.draft_meta_request = self.draft_meta_request.wrapping_add(1);
+        let request = self.draft_meta_request;
+        let provider = Arc::clone(&self.provider);
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = provider
+                .fetch_draft_meta()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(AppEvent::DraftMetaReady { request, result }).await;
+        });
+    }
+
+    fn queue_draft_roster(&mut self) {
+        if self.draft_roster_attempted || self.gameflow_phase != GameflowPhase::ChampSelect {
+            return;
+        }
+        self.draft_roster_attempted = true;
+        self.draft_roster_request = self.draft_roster_request.wrapping_add(1);
+        let request = self.draft_roster_request;
+        let slot = Arc::clone(&self.lcu_slot);
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let client = slot.read().await.clone();
+            let Some(client) = client else {
+                let _ = tx
+                    .send(AppEvent::DraftRosterReady {
+                        request,
+                        owned: Err("League client is not connected.".into()),
+                        mastery: Err("League client is not connected.".into()),
+                    })
+                    .await;
+                return;
+            };
+            let owned = client
+                .fetch_owned_champion_ids()
+                .await
+                .map_err(|err| err.to_string());
+            let mastery = client
+                .fetch_local_champion_mastery()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(AppEvent::DraftRosterReady {
+                    request,
+                    owned,
+                    mastery,
+                })
+                .await;
+        });
+    }
+
+    fn queue_relevant_matchups(&mut self) {
+        let Some(board) = self.draft_board().cloned() else {
+            return;
+        };
+        let role = self
+            .draft_role_override
+            .filter(|role| is_draft_lane(*role))
+            .unwrap_or(lane_or(board.local_role, Role::Mid));
+        let mut targets = Vec::new();
+        if let Some(id) = board.local_champion_id.filter(|id| *id != 0) {
+            targets.push((id, role));
+        }
+        if let Some(id) = board.opponent_champion_id.filter(|id| *id != 0) {
+            targets.push((id, role));
+        }
+        for (champion_id, role) in targets {
+            self.queue_matchup(champion_id, role);
+        }
+    }
+
+    fn queue_matchup(&mut self, champion_id: u32, role: Role) {
+        let key = (champion_id, role);
+        if self.draft_matchups.contains_key(&key)
+            || self.draft_matchup_inflight.contains(&key)
+            || self.draft_matchup_failed.contains(&key)
+        {
+            return;
+        }
+        self.draft_matchup_inflight.insert(key);
+        let provider = Arc::clone(&self.provider);
+        let queue = self.build_queue();
+        let rank = self.config.build_rank_bucket;
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = provider
+                .fetch_draft_matchup_intel(champion_id, role, queue, rank)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(AppEvent::DraftMatchupReady {
+                    champion_id,
+                    role,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    fn queue_lcu_champion(&mut self, champion_id: u32, lock: bool) {
+        let Some(action_id) = self
+            .champ_select
+            .as_ref()
+            .and_then(|state| state.local_action.as_ref())
+            .map(|action| action.id)
+        else {
+            self.draft_status = Some("No champ-select action is in progress.".into());
+            return;
+        };
+        let slot = Arc::clone(&self.lcu_slot);
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let message = match slot.read().await.clone() {
+                Some(client) => match client
+                    .hover_or_lock_action(action_id, champion_id, lock)
+                    .await
+                {
+                    Ok(()) if lock => "Locked into League.".to_string(),
+                    Ok(()) => "Hovered in League.".to_string(),
+                    Err(err) => format!("Champ select action failed: {err}"),
+                },
+                None => "League client is not connected.".to_string(),
+            };
+            let _ = tx.send(AppEvent::DraftActionReady(message)).await;
+        });
+    }
+
+    fn queue_bench_swap(&mut self, champion_id: u32) {
+        let slot = Arc::clone(&self.lcu_slot);
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let message = match slot.read().await.clone() {
+                Some(client) => match client.swap_bench_champion(champion_id).await {
+                    Ok(()) => "Swapped the ARAM bench champion.".to_string(),
+                    Err(err) => format!("Bench swap failed: {err}"),
+                },
+                None => "League client is not connected.".to_string(),
+            };
+            let _ = tx.send(AppEvent::DraftActionReady(message)).await;
+        });
+    }
+
+    fn prefetch_draft_icons(&self) {
+        let Some(analysis) = self.current_draft_analysis() else {
+            return;
+        };
+        let catalog = self
+            .champ_catalog
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut keys = Vec::new();
+        let mut push_champion = |id: u32| {
+            if id == 0 {
+                return;
+            }
+            if let Some(key) = resolve_champion_key(&catalog, id, "") {
+                keys.push(IconKey::Champion(key));
+            }
+        };
+        for seat in analysis
+            .allies
+            .seats
+            .iter()
+            .chain(analysis.enemies.seats.iter())
+        {
+            push_champion(seat.champion_id);
+        }
+        for id in analysis
+            .allies
+            .bans
+            .iter()
+            .chain(analysis.enemies.bans.iter())
+        {
+            push_champion(*id);
+        }
+        for suggestion in analysis.suggestions.iter().take(8) {
+            push_champion(suggestion.champion_id);
+        }
+        if let Some(board) = self.draft_board() {
+            for id in &board.bench {
+                push_champion(*id);
+            }
+        }
+        if let Some(build) = self.available_builds.get(self.selected_build_idx) {
+            for id in build
+                .starting_items
+                .iter()
+                .chain(build.core_items.iter())
+                .copied()
+                .chain(build.fourth_options.iter().map(|option| option.item_id))
+                .chain(build.fifth_options.iter().map(|option| option.item_id))
+            {
+                if id > 0 {
+                    keys.push(IconKey::Item(id));
+                }
+            }
+            for spell in build.summoner_spells {
+                if spell > 0 {
+                    keys.push(IconKey::Spell(spell));
+                }
+            }
+            for rune in build
+                .perk_ids
+                .iter()
+                .copied()
+                .chain(build.stat_shards.iter().copied())
+            {
+                if rune > 0 {
+                    keys.push(IconKey::Rune(rune));
+                }
+            }
+        }
+        drop(catalog);
+        self.icons
+            .ensure_batch(keys, &self.ddragon_patch, &self.rt, self.ui_tx.clone());
     }
 
     fn queue_build_fetch(&mut self, champion_id: u32, role: Role, opponent: Option<u32>) {
@@ -1485,7 +2679,212 @@ impl AppState {
     }
 }
 
+pub(crate) fn riot_ids_match(left: &RiotId, right: &RiotId) -> bool {
+    left.game_name.eq_ignore_ascii_case(&right.game_name)
+        && left.tag_line.eq_ignore_ascii_case(&right.tag_line)
+}
+
+pub(crate) fn live_player_matches(profile: &RiotId, player: &LivePlayer) -> bool {
+    if let Some((name, tag)) = split_name_tag(&player.riot_id) {
+        return name.eq_ignore_ascii_case(&profile.game_name)
+            && tag.eq_ignore_ascii_case(&profile.tag_line);
+    }
+    let name = if player.display_name.trim().is_empty() {
+        player.riot_id.trim()
+    } else {
+        player.display_name.trim()
+    };
+    !name.is_empty() && name.eq_ignore_ascii_case(&profile.game_name)
+}
+
+pub(crate) fn live_seat_for_profile(
+    profile: &RiotId,
+    live: &LiveGameState,
+    gold: Option<&GoldDiffSnapshot>,
+    mut item_name: impl FnMut(u32) -> String,
+) -> Option<ProfileLiveSeat> {
+    let player = live
+        .players
+        .iter()
+        .find(|player| live_player_matches(profile, player))?;
+    let is_local = RiotId::parse(&live.active_player_riot_id, profile.region)
+        .is_some_and(|active| live_player_matches(&active, player))
+        || player
+            .riot_id
+            .eq_ignore_ascii_case(&live.active_player_riot_id);
+    let secs = live.game_time_secs.max(0.0) as u32;
+    let (current_gold, gold_per_min, kill_participation, vision_per_min) = if is_local {
+        (
+            Some(live.active_player_current_gold.round().max(0.0) as u32),
+            gold.map(|snap| snap.local_gold_per_min),
+            gold.map(|snap| snap.local_kill_participation),
+            gold.map(|snap| snap.local_vision_per_min),
+        )
+    } else {
+        (None, None, None, None)
+    };
+    let items = player
+        .items
+        .iter()
+        .filter(|item| item.item_id != 0)
+        .map(|item| {
+            let name = item_name(item.item_id);
+            if item.count > 1 {
+                format!("{name} x{}", item.count)
+            } else {
+                name
+            }
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    Some(ProfileLiveSeat {
+        champion: player.champion_name.clone(),
+        role: role_label(player.position),
+        team: team_label(player.team),
+        queue: live.queue_type.label().to_string(),
+        clock: clock_label(secs),
+        is_local,
+        score: Some(ProfileLiveScore {
+            level: player.level,
+            kills: player.kills,
+            deaths: player.deaths,
+            assists: player.assists,
+            creep_score: player.creep_score,
+            cs_per_min: compute_cs_per_min(player.creep_score, secs),
+            is_dead: player.is_dead,
+            current_gold,
+            gold_per_min,
+            kill_participation,
+            vision_per_min,
+            items,
+        }),
+        rank: None,
+        champion_record: None,
+        on_role: None,
+        tags: Vec::new(),
+    })
+}
+
+pub(crate) fn scouting_seat_for_profile(
+    profile: &RiotId,
+    scouting: &LiveGameScouting,
+    is_local: bool,
+) -> Option<ProfileLiveSeat> {
+    let (player, team) = if let Some(player) = scouting
+        .team_order
+        .iter()
+        .find(|player| riot_ids_match(&player.riot_id, profile))
+    {
+        (player, "Blue")
+    } else if let Some(player) = scouting
+        .team_chaos
+        .iter()
+        .find(|player| riot_ids_match(&player.riot_id, profile))
+    {
+        (player, "Red")
+    } else {
+        return None;
+    };
+    if player.is_anonymous {
+        return None;
+    }
+    let games = player.champ_wins + player.champ_losses;
+    let champion_record = if games == 0 {
+        None
+    } else {
+        Some(format!("{}W {}L", player.champ_wins, player.champ_losses))
+    };
+    Some(ProfileLiveSeat {
+        champion: player.champion_name.clone(),
+        role: role_label(player.role),
+        team,
+        queue: scouting.queue.label().to_string(),
+        clock: clock_label(scouting.game_length_secs),
+        is_local,
+        score: None,
+        rank: player.rank.as_ref().map(|rank| rank.display_rank()),
+        champion_record,
+        on_role: Some(player.on_role),
+        tags: player.tags.iter().map(|tag| tag.label.clone()).collect(),
+    })
+}
+
+fn merge_scout_into(existing: &mut ProfileLiveSeat, scout: ProfileLiveSeat) {
+    if existing.rank.is_none() {
+        existing.rank = scout.rank;
+    }
+    if existing.champion_record.is_none() {
+        existing.champion_record = scout.champion_record;
+    }
+    if existing.on_role.is_none() {
+        existing.on_role = scout.on_role;
+    }
+    if existing.tags.is_empty() {
+        existing.tags = scout.tags;
+    }
+    if existing.role == "—" && scout.role != "—" {
+        existing.role = scout.role;
+    }
+    if existing.champion.is_empty() && !scout.champion.is_empty() {
+        existing.champion = scout.champion;
+    }
+}
+
+fn split_name_tag(raw: &str) -> Option<(&str, &str)> {
+    let (name, tag) = raw.split_once('#')?;
+    let name = name.trim();
+    let tag = tag.trim();
+    if name.is_empty() || tag.is_empty() {
+        None
+    } else {
+        Some((name, tag))
+    }
+}
+
+fn role_label(role: Role) -> String {
+    match role {
+        Role::Top | Role::Jungle | Role::Mid | Role::Adc | Role::Support => {
+            role.short_label().to_string()
+        }
+        Role::None | Role::All => "—".into(),
+    }
+}
+
+fn team_label(team: TeamSide) -> &'static str {
+    match team {
+        TeamSide::Order => "Blue",
+        TeamSide::Chaos => "Red",
+    }
+}
+
+fn clock_label(secs: u32) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn demo_participant(
+    name: &str,
+    tag: &str,
+    champion_id: u32,
+    champion_name: &str,
+    team_id: u32,
+    role: Role,
+) -> MatchParticipant {
+    MatchParticipant {
+        riot_name: name.into(),
+        tag_line: tag.into(),
+        champion_id,
+        champion_name: champion_name.into(),
+        team_id,
+        role,
+    }
+}
+
 fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let tag = &riot_id.tag_line;
     let matches = vec![
         MatchSummary {
             match_id: "EUW1_demo_1".into(),
@@ -1507,18 +2906,28 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
             kill_participation: 68.0,
             level: 17,
             duration_secs: 1840,
-            creation_epoch_ms: 1_765_400_000_000,
-            items: vec![3157, 3089, 3020, 6655, 4645, 3135, 3364],
+            creation_epoch_ms: now_ms - 25 * 60_000,
+            items: vec![6655, 3157, 3089, 4645, 3135, 3020],
+            trinket_id: 3364,
+            summoner_spells: [12, 4],
+            keystone_id: 8112,
+            sub_style_id: 8200,
+            max_multikill: 3,
+            version: "16_24".into(),
             lp_delta: Some(24),
             carry_score: Some(92),
-            participants: vec![MatchParticipant {
-                riot_name: riot_id.game_name.clone(),
-                tag_line: riot_id.tag_line.clone(),
-                champion_id: 103,
-                champion_name: "Ahri".into(),
-                team_id: 100,
-                role: Role::Mid,
-            }],
+            participants: vec![
+                demo_participant("ZeusTop", tag, 150, "Gnar", 100, Role::Top),
+                demo_participant("OnerJgl", tag, 64, "Lee Sin", 100, Role::Jungle),
+                demo_participant(&riot_id.game_name, tag, 103, "Ahri", 100, Role::Mid),
+                demo_participant("GumaBot", tag, 222, "Jinx", 100, Role::Adc),
+                demo_participant("KeriaSup", tag, 412, "Thresh", 100, Role::Support),
+                demo_participant("DoranTop", tag, 122, "Darius", 200, Role::Top),
+                demo_participant("CanyonJgl", tag, 254, "Vi", 200, Role::Jungle),
+                demo_participant("ChovyMid", tag, 134, "Syndra", 200, Role::Mid),
+                demo_participant("PeyzBot", tag, 51, "Caitlyn", 200, Role::Adc),
+                demo_participant("LehendsSup", tag, 267, "Nami", 200, Role::Support),
+            ],
         },
         MatchSummary {
             match_id: "EUW1_demo_2".into(),
@@ -1540,11 +2949,28 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
             kill_participation: 61.0,
             level: 16,
             duration_secs: 1920,
-            creation_epoch_ms: 1_765_395_000_000,
-            items: vec![3031, 3085, 3006, 3036, 3072, 3363],
+            creation_epoch_ms: now_ms - 2 * 3_600_000,
+            items: vec![3031, 3085, 3006, 3036, 3072, 1055],
+            trinket_id: 3363,
+            summoner_spells: [7, 4],
+            keystone_id: 8008,
+            sub_style_id: 8200,
+            max_multikill: 2,
+            version: "16_24".into(),
             lp_delta: Some(22),
             carry_score: Some(88),
-            participants: vec![],
+            participants: vec![
+                demo_participant("BinBlade", tag, 164, "Camille", 100, Role::Top),
+                demo_participant("WeiJgl", tag, 59, "Jarvan IV", 100, Role::Jungle),
+                demo_participant("KnightMid", tag, 61, "Orianna", 100, Role::Mid),
+                demo_participant(&riot_id.game_name, tag, 222, "Jinx", 100, Role::Adc),
+                demo_participant("OnSup", tag, 111, "Nautilus", 100, Role::Support),
+                demo_participant("KingenTop", tag, 58, "Renekton", 200, Role::Top),
+                demo_participant("PeanutJgl", tag, 234, "Viego", 200, Role::Jungle),
+                demo_participant("ZekaMid", tag, 112, "Viktor", 200, Role::Mid),
+                demo_participant("ViperAdc", tag, 145, "Kai'Sa", 200, Role::Adc),
+                demo_participant("DelightSup", tag, 43, "Karma", 200, Role::Support),
+            ],
         },
         MatchSummary {
             match_id: "EUW1_demo_3".into(),
@@ -1566,11 +2992,28 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
             kill_participation: 55.0,
             level: 15,
             duration_secs: 1690,
-            creation_epoch_ms: 1_765_390_000_000,
-            items: vec![6655, 3157, 3020, 4645],
+            creation_epoch_ms: now_ms - 5 * 3_600_000,
+            items: vec![6655, 3157, 3020, 4645, 1058],
+            trinket_id: 3364,
+            summoner_spells: [12, 4],
+            keystone_id: 8369,
+            sub_style_id: 8200,
+            max_multikill: 0,
+            version: "16_24".into(),
             lp_delta: Some(-18),
             carry_score: Some(74),
-            participants: vec![],
+            participants: vec![
+                demo_participant("KiinTop", tag, 266, "Aatrox", 100, Role::Top),
+                demo_participant("TarzanJgl", tag, 104, "Graves", 100, Role::Jungle),
+                demo_participant(&riot_id.game_name, tag, 134, "Syndra", 100, Role::Mid),
+                demo_participant("RulerAdc", tag, 81, "Ezreal", 100, Role::Adc),
+                demo_participant("BeryLSup", tag, 89, "Leona", 100, Role::Support),
+                demo_participant("TheShyTop", tag, 150, "Gnar", 200, Role::Top),
+                demo_participant("TianJgl", tag, 64, "Lee Sin", 200, Role::Jungle),
+                demo_participant("RookieMid", tag, 238, "Zed", 200, Role::Mid),
+                demo_participant("JackeyAdc", tag, 21, "Miss Fortune", 200, Role::Adc),
+                demo_participant("MeikoSup", tag, 412, "Thresh", 200, Role::Support),
+            ],
         },
         MatchSummary {
             match_id: "EUW1_demo_4".into(),
@@ -1592,11 +3035,28 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
             kill_participation: 79.0,
             level: 18,
             duration_secs: 1120,
-            creation_epoch_ms: 1_765_385_000_000,
-            items: vec![6655, 3089, 4645, 3157, 3020],
+            creation_epoch_ms: now_ms - 26 * 3_600_000,
+            items: vec![6655, 3089, 4645, 3157, 3020, 3135],
+            trinket_id: 0,
+            summoner_spells: [32, 4],
+            keystone_id: 8229,
+            sub_style_id: 8000,
+            max_multikill: 4,
+            version: "16_24".into(),
             lp_delta: None,
             carry_score: Some(95),
-            participants: vec![],
+            participants: vec![
+                demo_participant(&riot_id.game_name, tag, 99, "Lux", 100, Role::Top),
+                demo_participant("CapsAram", tag, 157, "Yasuo", 100, Role::Jungle),
+                demo_participant("JankosAram", tag, 64, "Lee Sin", 100, Role::Mid),
+                demo_participant("HansAram", tag, 222, "Jinx", 100, Role::Adc),
+                demo_participant("MikyAram", tag, 267, "Nami", 100, Role::Support),
+                demo_participant("FakerAram", tag, 3, "Galio", 200, Role::Top),
+                demo_participant("ShowAram", tag, 134, "Syndra", 200, Role::Jungle),
+                demo_participant("DeftAram", tag, 51, "Caitlyn", 200, Role::Mid),
+                demo_participant("KingenAram", tag, 122, "Darius", 200, Role::Adc),
+                demo_participant("CoreAram", tag, 111, "Nautilus", 200, Role::Support),
+            ],
         },
     ];
     let pool = vec![
@@ -1635,6 +3095,42 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
             avg_cs: 239.0,
             avg_gold: 14200.0,
             avg_damage: 31100.0,
+        },
+        ChampionPoolEntry {
+            champion_id: 99,
+            champion_name: "Lux".into(),
+            games: 14,
+            wins: 9,
+            avg_kills: 6.8,
+            avg_deaths: 3.9,
+            avg_assists: 11.4,
+            avg_cs: 168.0,
+            avg_gold: 12100.0,
+            avg_damage: 27900.0,
+        },
+        ChampionPoolEntry {
+            champion_id: 61,
+            champion_name: "Orianna".into(),
+            games: 11,
+            wins: 5,
+            avg_kills: 4.9,
+            avg_deaths: 4.1,
+            avg_assists: 8.2,
+            avg_cs: 224.0,
+            avg_gold: 12600.0,
+            avg_damage: 24300.0,
+        },
+        ChampionPoolEntry {
+            champion_id: 64,
+            champion_name: "Lee Sin".into(),
+            games: 8,
+            wins: 3,
+            avg_kills: 5.5,
+            avg_deaths: 4.9,
+            avg_assists: 7.3,
+            avg_cs: 156.0,
+            avg_gold: 11400.0,
+            avg_damage: 17200.0,
         },
     ];
     PlayerProfile {
@@ -1713,6 +3209,315 @@ fn demo_lp_history(riot_id: &RiotId) -> Vec<LpSnapshot> {
     ]
 }
 
+fn demo_match_details(
+    riot_id: &RiotId,
+    matches: &[MatchSummary],
+) -> FxHashMap<String, MatchDetail> {
+    let mut map = FxHashMap::default();
+    struct DemoSlotBuild {
+        items: &'static [u32],
+        trinket: u32,
+        spells: [u32; 2],
+        keystone: u32,
+        sub: u32,
+        tier: &'static str,
+        div: &'static str,
+    }
+    let sample_builds = [
+        DemoSlotBuild {
+            items: &[3078, 3053, 3047, 3071, 3026],
+            trinket: 3340,
+            spells: [12, 4],
+            keystone: 8437,
+            sub: 8000,
+            tier: "EMERALD",
+            div: "II",
+        },
+        DemoSlotBuild {
+            items: &[6692, 3071, 3111, 6333, 3156],
+            trinket: 3364,
+            spells: [11, 4],
+            keystone: 8010,
+            sub: 8100,
+            tier: "EMERALD",
+            div: "III",
+        },
+        DemoSlotBuild {
+            items: &[6655, 3157, 3089, 4645, 3020],
+            trinket: 3364,
+            spells: [12, 4],
+            keystone: 8112,
+            sub: 8200,
+            tier: "EMERALD",
+            div: "II",
+        },
+        DemoSlotBuild {
+            items: &[3031, 3085, 3006, 3036, 3072],
+            trinket: 3363,
+            spells: [7, 4],
+            keystone: 8008,
+            sub: 8200,
+            tier: "PLATINUM",
+            div: "I",
+        },
+        DemoSlotBuild {
+            items: &[3190, 3109, 3111, 3050, 2055],
+            trinket: 3364,
+            spells: [14, 4],
+            keystone: 8439,
+            sub: 8300,
+            tier: "EMERALD",
+            div: "IV",
+        },
+    ];
+
+    for m in matches {
+        let winning_team = if m.win { 100 } else { 200 };
+        let mut players = Vec::with_capacity(m.participants.len());
+        let mut blue_kills = 0u32;
+        let mut blue_gold = 0u32;
+        let mut red_kills = 0u32;
+        let mut red_gold = 0u32;
+
+        for (i, part) in m.participants.iter().enumerate() {
+            let is_self = part.riot_name.eq_ignore_ascii_case(&riot_id.game_name);
+            let slot = i % 5;
+            let tpl = &sample_builds[slot];
+            let (items, trinket, spells, keystone, sub, tier, div) = (
+                tpl.items,
+                tpl.trinket,
+                tpl.spells,
+                tpl.keystone,
+                tpl.sub,
+                tpl.tier,
+                tpl.div,
+            );
+            let team_won = part.team_id == winning_team;
+            let (
+                k,
+                d,
+                a,
+                cs,
+                jg,
+                gold,
+                dmg,
+                dmg_taken,
+                wards,
+                lvl,
+                p_items,
+                p_trinket,
+                p_spells,
+                p_key,
+                p_sub,
+                score,
+            ) = if is_self {
+                (
+                    m.kills,
+                    m.deaths,
+                    m.assists,
+                    m.cs,
+                    m.jungle_cs,
+                    m.gold,
+                    m.damage,
+                    m.damage * 7 / 10,
+                    m.vision_score.max(12),
+                    m.level,
+                    m.items.clone(),
+                    m.trinket_id,
+                    m.summoner_spells,
+                    m.keystone_id,
+                    m.sub_style_id,
+                    m.carry_score.unwrap_or(88),
+                )
+            } else if team_won {
+                (
+                    4 + (slot as u32 * 2) % 7,
+                    2 + (slot as u32) % 4,
+                    6 + (slot as u32 * 3) % 9,
+                    if slot == 4 {
+                        32
+                    } else {
+                        170 + slot as u32 * 14
+                    },
+                    if slot == 1 { 118 } else { 8 },
+                    11_400 + slot as u32 * 950,
+                    16_500 + slot as u32 * 3_400,
+                    18_000 + slot as u32 * 2_200,
+                    if slot == 4 { 34 } else { 11 + slot as u32 * 3 },
+                    15 + (slot as u32) % 3,
+                    items.to_vec(),
+                    trinket,
+                    spells,
+                    keystone,
+                    sub,
+                    74 + (slot as u32 * 3),
+                )
+            } else {
+                (
+                    2 + (slot as u32) % 5,
+                    5 + (slot as u32 * 2) % 5,
+                    4 + (slot as u32) % 6,
+                    if slot == 4 {
+                        28
+                    } else {
+                        148 + slot as u32 * 12
+                    },
+                    if slot == 1 { 96 } else { 4 },
+                    9_800 + slot as u32 * 700,
+                    13_200 + slot as u32 * 2_600,
+                    22_000 + slot as u32 * 2_800,
+                    if slot == 4 { 26 } else { 8 + slot as u32 * 2 },
+                    14 + (slot as u32) % 2,
+                    items.to_vec(),
+                    trinket,
+                    spells,
+                    keystone,
+                    sub,
+                    58 + (slot as u32 * 4),
+                )
+            };
+
+            if part.team_id == 100 {
+                blue_kills += k;
+                blue_gold += gold;
+            } else {
+                red_kills += k;
+                red_gold += gold;
+            }
+
+            players.push(MatchPlayerDetail {
+                riot_name: part.riot_name.clone(),
+                tag_line: part.tag_line.clone(),
+                champion_id: part.champion_id,
+                champion_name: part.champion_name.clone(),
+                team_id: part.team_id,
+                role: part.role,
+                level: lvl,
+                kills: k,
+                deaths: d,
+                assists: a,
+                cs,
+                jungle_cs: jg,
+                gold,
+                damage: dmg,
+                damage_taken: dmg_taken,
+                wards_placed: wards,
+                items: p_items,
+                trinket_id: p_trinket,
+                role_bound_item: 0,
+                summoner_spells: p_spells,
+                keystone_id: p_key,
+                sub_style_id: p_sub,
+                rank_tier: Some(tier.into()),
+                rank_division: Some(div.into()),
+                carry_score: Some(score),
+                damage_share: None,
+                gold_share: None,
+                kill_participation: None,
+            });
+        }
+
+        let frames = if m.win {
+            vec![
+                GoldDiffPoint {
+                    minute: 0.0,
+                    diff: 0,
+                },
+                GoldDiffPoint {
+                    minute: 5.0,
+                    diff: 280,
+                },
+                GoldDiffPoint {
+                    minute: 10.0,
+                    diff: -190,
+                },
+                GoldDiffPoint {
+                    minute: 15.0,
+                    diff: 820,
+                },
+                GoldDiffPoint {
+                    minute: 20.0,
+                    diff: 1640,
+                },
+                GoldDiffPoint {
+                    minute: 25.0,
+                    diff: 2350,
+                },
+                GoldDiffPoint {
+                    minute: 30.0,
+                    diff: 3120,
+                },
+            ]
+        } else {
+            vec![
+                GoldDiffPoint {
+                    minute: 0.0,
+                    diff: 0,
+                },
+                GoldDiffPoint {
+                    minute: 5.0,
+                    diff: 140,
+                },
+                GoldDiffPoint {
+                    minute: 10.0,
+                    diff: -420,
+                },
+                GoldDiffPoint {
+                    minute: 15.0,
+                    diff: -960,
+                },
+                GoldDiffPoint {
+                    minute: 20.0,
+                    diff: -1480,
+                },
+                GoldDiffPoint {
+                    minute: 25.0,
+                    diff: -1820,
+                },
+            ]
+        };
+
+        map.insert(
+            m.match_id.clone(),
+            MatchDetail {
+                match_id: m.match_id.clone(),
+                winning_team,
+                team_blue: TeamObjectives {
+                    kills: blue_kills,
+                    gold: blue_gold,
+                    barons: if winning_team == 100 { 1 } else { 0 },
+                    dragons: if winning_team == 100 { 3 } else { 1 },
+                    heralds: if winning_team == 100 { 1 } else { 0 },
+                    towers: if winning_team == 100 { 9 } else { 3 },
+                    inhibitors: if winning_team == 100 { 2 } else { 0 },
+                },
+                team_red: TeamObjectives {
+                    kills: red_kills,
+                    gold: red_gold,
+                    barons: if winning_team == 200 { 1 } else { 0 },
+                    dragons: if winning_team == 200 { 3 } else { 1 },
+                    heralds: if winning_team == 200 { 1 } else { 0 },
+                    towers: if winning_team == 200 { 9 } else { 3 },
+                    inhibitors: if winning_team == 200 { 2 } else { 0 },
+                },
+                players,
+                primary_style: 8100,
+                sub_style: m.sub_style_id,
+                runes: vec![m.keystone_id, 8139, 8138, 8106, 8226, 8210],
+                stat_shards: vec![5008, 5008, 5001],
+                skill_path: vec![
+                    "Q", "E", "W", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E", "R",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                gold_diff_frames: frames,
+            },
+        );
+    }
+    map
+}
+
 pub(crate) fn should_hibernate(
     phase: GameflowPhase,
     previous: GameflowPhase,
@@ -1741,6 +3546,13 @@ pub(crate) fn overlay_should_show(
         OverlayDisplayMode::Always => true,
         OverlayDisplayMode::Hold => tab_held,
     }
+}
+
+fn is_draft_lane(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Top | Role::Jungle | Role::Mid | Role::Adc | Role::Support
+    )
 }
 
 fn lane_or(role: Role, fallback: Role) -> Role {
@@ -2340,5 +4152,99 @@ mod tests {
         assert_eq!(next.item_id, 3031);
         assert!(next.affordable_now);
         assert_eq!(next.remaining_gold, 2300);
+    }
+
+    #[test]
+    fn live_seat_follows_the_clicked_riot_id() {
+        let live = preview_live_state();
+        let gold = compute_gold_diff(&live, &preview_item_catalog(), &[]);
+        let jinx = RiotId::parse("jinx#na1", Region::Na1).expect("jinx");
+        let seat = live_seat_for_profile(&jinx, &live, gold.as_ref(), |id| format!("Item {id}"))
+            .expect("jinx seat");
+        assert!(seat.is_local);
+        assert_eq!(seat.champion, "Jinx");
+        assert_eq!(seat.role, "ADC");
+        assert_eq!(seat.team, "Blue");
+        assert_eq!(seat.queue, "Ranked Solo");
+        let score = seat.score.expect("scoreboard");
+        assert_eq!(score.kills, 4);
+        assert_eq!(score.deaths, 1);
+        assert_eq!(score.assists, 6);
+        assert_eq!(score.creep_score, 168);
+        assert_eq!(score.current_gold, Some(2400));
+        assert!(score.gold_per_min.is_some());
+        assert!(score.items.iter().any(|item| item.contains("1038")));
+
+        let camille = RiotId::parse("Camille#NA1", Region::Na1).expect("camille");
+        let enemy = live_seat_for_profile(&camille, &live, gold.as_ref(), |_| String::new())
+            .expect("camille seat");
+        assert!(!enemy.is_local);
+        assert_eq!(enemy.team, "Red");
+        assert_eq!(enemy.role, "TOP");
+        assert!(enemy.score.unwrap().current_gold.is_none());
+
+        let other_tag = RiotId::parse("Jinx#EUW", Region::Euw1).expect("other tag");
+        assert!(live_seat_for_profile(&other_tag, &live, None, |_| String::new()).is_none());
+        assert!(riot_ids_match(
+            &jinx,
+            &RiotId::parse("Jinx#NA1", Region::Kr).unwrap()
+        ));
+        assert!(!riot_ids_match(&jinx, &other_tag));
+    }
+
+    #[test]
+    fn scouting_seat_opens_that_players_dashboard_context() {
+        let ahri = RiotId::new("Ahri", "NA1", Region::Na1);
+        let scouting = LiveGameScouting {
+            queue: QueueType::RankedSolo,
+            game_length_secs: 754,
+            team_order: vec![yumyum_core::LiveScoutingPlayer {
+                riot_id: ahri.clone(),
+                champion_id: 103,
+                champion_name: "Ahri".into(),
+                role: Role::Mid,
+                on_role: true,
+                rank: Some(RankedEntry {
+                    queue: QueueType::RankedSolo,
+                    tier: "EMERALD".into(),
+                    division: "II".into(),
+                    lp: 40,
+                    wins: 20,
+                    losses: 10,
+                }),
+                champ_wins: 8,
+                champ_losses: 3,
+                tags: vec![PlayerTag {
+                    label: "Hot streak".into(),
+                    tooltip: String::new(),
+                    sentiment: TagSentiment::Positive,
+                }],
+                is_anonymous: false,
+            }],
+            team_chaos: vec![yumyum_core::LiveScoutingPlayer {
+                riot_id: RiotId::new("Bot", "NA1", Region::Na1),
+                champion_id: 1,
+                champion_name: "Annie".into(),
+                role: Role::Mid,
+                on_role: false,
+                rank: None,
+                champ_wins: 0,
+                champ_losses: 0,
+                tags: Vec::new(),
+                is_anonymous: true,
+            }],
+        };
+        let seat = scouting_seat_for_profile(&ahri, &scouting, true).expect("ahri");
+        assert_eq!(seat.champion, "Ahri");
+        assert_eq!(seat.role, "MID");
+        assert_eq!(seat.team, "Blue");
+        assert_eq!(seat.clock, "12:34");
+        assert_eq!(seat.rank.as_deref(), Some("Emerald II · 40 LP"));
+        assert_eq!(seat.champion_record.as_deref(), Some("8W 3L"));
+        assert_eq!(seat.on_role, Some(true));
+        assert_eq!(seat.tags, vec!["Hot streak".to_string()]);
+        assert!(seat.score.is_none());
+        let bot = RiotId::new("Bot", "NA1", Region::Na1);
+        assert!(scouting_seat_for_profile(&bot, &scouting, false).is_none());
     }
 }

@@ -1,12 +1,13 @@
 use gpui::{
     AnyElement, Context, Entity, IntoElement, Render, Subscription, Window, div, prelude::*, px,
 };
-use yumyum_core::{GameId, TftDataProvider};
+use yumyum_core::{GameId, GameflowPhase, TftDataProvider};
 use yumyum_providers::{ProfileRoute, StubTftProvider, route_profile};
 
 use crate::state::{AppState, AppTab};
 use crate::theme;
 use crate::ui::builds_view::builds_view;
+use crate::ui::draft_view::draft_view;
 use crate::ui::format::{data_source_label, phase_label};
 use crate::ui::live_view::live_view;
 use crate::ui::profile_view::profile_view;
@@ -21,6 +22,8 @@ pub struct MainWindowView {
     pub api_key_input: Entity<TextInput>,
     pub champion_input: Entity<TextInput>,
     pub opponent_input: Entity<TextInput>,
+    pub draft_search_input: Entity<TextInput>,
+    image_cache: Entity<gpui::RetainAllImageCache>,
     #[allow(dead_code)]
     input_sync: Option<Subscription>,
 }
@@ -81,12 +84,25 @@ impl MainWindowView {
                 },
             )
         });
+        let draft_state = state.downgrade();
+        let draft_search_input = cx.new(move |cx| {
+            TextInput::new("draft-search", "Search champion", false, String::new(), cx).on_change(
+                move |text, cx| {
+                    draft_state
+                        .update(cx, |state, cx| state.set_draft_search(text, cx))
+                        .ok();
+                },
+            )
+        });
+        let image_cache = gpui::RetainAllImageCache::new(cx);
         let mut view = Self {
             state,
             search_input,
             api_key_input,
             champion_input,
             opponent_input,
+            draft_search_input,
+            image_cache,
             input_sync: None,
         };
         view.install_sync(cx);
@@ -95,12 +111,13 @@ impl MainWindowView {
 
     fn install_sync(&mut self, cx: &mut Context<Self>) {
         self.input_sync = Some(cx.observe(&self.state, |this, _, cx| {
-            let (search_text, champion, opponent) = {
+            let (search_text, champion, opponent, draft_search) = {
                 let state = this.state.read(cx);
                 (
                     state.search_text.clone(),
                     state.manual_champion_query.clone(),
                     state.manual_opponent_query.clone(),
+                    state.draft_search.clone(),
                 )
             };
             this.search_input.update(cx, |input, cx| {
@@ -118,12 +135,17 @@ impl MainWindowView {
                     input.set_text_silent(opponent, cx);
                 }
             });
+            this.draft_search_input.update(cx, |input, cx| {
+                if input.content() != draft_search {
+                    input.set_text_silent(draft_search, cx);
+                }
+            });
         }));
     }
 }
 
 impl Render for MainWindowView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = {
             let state = self.state.read(cx);
             TopSnapshot {
@@ -142,6 +164,7 @@ impl Render for MainWindowView {
                 lp_delta: state.last_lp_delta,
                 loading: state.profile_loading,
                 update_ready: update::phase_update_ready(&state.update_phase),
+                in_champ_select: state.gameflow_phase == GameflowPhase::ChampSelect,
                 recent: state
                     .recent_searches
                     .iter()
@@ -150,27 +173,31 @@ impl Render for MainWindowView {
             }
         };
 
-        div()
-            .flex()
-            .flex_col()
+        gpui::image_cache(self.image_cache.clone())
             .size_full()
-            .bg(theme::canvas())
-            .text_color(theme::text_primary())
-            .font_family(".SystemUIFont")
-            .child(top_bar(self, &snapshot, cx))
             .child(
                 div()
                     .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(nav_rail(&snapshot, cx))
+                    .flex_col()
+                    .size_full()
+                    .bg(theme::canvas())
+                    .text_color(theme::text_primary())
+                    .font_family(".SystemUIFont")
+                    .child(top_bar(self, &snapshot, cx))
                     .child(
                         div()
+                            .flex()
                             .flex_1()
-                            .min_w(px(0.))
-                            .h_full()
-                            .p(px(16.))
-                            .child(body(self, &snapshot, cx)),
+                            .min_h(px(0.))
+                            .child(nav_rail(&snapshot, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .h_full()
+                                    .p(px(16.))
+                                    .child(body(self, &snapshot, window, cx)),
+                            ),
                     ),
             )
     }
@@ -188,6 +215,7 @@ struct TopSnapshot {
     lp_delta: Option<i32>,
     loading: bool,
     update_ready: bool,
+    in_champ_select: bool,
     recent: Vec<yumyum_core::RiotId>,
 }
 
@@ -282,10 +310,10 @@ fn top_bar(
                 this.state.update(cx, |state, cx| state.toggle_preview(cx));
             }),
         ))
-        .child(lcu_pill(snapshot))
+        .child(lcu_pill(snapshot, cx))
 }
 
-fn lcu_pill(snapshot: &TopSnapshot) -> impl IntoElement {
+fn lcu_pill(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
     let status = if snapshot.connected {
         format!(
             "LCU: Connected · {} · {} · {}",
@@ -299,11 +327,13 @@ fn lcu_pill(snapshot: &TopSnapshot) -> impl IntoElement {
         .map(|delta| format!("  LP {delta:+}"))
         .unwrap_or_default();
     div()
+        .id("lcu-open-profile")
         .px(px(10.))
         .h(px(28.))
         .flex()
         .items_center()
         .rounded(px(999.))
+        .cursor(gpui::CursorStyle::PointingHand)
         .bg(theme::elevated())
         .border_1()
         .border_color(if snapshot.connected {
@@ -311,6 +341,11 @@ fn lcu_pill(snapshot: &TopSnapshot) -> impl IntoElement {
         } else {
             theme::border()
         })
+        .hover(|style| style.bg(theme::canvas()))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.state
+                .update(cx, |state, cx| state.open_client_profile(cx));
+        }))
         .text_xs()
         .child(t(format!("{status}{lp}")))
 }
@@ -337,7 +372,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
     for (index, riot) in snapshot.recent.iter().enumerate() {
         let riot = riot.clone();
         let label = riot.display();
-        recent.push(pill_button(
+        recent.push(div().w_full().overflow_hidden().child(pill_button(
             ("recent-search", index),
             label,
             false,
@@ -346,10 +381,12 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
                 this.state
                     .update(cx, |state, cx| state.open_recent(riot, cx));
             }),
-        ));
+        )));
     }
     div()
-        .w(px(212.))
+        .w(px(200.))
+        .flex_shrink_0()
+        .overflow_hidden()
         .h_full()
         .p(px(12.))
         .flex()
@@ -364,6 +401,18 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             AppTab::Profile,
             snapshot.tab,
             false,
+            true,
+            false,
+            cx,
+        ))
+        .child(nav_button(
+            "nav-draft",
+            "Draft",
+            AppTab::Draft,
+            snapshot.tab,
+            false,
+            false,
+            snapshot.in_champ_select,
             cx,
         ))
         .child(nav_button(
@@ -372,6 +421,8 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             AppTab::LiveGame,
             snapshot.tab,
             false,
+            false,
+            false,
             cx,
         ))
         .child(nav_button(
@@ -379,6 +430,8 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             "Builds",
             AppTab::Builds,
             snapshot.tab,
+            false,
+            false,
             false,
             cx,
         ))
@@ -392,6 +445,8 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             AppTab::Settings,
             snapshot.tab,
             snapshot.update_ready,
+            false,
+            false,
             cx,
         ))
         .child(div().flex_1())
@@ -408,6 +463,8 @@ fn nav_button(
     tab: AppTab,
     current: AppTab,
     highlight: bool,
+    opens_client: bool,
+    live: bool,
     cx: &mut Context<MainWindowView>,
 ) -> impl IntoElement {
     let active = tab == current;
@@ -417,6 +474,7 @@ fn nav_button(
         .px(px(10.))
         .flex()
         .items_center()
+        .gap(px(8.))
         .rounded(px(8.))
         .cursor(gpui::CursorStyle::PointingHand)
         .bg(if active {
@@ -430,21 +488,42 @@ fn nav_button(
             theme::text_primary()
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.update(cx, |state, cx| state.set_tab(tab, cx));
+            this.state.update(cx, |state, cx| {
+                if opens_client {
+                    state.open_client_profile(cx);
+                } else {
+                    state.set_tab(tab, cx);
+                }
+            });
         }))
+        .when(live, |row| {
+            row.child(
+                div()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded(px(999.))
+                    .bg(theme::green_win())
+                    .flex_shrink_0(),
+            )
+        })
         .child(t(label))
 }
 
 fn body(
     view: &MainWindowView,
     snapshot: &TopSnapshot,
+    window: &Window,
     cx: &mut Context<MainWindowView>,
 ) -> impl IntoElement {
-    if snapshot.game == GameId::Tft && snapshot.tab != AppTab::Settings {
+    if snapshot.game == GameId::Tft
+        && snapshot.tab != AppTab::Settings
+        && snapshot.tab != AppTab::Draft
+    {
         return tft_view(view, cx);
     }
     match snapshot.tab {
-        AppTab::Profile => profile_view(view, cx),
+        AppTab::Profile => profile_view(view, window, cx),
+        AppTab::Draft => draft_view(view, cx),
         AppTab::LiveGame => live_view(view, cx),
         AppTab::Builds => builds_view(view, cx),
         AppTab::Settings => settings_view(view, cx),
@@ -542,9 +621,9 @@ fn status_card(title: &str, body: &str) -> AnyElement {
 
 fn route_label(route: ProfileRoute) -> &'static str {
     match route {
-        ProfileRoute::Ugg => "U.GG public",
+        ProfileRoute::Opgg => "OP.GG",
         ProfileRoute::Riot => "Riot official",
-        ProfileRoute::RiotThenUgg => "Riot, then U.GG",
+        ProfileRoute::RiotThenOpgg => "Riot, then OP.GG",
         ProfileRoute::MissingRiotKey => "needs a Riot API key",
     }
 }

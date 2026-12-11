@@ -37,6 +37,8 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             auto_items: state.config.auto_import_items,
             auto_spells: state.config.auto_import_spells,
             flash_on_f: state.config.flash_on_f,
+            draft_auto_switch: state.config.draft_auto_switch,
+            draft_show_hovers: state.config.draft_show_hover_picks,
             status: state.settings_status.clone(),
             update: state.update_phase.clone(),
         }
@@ -54,6 +56,7 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
         .child(performance_card(&model, cx))
         .child(overlay_card(&model, cx))
         .child(import_card(&model, cx))
+        .child(draft_card(&model, cx))
         .into_any_element()
 }
 
@@ -81,6 +84,8 @@ struct SettingsModel {
     auto_items: bool,
     auto_spells: bool,
     flash_on_f: bool,
+    draft_auto_switch: bool,
+    draft_show_hovers: bool,
     status: Option<String>,
     update: UpdatePhase,
 }
@@ -181,7 +186,10 @@ fn source_card(
         .gap(px(8.))
         .child(section_label("DATA SOURCE"))
         .child(muted(
-            "Hybrid prefers the official Riot API when a key is set, then U.GG. Builds always come from U.GG.",
+            "Riot Data Dragon caches static assets for each patch. The optional Riot Official API loads profiles and live spectator games. OP.GG MCP (op.gg) supplies builds and public profiles, with builds cached 24 hours on disk and profiles cached 15 minutes.",
+        ))
+        .child(muted(
+            "Build & meta data powered by OP.GG (op.gg) with 24h local caching.",
         ))
         .child(
             div()
@@ -196,8 +204,8 @@ fn source_card(
                     cx,
                 ))
                 .child(mode_button(
-                    "mode-ugg",
-                    DataSourceMode::UggPublicOnly,
+                    "mode-opgg",
+                    DataSourceMode::OpggMcpOnly,
                     model.mode,
                     cx,
                 )),
@@ -567,6 +575,38 @@ fn import_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyEl
                     model.flash_on_f,
                     cx,
                     |state, on, cx| state.set_flash_on_f(on, cx),
+                )),
+        )
+        .into_any_element()
+}
+
+fn draft_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    card()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(section_label("DRAFT ASSISTANT"))
+        .child(muted(
+            "Opens the Draft tab when champ select starts, and shows hovered champions before they lock. Suggestions use OP.GG meta, Riot mastery, and a local team curve.",
+        ))
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .flex_wrap()
+                .child(bool_toggle(
+                    "draft-auto-switch",
+                    "Auto-switch to Draft",
+                    model.draft_auto_switch,
+                    cx,
+                    |state, on, cx| state.set_draft_auto_switch(on, cx),
+                ))
+                .child(bool_toggle(
+                    "draft-show-hovers",
+                    "Show Hover Picks",
+                    model.draft_show_hovers,
+                    cx,
+                    |state, on, cx| state.set_draft_show_hovers(on, cx),
                 )),
         )
         .into_any_element()

@@ -1,4 +1,6 @@
 mod builds_view;
+mod charts;
+mod draft_view;
 mod format;
 mod live_view;
 mod main_window;

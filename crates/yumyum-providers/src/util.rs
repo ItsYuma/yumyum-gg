@@ -81,23 +81,7 @@ pub fn json_str<'a>(v: Option<&'a Value>) -> &'a str {
     v.and_then(Value::as_str).unwrap_or("")
 }
 
-pub fn json_id(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => {
-            if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else {
-                n.to_string()
-            }
-        }
-        _ => String::new(),
-    }
-}
-
-/// U.GG sometimes emits epoch seconds and sometimes epoch milliseconds.
+/// Accepts epoch seconds or epoch milliseconds.
 pub fn normalize_epoch_ms(raw: i64) -> i64 {
     if raw <= 0 {
         0
@@ -110,28 +94,6 @@ pub fn normalize_epoch_ms(raw: i64) -> i64 {
 
 pub fn normalize_duration_secs(raw: u32) -> u32 {
     if raw > 100_000 { raw / 1000 } else { raw }
-}
-
-pub fn warn_unexpected(field: &str, value: &Value) {
-    if value.is_null() {
-        return;
-    }
-    tracing::warn!(
-        field,
-        kind = json_kind(value),
-        "optional field had an unexpected type; defaulting"
-    );
-}
-
-pub fn json_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
 }
 
 pub fn build_http_client() -> reqwest::Client {

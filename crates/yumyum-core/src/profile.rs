@@ -151,9 +151,123 @@ pub struct MatchSummary {
     pub duration_secs: u32,
     pub creation_epoch_ms: i64,
     pub items: Vec<u32>,
+    #[serde(default)]
+    pub trinket_id: u32,
+    #[serde(default)]
+    pub summoner_spells: [u32; 2],
+    #[serde(default)]
+    pub keystone_id: u32,
+    #[serde(default)]
+    pub sub_style_id: u32,
+    #[serde(default)]
+    pub max_multikill: u32,
+    #[serde(default)]
+    pub version: String,
     pub lp_delta: Option<i32>,
     pub carry_score: Option<u32>,
     pub participants: Vec<MatchParticipant>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamObjectives {
+    pub kills: u32,
+    pub gold: u32,
+    pub barons: u32,
+    pub dragons: u32,
+    pub heralds: u32,
+    pub towers: u32,
+    pub inhibitors: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchPlayerDetail {
+    pub riot_name: String,
+    pub tag_line: String,
+    pub champion_id: u32,
+    pub champion_name: String,
+    pub team_id: u32,
+    pub role: Role,
+    pub level: u32,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub cs: u32,
+    pub jungle_cs: u32,
+    pub gold: u32,
+    pub damage: u32,
+    pub damage_taken: u32,
+    pub wards_placed: u32,
+    pub items: Vec<u32>,
+    pub trinket_id: u32,
+    pub role_bound_item: u32,
+    pub summoner_spells: [u32; 2],
+    pub keystone_id: u32,
+    pub sub_style_id: u32,
+    pub rank_tier: Option<String>,
+    pub rank_division: Option<String>,
+    pub carry_score: Option<u32>,
+    pub damage_share: Option<f32>,
+    pub gold_share: Option<f32>,
+    pub kill_participation: Option<f32>,
+}
+
+impl MatchPlayerDetail {
+    pub fn total_cs(&self) -> u32 {
+        self.cs + self.jungle_cs
+    }
+
+    pub fn kda_ratio(&self) -> f32 {
+        compute_kda_ratio(self.kills as f32, self.deaths as f32, self.assists as f32)
+    }
+
+    pub fn rank_short(&self) -> Option<String> {
+        let tier = self.rank_tier.as_deref()?.trim();
+        if tier.is_empty() || tier.eq_ignore_ascii_case("UNRANKED") {
+            return None;
+        }
+        let upper = tier.to_ascii_uppercase();
+        let short = match upper.as_str() {
+            "IRON" => "Iron",
+            "BRONZE" => "Bronze",
+            "SILVER" => "Silver",
+            "GOLD" => "Gold",
+            "PLATINUM" => "Plat",
+            "EMERALD" => "Emerald",
+            "DIAMOND" => "Diamond",
+            "MASTER" => "Master",
+            "GRANDMASTER" => "GM",
+            "CHALLENGER" => "Chall",
+            _ => return None,
+        };
+        if matches!(upper.as_str(), "MASTER" | "GRANDMASTER" | "CHALLENGER") {
+            Some(short.to_string())
+        } else if let Some(div) = self.rank_division.as_deref().filter(|d| !d.is_empty()) {
+            Some(format!("{short} {div}"))
+        } else {
+            Some(short.to_string())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GoldDiffPoint {
+    pub minute: f32,
+    pub diff: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchDetail {
+    pub match_id: String,
+    pub winning_team: u32,
+    pub team_blue: TeamObjectives,
+    pub team_red: TeamObjectives,
+    pub players: Vec<MatchPlayerDetail>,
+    pub primary_style: u32,
+    pub sub_style: u32,
+    pub runes: Vec<u32>,
+    pub stat_shards: Vec<u32>,
+    pub skill_path: Vec<String>,
+    pub gold_diff_frames: Vec<GoldDiffPoint>,
 }
 
 impl MatchSummary {
@@ -389,5 +503,50 @@ fn capitalize(s: &str) -> String {
         Some(first) => {
             first.to_uppercase().collect::<String>() + &chars.as_str().to_ascii_lowercase()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_match_summary_deserializes_with_zero_defaults() {
+        let legacy = serde_json::json!({
+            "match_id": "EUW1_12345",
+            "game_id": "lol",
+            "queue": "RankedSolo",
+            "champion_id": 103,
+            "champion_name": "Ahri",
+            "role": "mid",
+            "win": true,
+            "is_remake": false,
+            "kills": 8,
+            "deaths": 2,
+            "assists": 7,
+            "cs": 200,
+            "jungle_cs": 10,
+            "gold": 14000,
+            "damage": 28000,
+            "vision_score": 25,
+            "kill_participation": 65.0,
+            "level": 16,
+            "duration_secs": 1800,
+            "creation_epoch_ms": 1765400000000i64,
+            "items": [6655, 3089, 3020],
+            "lp_delta": 22,
+            "carry_score": 89,
+            "participants": []
+        });
+
+        let summary: MatchSummary = serde_json::from_value(legacy).expect("legacy match summary");
+        assert_eq!(summary.match_id, "EUW1_12345");
+        assert_eq!(summary.items, vec![6655, 3089, 3020]);
+        assert_eq!(summary.trinket_id, 0);
+        assert_eq!(summary.summoner_spells, [0, 0]);
+        assert_eq!(summary.keystone_id, 0);
+        assert_eq!(summary.sub_style_id, 0);
+        assert_eq!(summary.max_multikill, 0);
+        assert_eq!(summary.lp_delta, Some(22));
     }
 }

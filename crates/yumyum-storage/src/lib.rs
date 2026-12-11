@@ -12,9 +12,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
-use yumyum_core::{AppConfig, GameId, LpSnapshot, PlayerProfile, Region, RiotId, compute_lp_delta};
+use yumyum_core::{
+    AppConfig, ChampionBuild, DraftMetaTable, GameId, LpSnapshot, PlayerProfile, Region, RiotId,
+    compute_lp_delta,
+};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_RECENT_SEARCHES_PER_GAME: i64 = 8;
 
 /// Shared, cloneable handle to the YumYum.gg database.
@@ -119,34 +122,49 @@ impl Storage {
         riot_id: &RiotId,
         max_age_secs: i64,
     ) -> Result<Option<PlayerProfile>> {
-        let row = {
-            let conn = self.lock()?;
-            conn.query_row(
-                "SELECT json, updated_at
-                 FROM cached_profiles
-                 WHERE game_id = ?1 AND region = ?2 AND riot_key = ?3",
-                params![
-                    game.as_str(),
-                    riot_id.region.platform_id(),
-                    riot_cache_key(riot_id)
-                ],
-                |row| {
-                    let json: String = row.get(0)?;
-                    let updated_at: i64 = row.get(1)?;
-                    Ok((json, updated_at))
-                },
-            )
-            .optional()
-            .context("read cached profile")?
-        };
-        let Some((json, updated_at)) = row else {
+        let Some((json, updated_at)) = self.read_profile_row(game, riot_id)? else {
             return Ok(None);
         };
         if cache_is_stale(updated_at, unix_secs(), max_age_secs) {
             return Ok(None);
         }
-        let profile = serde_json::from_str(&json).context("decode cached player profile")?;
-        Ok(Some(profile))
+        decode_profile(&json).map(Some)
+    }
+
+    /// Returns a cached profile regardless of age.
+    ///
+    /// Used when OP.GG or Riot is rate-limited or unavailable and a previous
+    /// snapshot is better than an empty profile.
+    pub fn get_cached_profile_stale(
+        &self,
+        game: GameId,
+        riot_id: &RiotId,
+    ) -> Result<Option<PlayerProfile>> {
+        let Some((json, _)) = self.read_profile_row(game, riot_id)? else {
+            return Ok(None);
+        };
+        decode_profile(&json).map(Some)
+    }
+
+    fn read_profile_row(&self, game: GameId, riot_id: &RiotId) -> Result<Option<(String, i64)>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT json, updated_at
+             FROM cached_profiles
+             WHERE game_id = ?1 AND region = ?2 AND riot_key = ?3",
+            params![
+                game.as_str(),
+                riot_id.region.platform_id(),
+                riot_cache_key(riot_id)
+            ],
+            |row| {
+                let json: String = row.get(0)?;
+                let updated_at: i64 = row.get(1)?;
+                Ok((json, updated_at))
+            },
+        )
+        .optional()
+        .context("read cached profile")
     }
 
     /// Inserts or replaces a profile, keyed by game, region, and lowercased Riot ID.
@@ -169,6 +187,148 @@ impl Storage {
         )
         .context("upsert cached profile")?;
         Ok(())
+    }
+
+    /// Returns cached builds when the patch matches and the row is younger than `max_age_secs`.
+    ///
+    /// A different Data Dragon patch is a miss so a new patch refetches from OP.GG.
+    /// An unknown key yields `Ok(None)`.
+    pub fn get_cached_builds(
+        &self,
+        cache_key: &str,
+        expected_patch: Option<&str>,
+        max_age_secs: i64,
+    ) -> Result<Option<Vec<ChampionBuild>>> {
+        let Some((patch, json, updated_at)) = self.read_build_row(cache_key)? else {
+            return Ok(None);
+        };
+        if expected_patch.is_some_and(|expected| expected != patch) {
+            return Ok(None);
+        }
+        if cache_is_stale(updated_at, unix_secs(), max_age_secs) {
+            return Ok(None);
+        }
+        decode_builds(&json).map(Some)
+    }
+
+    /// Returns cached builds regardless of age or patch.
+    ///
+    /// Used when OP.GG answers 429 or 5xx and the last good build is still useful.
+    pub fn get_cached_builds_stale(&self, cache_key: &str) -> Result<Option<Vec<ChampionBuild>>> {
+        let Some((_, json, _)) = self.read_build_row(cache_key)? else {
+            return Ok(None);
+        };
+        decode_builds(&json).map(Some)
+    }
+
+    /// Inserts or replaces the build list for `cache_key`.
+    pub fn upsert_builds(
+        &self,
+        cache_key: &str,
+        patch: &str,
+        builds: &[ChampionBuild],
+    ) -> Result<()> {
+        let json = serde_json::to_string(builds).context("encode cached builds")?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO cached_builds (cache_key, patch, json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                patch = excluded.patch,
+                json = excluded.json,
+                updated_at = excluded.updated_at",
+            params![cache_key, patch, json, unix_secs()],
+        )
+        .context("upsert cached builds")?;
+        Ok(())
+    }
+
+    /// Fresh OP.GG lane meta for `patch`, younger than `max_age_secs`.
+    pub fn get_draft_meta(&self, patch: &str, max_age_secs: i64) -> Result<Option<DraftMetaTable>> {
+        let Some((json, updated_at)) = self.read_draft_meta_row(patch)? else {
+            return Ok(None);
+        };
+        if cache_is_stale(updated_at, unix_secs(), max_age_secs) {
+            return Ok(None);
+        }
+        decode_draft_meta(&json).map(Some)
+    }
+
+    /// Last stored lane meta for `patch`, including expired rows.
+    pub fn get_draft_meta_stale(&self, patch: &str) -> Result<Option<DraftMetaTable>> {
+        let Some((json, _)) = self.read_draft_meta_row(patch)? else {
+            return Ok(None);
+        };
+        decode_draft_meta(&json).map(Some)
+    }
+
+    /// Newest lane meta of any patch. Used when the live patch is offline.
+    pub fn get_latest_draft_meta(&self) -> Result<Option<DraftMetaTable>> {
+        let conn = self.lock()?;
+        let json = conn
+            .query_row(
+                "SELECT json FROM draft_meta_cache ORDER BY updated_at DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .context("read latest draft meta")?;
+        match json {
+            Some(json) => decode_draft_meta(&json).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Inserts or replaces the lane meta table for its patch.
+    pub fn upsert_draft_meta(&self, table: &DraftMetaTable) -> Result<()> {
+        let json = serde_json::to_string(table).context("encode draft meta")?;
+        let updated_at = if table.updated_at_epoch > 0 {
+            table.updated_at_epoch
+        } else {
+            unix_secs()
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO draft_meta_cache (patch, json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(patch) DO UPDATE SET
+                json = excluded.json,
+                updated_at = excluded.updated_at",
+            params![table.patch, json, updated_at],
+        )
+        .context("upsert draft meta")?;
+        Ok(())
+    }
+
+    fn read_draft_meta_row(&self, patch: &str) -> Result<Option<(String, i64)>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT json, updated_at FROM draft_meta_cache WHERE patch = ?1",
+            params![patch],
+            |row| {
+                let json: String = row.get(0)?;
+                let updated_at: i64 = row.get(1)?;
+                Ok((json, updated_at))
+            },
+        )
+        .optional()
+        .context("read draft meta")
+    }
+
+    fn read_build_row(&self, cache_key: &str) -> Result<Option<(String, String, i64)>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT patch, json, updated_at FROM cached_builds WHERE cache_key = ?1",
+            params![cache_key],
+            |row| {
+                let patch: String = row.get(0)?;
+                let json: String = row.get(1)?;
+                let updated_at: i64 = row.get(2)?;
+                Ok((patch, json, updated_at))
+            },
+        )
+        .optional()
+        .context("read cached builds")
     }
 
     /// Records an LP snapshot when rank or W-L changed since the latest row.
@@ -528,7 +688,15 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
     }
 
     let tx = conn.transaction().context("begin schema migration")?;
-    tx.execute_batch(SCHEMA_V1).context("apply schema v1")?;
+    if version < 1 {
+        tx.execute_batch(SCHEMA_V1).context("apply schema v1")?;
+    }
+    if version < 2 {
+        tx.execute_batch(SCHEMA_V2).context("apply schema v2")?;
+    }
+    if version < 3 {
+        tx.execute_batch(SCHEMA_V3).context("apply schema v3")?;
+    }
     tx.execute(
         "INSERT INTO schema_meta (id, version) VALUES (1, ?1)
          ON CONFLICT(id) DO UPDATE SET version = excluded.version",
@@ -536,8 +704,24 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
     )
     .context("record schema version")?;
     tx.commit().context("commit schema migration")?;
-    tracing::debug!(version = SCHEMA_VERSION, "applied yumyum-storage schema");
+    tracing::debug!(
+        from = version,
+        version = SCHEMA_VERSION,
+        "applied yumyum-storage schema"
+    );
     Ok(())
+}
+
+fn decode_profile(json: &str) -> Result<PlayerProfile> {
+    serde_json::from_str(json).context("decode cached player profile")
+}
+
+fn decode_builds(json: &str) -> Result<Vec<ChampionBuild>> {
+    serde_json::from_str(json).context("decode cached builds")
+}
+
+fn decode_draft_meta(json: &str) -> Result<DraftMetaTable> {
+    serde_json::from_str(json).context("decode cached draft meta")
 }
 
 const SCHEMA_V1: &str = "
@@ -597,6 +781,23 @@ CREATE TABLE IF NOT EXISTS tft_comps_cache (
 );
 ";
 
+const SCHEMA_V2: &str = "
+CREATE TABLE IF NOT EXISTS cached_builds (
+    cache_key TEXT PRIMARY KEY,
+    patch TEXT NOT NULL,
+    json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+";
+
+const SCHEMA_V3: &str = "
+CREATE TABLE IF NOT EXISTS draft_meta_cache (
+    patch TEXT PRIMARY KEY,
+    json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+";
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -604,11 +805,12 @@ mod tests {
 
     use rusqlite::params;
     use yumyum_core::{
-        AppConfig, DataSourceMode, GameId, LpSnapshot, OverlayDisplayMode, PlayerProfile,
-        PlayerTag, QueueType, RankedEntry, Region, RiotId, TagSentiment,
+        AppConfig, BuildDamageStyle, ChampionBuild, DataSourceMode, GameId, ItemOption, LpSnapshot,
+        OverlayDisplayMode, PlayerProfile, PlayerTag, QueueType, RankedEntry, Region, RiotId, Role,
+        TagSentiment,
     };
 
-    use super::{Storage, cache_is_stale};
+    use super::{SCHEMA_V1, Storage, cache_is_stale};
 
     struct TestDir(PathBuf);
 
@@ -1131,15 +1333,17 @@ mod tests {
     #[test]
     fn schema_is_versioned_and_file_pragmas_survive_reopen() {
         let storage = memory();
-        assert_eq!(schema_version(&storage), 1);
+        assert_eq!(schema_version(&storage), 3);
         for table in [
             "schema_meta",
             "app_config",
             "cached_profiles",
+            "cached_builds",
             "lp_snapshots",
             "ddragon_cache",
             "recent_searches",
             "tft_comps_cache",
+            "draft_meta_cache",
         ] {
             assert!(table_exists(&storage, table), "missing table {table}");
         }
@@ -1182,13 +1386,198 @@ mod tests {
             assert_eq!(pragma_string(&file_db, "journal_mode"), "wal");
             assert_low_ram_pragmas(&file_db);
             assert_eq!(mmap_size(&file_db), Some(0));
-            assert_eq!(schema_version(&file_db), 1);
+            assert_eq!(schema_version(&file_db), 3);
             file_db.save_config(&cfg).unwrap();
         }
         let reopened = Storage::open_path(&path).unwrap();
         assert_eq!(reopened.load_config().unwrap(), cfg);
-        assert_eq!(schema_version(&reopened), 1);
+        assert_eq!(schema_version(&reopened), 3);
         assert_eq!(pragma_string(&reopened, "journal_mode"), "wal");
+    }
+
+    #[test]
+    fn schema_v1_migrates_to_v2_without_dropping_rows() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("v1.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    version INTEGER NOT NULL
+                );
+                INSERT INTO schema_meta (id, version) VALUES (1, 1);",
+            )
+            .unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute(
+                "INSERT INTO app_config (id, json, updated_at) VALUES (1, '{}', 10)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ddragon_cache (cache_key, patch, json, updated_at)
+                 VALUES ('items', '14.1.1', '{}', 10)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let storage = Storage::open_path(&path).unwrap();
+        assert_eq!(schema_version(&storage), 3);
+        assert!(table_exists(&storage, "cached_builds"));
+        assert!(table_exists(&storage, "draft_meta_cache"));
+        assert_eq!(storage.load_config().unwrap(), AppConfig::default());
+        let (patch, json) = storage
+            .get_ddragon_cache("items", Some("14.1.1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(patch, "14.1.1");
+        assert_eq!(json, "{}");
+
+        let again = Storage::open_path(&path).unwrap();
+        assert_eq!(schema_version(&again), 3);
+        assert!(table_exists(&again, "cached_builds"));
+        assert!(table_exists(&again, "draft_meta_cache"));
+    }
+
+    #[test]
+    fn build_cache_respects_ttl_patch_and_stale_fallback() {
+        let storage = memory();
+        let builds = vec![sample_build("Ahri")];
+        assert!(
+            storage
+                .get_cached_builds("ahri-mid", Some("15.1.1"), 86_400)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_cached_builds_stale("ahri-mid")
+                .unwrap()
+                .is_none()
+        );
+
+        storage
+            .upsert_builds("ahri-mid", "15.1.1", &builds)
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_cached_builds("ahri-mid", Some("15.1.1"), 86_400)
+                .unwrap()
+                .unwrap(),
+            builds
+        );
+        assert!(
+            storage
+                .get_cached_builds("ahri-mid", Some("15.2.1"), 86_400)
+                .unwrap()
+                .is_none(),
+            "a new Data Dragon patch invalidates the fresh cache"
+        );
+        assert_eq!(
+            storage
+                .get_cached_builds_stale("ahri-mid")
+                .unwrap()
+                .unwrap(),
+            builds,
+            "stale fallback still returns the previous patch"
+        );
+
+        {
+            let conn = lock(&storage);
+            conn.execute(
+                "UPDATE cached_builds SET updated_at = ?1 WHERE cache_key = 'ahri-mid'",
+                params![super::unix_secs() - 200_000],
+            )
+            .unwrap();
+        }
+        assert!(
+            storage
+                .get_cached_builds("ahri-mid", Some("15.1.1"), 86_400)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            storage
+                .get_cached_builds_stale("ahri-mid")
+                .unwrap()
+                .unwrap(),
+            builds
+        );
+
+        let replaced = vec![sample_build("Ahri"), sample_build("Syndra")];
+        storage
+            .upsert_builds("ahri-mid", "15.2.1", &replaced)
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_cached_builds("ahri-mid", Some("15.2.1"), 86_400)
+                .unwrap()
+                .unwrap(),
+            replaced
+        );
+    }
+
+    #[test]
+    fn profile_stale_fallback_ignores_ttl() {
+        let storage = memory();
+        let now = super::unix_secs();
+        let stale = profile(GameId::Lol, "Old Timer", "EUW", Region::Euw1, now - 10_000);
+        storage.upsert_profile(&stale).unwrap();
+        assert!(
+            storage
+                .get_cached_profile(GameId::Lol, &stale.riot_id, 1_000)
+                .unwrap()
+                .is_none()
+        );
+        let loaded = storage
+            .get_cached_profile_stale(GameId::Lol, &stale.riot_id)
+            .unwrap()
+            .expect("stale profile");
+        assert_eq!(loaded, stale);
+        assert!(
+            storage
+                .get_cached_profile_stale(GameId::Lol, &RiotId::new("Missing", "NA1", Region::Na1))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn sample_build(name: &str) -> ChampionBuild {
+        ChampionBuild {
+            champion_id: 103,
+            champion_name: name.to_string(),
+            role: Role::Mid,
+            queue: QueueType::RankedSolo,
+            opponent_champion_id: None,
+            style: BuildDamageStyle::Recommended,
+            label: "OP.GG".into(),
+            patch: "15.1.1".into(),
+            wins: 1346,
+            matches: 2692,
+            primary_style_id: 8100,
+            sub_style_id: 8200,
+            perk_ids: vec![8112, 8139],
+            stat_shards: vec![5005, 5008, 5001],
+            summoner_spells: [4, 14],
+            skill_order: "WQEQQR".into(),
+            skill_priority: "QWE".into(),
+            starting_items: vec![1056, 2003, 2003],
+            core_items: vec![3118, 4645, 3157, 3020],
+            fourth_options: vec![ItemOption {
+                item_id: 3041,
+                wins: 1,
+                matches: 1,
+            }],
+            fifth_options: vec![ItemOption {
+                item_id: 3118,
+                wins: 843,
+                matches: 1700,
+            }],
+            sixth_options: Vec::new(),
+        }
     }
 
     fn assert_low_ram_pragmas(storage: &Storage) {
@@ -1205,5 +1594,58 @@ mod tests {
             .into_iter()
             .map(|riot_id| riot_id.game_name)
             .collect()
+    }
+
+    #[test]
+    fn draft_meta_cache_respects_ttl_and_keeps_a_stale_row() {
+        use yumyum_core::{DraftMetaTable, LaneMetaChampion, Role};
+
+        let storage = memory();
+        assert!(storage.get_draft_meta("15.24.1", 86_400).unwrap().is_none());
+        let table = DraftMetaTable {
+            patch: "15.24.1".into(),
+            updated_at_epoch: super::unix_secs(),
+            lanes: vec![LaneMetaChampion {
+                champion_id: 4,
+                champion_name: "Twisted Fate".into(),
+                role: Role::Mid,
+                win_rate: 0.52,
+                pick_rate: 0.1,
+                ban_rate: 0.06,
+                role_rate: 0.9,
+                kda: 2.68,
+                play: 2874,
+                wins: 1503,
+                tier: 1,
+                rank: 1,
+                is_rip: false,
+            }],
+        };
+        storage.upsert_draft_meta(&table).unwrap();
+        let fresh = storage.get_draft_meta("15.24.1", 86_400).unwrap().unwrap();
+        assert_eq!(fresh.lanes[0].champion_id, 4);
+        assert_eq!(fresh.lanes[0].wins, 1503);
+        {
+            let conn = lock(&storage);
+            conn.execute(
+                "UPDATE draft_meta_cache SET updated_at = ?1 WHERE patch = '15.24.1'",
+                params![super::unix_secs() - 200_000],
+            )
+            .unwrap();
+        }
+        assert!(storage.get_draft_meta("15.24.1", 86_400).unwrap().is_none());
+        assert_eq!(
+            storage
+                .get_draft_meta_stale("15.24.1")
+                .unwrap()
+                .unwrap()
+                .lanes[0]
+                .play,
+            2874
+        );
+        assert_eq!(
+            storage.get_latest_draft_meta().unwrap().unwrap().patch,
+            "15.24.1"
+        );
     }
 }

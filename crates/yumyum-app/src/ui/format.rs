@@ -1,7 +1,41 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use yumyum_core::{DataSourceMode, GameflowPhase, OverlayDisplayMode};
 
 pub fn format_duration(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+pub fn format_relative_time(epoch_ms: i64) -> String {
+    if epoch_ms <= 0 {
+        return String::new();
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let diff_secs = ((now_ms - epoch_ms).max(0)) / 1000;
+    if diff_secs < 60 {
+        "Just now".to_string()
+    } else if diff_secs < 3600 {
+        format!("{}m ago", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("{}h ago", diff_secs / 3600)
+    } else if diff_secs < 2_592_000 {
+        format!("{}d ago", diff_secs / 86_400)
+    } else {
+        format!("{}mo ago", diff_secs / 2_592_000)
+    }
+}
+
+pub fn multikill_label(max_multikill: u32) -> Option<&'static str> {
+    match max_multikill {
+        2 => Some("Double"),
+        3 => Some("Triple"),
+        4 => Some("Quadra"),
+        5.. => Some("Penta"),
+        _ => None,
+    }
 }
 
 pub fn format_gold(gold: u32) -> String {
@@ -61,7 +95,7 @@ pub fn data_source_label(mode: DataSourceMode) -> &'static str {
     match mode {
         DataSourceMode::Hybrid => "Hybrid",
         DataSourceMode::RiotOfficialOnly => "Riot Official",
-        DataSourceMode::UggPublicOnly => "U.GG Public",
+        DataSourceMode::OpggMcpOnly => "OP.GG MCP",
     }
 }
 

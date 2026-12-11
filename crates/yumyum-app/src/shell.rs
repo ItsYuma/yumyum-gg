@@ -527,7 +527,7 @@ fn rect_key(
 
 fn main_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("YumYum.gg".into()),
             ..gpui::TitlebarOptions::default()
@@ -538,7 +538,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
         is_movable: true,
         is_resizable: true,
         is_minimizable: true,
-        window_min_size: Some(size(px(980.), px(640.))),
+        window_min_size: Some(size(px(1020.), px(660.))),
         ..WindowOptions::default()
     }
 }

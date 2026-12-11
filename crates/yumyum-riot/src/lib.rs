@@ -1,7 +1,8 @@
 //! Loopback Riot integration for YumYum.gg.
 //!
 //! LCU (lockfile, REST, websocket), the Live Client Data API, and Data Dragon.
-//! Writes are limited to item sets, one rune page, and the current champ-select spells.
+//! Writes are limited to item sets, one rune page, champ-select spells, hover or
+//! lock on the local action, and an ARAM bench swap.
 
 mod ddragon;
 mod lcd;

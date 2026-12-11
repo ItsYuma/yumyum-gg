@@ -1,3 +1,8 @@
+// Windowed subsystem: launching the .exe from Explorer must not allocate a
+// console. A parent that passes std handles (`cargo run`) still receives logs.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod icons;
 mod shell;
 mod state;
 mod theme;
@@ -21,7 +26,9 @@ use crate::state::{AppDeps, AppEvent};
 
 fn main() {
     if let Err(err) = boot() {
-        eprintln!("YumYum.gg failed to start: {err:#}");
+        let message = format!("YumYum.gg failed to start:\n\n{err:#}");
+        eprintln!("{message}");
+        yumyum_win32::show_error_dialog("YumYum.gg", &message);
         std::process::exit(1);
     }
 }
@@ -38,12 +45,17 @@ fn boot() -> anyhow::Result<()> {
     let storage = Storage::open_default()?;
     let config = storage.load_config()?;
     theme::set_active_theme(config.theme);
+    let icons = icons::IconStore::open_default();
     let (items, champions, patch) = load_cached_catalogs(&storage);
     let item_catalog = Arc::new(RwLock::new(items));
     let champ_catalog = Arc::new(std::sync::RwLock::new(champions));
-    let provider = Arc::new(HybridProvider::new(Arc::clone(&champ_catalog)));
+    let provider = Arc::new(HybridProvider::with_storage(
+        Arc::clone(&champ_catalog),
+        storage.clone(),
+    ));
     provider.set_data_source_mode(config.data_source_mode);
     provider.set_riot_api_key(config.riot_api_key.clone());
+    provider.set_ddragon_patch(patch.clone());
 
     let (config_tx, config_rx) = watch::channel(config.clone());
     let (runtime_tx, runtime_rx) = mpsc::channel(256);
@@ -62,9 +74,17 @@ fn boot() -> anyhow::Result<()> {
     let refresh_items = Arc::clone(&item_catalog);
     let refresh_champs = Arc::clone(&champ_catalog);
     let refresh_storage = storage.clone();
+    let refresh_provider = Arc::clone(&provider);
     let refresh_tx = ui_tx.clone();
     runtime.spawn(async move {
-        sync_ddragon(refresh_storage, refresh_items, refresh_champs, refresh_tx).await;
+        sync_ddragon(
+            refresh_storage,
+            refresh_items,
+            refresh_champs,
+            refresh_provider,
+            refresh_tx,
+        )
+        .await;
     });
 
     let is_league_focused = Arc::new(AtomicBool::new(false));
@@ -94,6 +114,7 @@ fn boot() -> anyhow::Result<()> {
             lane_swaps,
             config_tx,
             ui_tx,
+            icons,
             config,
             patch,
         },
@@ -155,6 +176,7 @@ async fn sync_ddragon(
     storage: Storage,
     items: Arc<RwLock<ItemCatalog>>,
     champions: Arc<std::sync::RwLock<ChampionCatalog>>,
+    provider: Arc<HybridProvider>,
     tx: mpsc::Sender<AppEvent>,
 ) {
     let client = match DataDragonClient::new() {
@@ -171,6 +193,7 @@ async fn sync_ddragon(
             return;
         }
     };
+    provider.set_ddragon_patch(latest.clone());
     let mut changed = false;
     match storage.get_ddragon_cache("items", Some(&latest)) {
         Ok(Some((_, json))) => {

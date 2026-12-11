@@ -9,3 +9,6 @@ anyhow.workspace = true
 async-trait.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

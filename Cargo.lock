@@ -6489,12 +6489,14 @@ name = "yumyum-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "directories",
  "futures-util",
  "gpui",
  "gpui_platform",
  "hex",
  "raw-window-handle",
  "reqwest",
+ "rustc-hash 2.1.4",
  "serde",
  "serde_json",
  "sha2",
@@ -6516,6 +6518,7 @@ dependencies = [
  "async-trait",
  "rustc-hash 2.1.4",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6524,15 +6527,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "reqwest",
  "rustc-hash 2.1.4",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
  "tracing",
  "urlencoding",
  "yumyum-core",
+ "yumyum-storage",
 ]
 
 [[package]]
