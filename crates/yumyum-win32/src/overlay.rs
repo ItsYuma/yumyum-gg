@@ -7,9 +7,9 @@
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, SetLastError},
     Graphics::Dwm::{
-        DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
-        DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-        DwmSetWindowAttribute,
+        DWMNCRP_DISABLED, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     },
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
@@ -20,12 +20,6 @@ use windows_sys::Win32::{
 };
 
 #[cfg(windows)]
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const FrameMargins) -> i32;
-}
-
-#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleA(module_name: *const u8) -> *mut core::ffi::c_void;
@@ -33,17 +27,6 @@ unsafe extern "system" {
         module: *mut core::ffi::c_void,
         proc_name: *const u8,
     ) -> *mut core::ffi::c_void;
-}
-
-/// Sheet-of-glass margins. `-1` on every edge lets the DirectComposition
-/// swapchain own the whole client, including pixels GPUI clears to alpha 0.
-#[cfg(windows)]
-#[repr(C)]
-struct FrameMargins {
-    cx_left_width: i32,
-    cx_right_width: i32,
-    cy_top_height: i32,
-    cy_bottom_height: i32,
 }
 
 #[cfg(windows)]
@@ -69,8 +52,10 @@ struct AccentPolicy {
 /// `WS_EX_LAYERED` plus `SetLayeredWindowAttributes` is intentionally not used.
 /// That pair replaces DirectComposition's per-pixel alpha with one window-wide
 /// alpha, so the client paints as a visible rectangle. Click-through comes from
-/// `WS_EX_TRANSPARENT`. Empty pixels stay clear because the frame is extended
-/// over a backdrop-less window. Returns false when `hwnd` is not a live window.
+/// `WS_EX_TRANSPARENT`. GPUI creates the window with `WS_EX_NOREDIRECTIONBITMAP`
+/// and a `DXGI_ALPHA_MODE_PREMULTIPLIED` DirectComposition swapchain, so empty
+/// pixels stay clear as long as DWM does not paint a frame or accent backdrop
+/// behind them. Returns false when `hwnd` is not a live window.
 pub fn apply_click_through_overlay_styles(hwnd: isize) -> bool {
     #[cfg(windows)]
     {
@@ -149,11 +134,25 @@ fn apply_click_through_overlay_styles_win32(hwnd: isize) -> bool {
     }
 }
 
-/// Drops the Win11 system backdrop, border, and accent veil so unpainted
-/// overlay pixels composite as fully transparent.
+/// Drops the Win11 non-client frame, system backdrop, border, and accent veil
+/// so unpainted DirectComposition pixels composite as fully transparent.
+///
+/// `DwmExtendFrameIntoClientArea(..., {-1, -1, -1, -1})` must NOT be called
+/// here: on Windows 11 with dark mode and `DWMSBT_NONE` / `ACCENT_DISABLED`,
+/// extending the frame causes DWM to fill the entire client rect with its
+/// opaque dark-mode frame color (`#2B2B2B`). With `WS_EX_NOREDIRECTIONBITMAP`
+/// and a premultiplied DirectComposition swapchain, per-pixel alpha works
+/// directly without extending the DWM frame.
 #[cfg(windows)]
 fn make_client_fully_transparent(window: HWND) {
     unsafe {
+        let ncrp = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_NCRENDERING_POLICY as u32,
+            &ncrp as *const _ as *const _,
+            std::mem::size_of_val(&ncrp) as u32,
+        );
         let backdrop = DWMSBT_NONE;
         let _ = DwmSetWindowAttribute(
             window,
@@ -182,13 +181,6 @@ fn make_client_fully_transparent(window: HWND) {
             &transitions_disabled as *const _ as *const _,
             std::mem::size_of_val(&transitions_disabled) as u32,
         );
-        let margins = FrameMargins {
-            cx_left_width: -1,
-            cx_right_width: -1,
-            cy_top_height: -1,
-            cy_bottom_height: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(window, &margins);
         disable_accent_veil(window);
     }
 }
