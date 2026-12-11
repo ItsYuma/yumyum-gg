@@ -10,6 +10,67 @@ pub enum OverlayDisplayMode {
     Never,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeId {
+    #[default]
+    NeonPink,
+    Emerald,
+    ObsidianGold,
+    HextechBlue,
+    CrimsonEmber,
+}
+
+impl ThemeId {
+    pub const ALL: &'static [Self] = &[
+        Self::NeonPink,
+        Self::Emerald,
+        Self::ObsidianGold,
+        Self::HextechBlue,
+        Self::CrimsonEmber,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NeonPink => "Neon Pink",
+            Self::Emerald => "Emerald",
+            Self::ObsidianGold => "Obsidian Gold",
+            Self::HextechBlue => "Hextech Blue",
+            Self::CrimsonEmber => "Crimson",
+        }
+    }
+
+    pub const fn swatch_hex(self) -> u32 {
+        match self {
+            Self::NeonPink => 0xFF2E93,
+            Self::Emerald => 0x10B981,
+            Self::ObsidianGold => 0xE8B84A,
+            Self::HextechBlue => 0x3B82F6,
+            Self::CrimsonEmber => 0xF43F5E,
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::NeonPink => 0,
+            Self::Emerald => 1,
+            Self::ObsidianGold => 2,
+            Self::HextechBlue => 3,
+            Self::CrimsonEmber => 4,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Emerald,
+            2 => Self::ObsidianGold,
+            3 => Self::HextechBlue,
+            4 => Self::CrimsonEmber,
+            _ => Self::NeonPink,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DataSourceMode {
@@ -24,6 +85,7 @@ pub enum DataSourceMode {
 pub struct AppConfig {
     pub active_game: GameId,
     pub default_region: Region,
+    pub theme: ThemeId,
     pub data_source_mode: DataSourceMode,
     /// Optional user-supplied Riot Games Developer API key (used by Hybrid / RiotOfficialOnly).
     pub riot_api_key: Option<String>,
@@ -68,6 +130,7 @@ impl Default for AppConfig {
         Self {
             active_game: GameId::Lol,
             default_region: Region::Euw1,
+            theme: ThemeId::NeonPink,
             data_source_mode: DataSourceMode::Hybrid,
             riot_api_key: None,
             last_riot_name: None,

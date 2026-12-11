@@ -22,8 +22,8 @@ use yumyum_win32::{
 
 use crate::state::{AppEvent, AppState, should_hibernate, should_restore_main};
 use crate::ui::{
-    BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH, BuildOverlayView, GOLD_BASE_HEIGHT,
-    GOLD_BASE_WIDTH, GoldDiffOverlayView, MainWindowView,
+    BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH, BuildOverlayView, GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH,
+    GoldDiffOverlayView, MainWindowView,
 };
 
 struct ShellKeepAlive(Entity<AppShell>);
@@ -54,7 +54,11 @@ pub(crate) fn launch(args: LaunchArgs) {
             platform,
         } = args;
         let state = cx.new(|_| AppState::new(deps));
-        let shell = cx.new(|cx| AppShell::new(state, platform, events, runtime_events, cx));
+        let shell = cx.new({
+            let state = state.clone();
+            move |cx| AppShell::new(state, platform, events, runtime_events, cx)
+        });
+        state.update(cx, |app, cx| app.check_for_updates(true, cx));
         cx.set_global(ShellKeepAlive(shell.clone()));
         let _kept = cx.global::<ShellKeepAlive>().0.entity_id();
     });

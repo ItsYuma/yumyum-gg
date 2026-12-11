@@ -13,6 +13,7 @@ use crate::ui::profile_view::profile_view;
 use crate::ui::settings_view::settings_view;
 use crate::ui::text_input::TextInput;
 use crate::ui::widgets::{card, muted, pill_button, section_label, t};
+use crate::update;
 
 pub struct MainWindowView {
     pub state: Entity<AppState>,
@@ -140,6 +141,7 @@ impl Render for MainWindowView {
                 preview: state.preview_overlay_mode,
                 lp_delta: state.last_lp_delta,
                 loading: state.profile_loading,
+                update_ready: update::phase_update_ready(&state.update_phase),
                 recent: state
                     .recent_searches
                     .iter()
@@ -185,6 +187,7 @@ struct TopSnapshot {
     preview: bool,
     lp_delta: Option<i32>,
     loading: bool,
+    update_ready: bool,
     recent: Vec<yumyum_core::RiotId>,
 }
 
@@ -360,6 +363,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             "Profile",
             AppTab::Profile,
             snapshot.tab,
+            false,
             cx,
         ))
         .child(nav_button(
@@ -367,6 +371,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             "Live Game",
             AppTab::LiveGame,
             snapshot.tab,
+            false,
             cx,
         ))
         .child(nav_button(
@@ -374,13 +379,19 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             "Builds",
             AppTab::Builds,
             snapshot.tab,
+            false,
             cx,
         ))
         .child(nav_button(
             "nav-settings",
-            "Settings",
+            if snapshot.update_ready {
+                "Settings · New"
+            } else {
+                "Settings"
+            },
             AppTab::Settings,
             snapshot.tab,
+            snapshot.update_ready,
             cx,
         ))
         .child(div().flex_1())
@@ -393,9 +404,10 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
 
 fn nav_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     tab: AppTab,
     current: AppTab,
+    highlight: bool,
     cx: &mut Context<MainWindowView>,
 ) -> impl IntoElement {
     let active = tab == current;
@@ -412,7 +424,7 @@ fn nav_button(
         } else {
             theme::surface()
         })
-        .text_color(if active {
+        .text_color(if active || highlight {
             theme::gold_accent()
         } else {
             theme::text_primary()

@@ -49,15 +49,17 @@ impl Render for GoldDiffOverlayView {
         let s = vw / GOLD_BASE_WIDTH;
 
         // Root must remain 100% transparent so League's Tab scoreboard underneath stays unobstructed.
-        let root = div().size_full().relative().text_color(theme::text_primary());
+        let root = div()
+            .size_full()
+            .relative()
+            .text_color(theme::text_primary());
 
         match snapshot {
             Some(snapshot) => render_scoreboard_gold(root, &snapshot, &cfg, vw, s, preview),
             None => {
                 let bar_w = 240.0 * s;
                 let bar_x = (vw - bar_w) * 0.5;
-                let bar_y =
-                    (cfg.scoreboard_first_row_y + 5.0 * cfg.scoreboard_row_step + 12.0) * s;
+                let bar_y = (cfg.scoreboard_first_row_y + 5.0 * cfg.scoreboard_row_step + 12.0) * s;
                 root.child(
                     div()
                         .absolute()
@@ -398,15 +400,7 @@ fn lane_diff_badge(
         })
 }
 
-fn ghost_slot(
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    s: f32,
-    label: String,
-    is_order: bool,
-) -> gpui::Div {
+fn ghost_slot(x: f32, y: f32, w: f32, h: f32, s: f32, label: String, is_order: bool) -> gpui::Div {
     let border = if is_order {
         alpha_hex(UGG_BLUE_ARROW, 0.35)
     } else {

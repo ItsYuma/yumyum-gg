@@ -1,6 +1,7 @@
 //! Reactive desktop state. Background tasks only enqueue [`AppEvent`]s.
 //! The GPUI task applies an event and calls `cx.notify` when something visible changed.
 
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use gpui::Context;
@@ -8,14 +9,18 @@ use tokio::runtime::Handle;
 use tokio::sync::{RwLock, mpsc, watch};
 use yumyum_core::{
     AppConfig, AppHotkey, AppRuntimeEvent, BuildProgress, BuildProvider, ChampionBuild,
-    ChampionCatalog, DataSourceMode, GameId, GameflowPhase, GoldDiffSnapshot, ItemCatalog,
-    ItemEntry, ItemOption, LeagueWindowRect, LiveGameScouting, LiveGameState, LiveItem, LivePlayer,
-    LocalSummoner, LpSnapshot, OverlayDisplayMode, PlayerProfile, ProfileProvider, QueueType,
-    Region, RiotId, Role, TeamSide, compute_build_progress, compute_gold_diff, strip_riot_tag,
+    ChampionCatalog, ChampionPoolEntry, DataSourceMode, GameId, GameflowPhase, GoldDiffSnapshot,
+    ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect, LiveGameScouting, LiveGameState,
+    LiveItem, LivePlayer, LocalSummoner, LpSnapshot, MatchParticipant, MatchSummary,
+    OverlayDisplayMode, PlayerProfile, PlayerTag, ProfileProvider, QueueType, RankedEntry, Region,
+    RiotId, Role, TagSentiment, TeamSide, ThemeId, compute_build_progress, compute_gold_diff,
+    strip_riot_tag,
 };
 use yumyum_providers::HybridProvider;
 use yumyum_riot::LcuClient;
 use yumyum_storage::Storage;
+
+use crate::update::{self, UpdateOffer, UpdatePhase};
 
 const POPULAR_CHAMPIONS: &[&str] = &[
     "Ahri", "Jinx", "Yasuo", "Lee Sin", "Thresh", "Kai'Sa", "Ezreal", "Jhin", "Lux", "Zed",
@@ -28,6 +33,37 @@ pub(crate) enum AppTab {
     LiveGame,
     Builds,
     Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ProfileQueueFilter {
+    #[default]
+    All,
+    RankedSolo,
+    RankedFlex,
+    Aram,
+}
+
+impl ProfileQueueFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::RankedSolo, Self::RankedFlex, Self::Aram];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::RankedSolo => "Ranked Solo",
+            Self::RankedFlex => "Flex",
+            Self::Aram => "ARAM",
+        }
+    }
+
+    pub fn matches(self, queue: QueueType) -> bool {
+        match self {
+            Self::All => true,
+            Self::RankedSolo => queue == QueueType::RankedSolo,
+            Self::RankedFlex => queue == QueueType::RankedFlex,
+            Self::Aram => queue == QueueType::Aram,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +140,14 @@ pub(crate) enum AppEvent {
     },
     ImportReady(ImportOutcome),
     CatalogReady(String),
+    UpdateChecked {
+        request: u64,
+        result: std::result::Result<UpdateOffer, String>,
+    },
+    UpdateDownloaded {
+        request: u64,
+        result: std::result::Result<PathBuf, String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +207,7 @@ pub(crate) struct AppState {
     pub lp_history: Vec<LpSnapshot>,
     pub search_text: String,
     pub search_region: Region,
+    pub profile_queue_filter: ProfileQueueFilter,
     pub last_lp_delta: Option<i32>,
 
     pub live_state: Option<LiveGameState>,
@@ -192,6 +237,8 @@ pub(crate) struct AppState {
 
     pub api_key_draft: String,
     pub settings_status: Option<String>,
+    pub update_phase: UpdatePhase,
+    update_request: u64,
 
     gold_hotkey_on: bool,
     build_hotkey_on: bool,
@@ -258,6 +305,7 @@ impl AppState {
             lp_history: Vec::new(),
             search_text,
             search_region,
+            profile_queue_filter: ProfileQueueFilter::All,
             last_lp_delta: None,
             live_state: None,
             gold_diff: None,
@@ -283,6 +331,8 @@ impl AppState {
             overlay_repaint_count: 0,
             api_key_draft,
             settings_status: None,
+            update_phase: UpdatePhase::Idle,
+            update_request: 0,
             gold_hotkey_on: true,
             build_hotkey_on: true,
             main_toggle_generation: 0,
@@ -298,6 +348,7 @@ impl AppState {
     }
 
     pub fn apply(&mut self, event: AppEvent, cx: &mut Context<Self>) {
+        let mut quit = false;
         let change = match event {
             AppEvent::Runtime(event) => self.apply_runtime(event),
             AppEvent::ProfileReady { request, result } => self.apply_profile(request, result),
@@ -305,8 +356,19 @@ impl AppState {
             AppEvent::BuildsReady { request, result } => self.apply_builds(request, result),
             AppEvent::ImportReady(outcome) => self.apply_import(outcome),
             AppEvent::CatalogReady(patch) => self.apply_catalog(patch),
+            AppEvent::UpdateChecked { request, result } => {
+                self.apply_update_checked(request, result)
+            }
+            AppEvent::UpdateDownloaded { request, result } => {
+                let (change, should_quit) = self.apply_update_downloaded(request, result);
+                quit = should_quit;
+                change
+            }
         };
         self.finish(change, cx);
+        if quit {
+            cx.quit();
+        }
     }
 
     pub fn main_toggle_generation(&self) -> u64 {
@@ -347,6 +409,36 @@ impl AppState {
             return;
         }
         self.active_tab = tab;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_profile_queue_filter(&mut self, filter: ProfileQueueFilter, cx: &mut Context<Self>) {
+        if self.profile_queue_filter == filter {
+            return;
+        }
+        self.profile_queue_filter = filter;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
+        if self.config.theme == theme {
+            return;
+        }
+        self.config.theme = theme;
+        crate::theme::set_active_theme(theme);
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn load_sample_profile(&mut self, cx: &mut Context<Self>) {
+        let riot_id = RiotId::parse(&self.search_text, self.search_region)
+            .unwrap_or_else(|| RiotId::new("Yuma", "EUW", self.search_region));
+        self.profile_loading = false;
+        self.profile_error = None;
+        self.profile_queue_filter = ProfileQueueFilter::All;
+        self.current_profile = Some(demo_profile(&riot_id));
+        self.lp_history = demo_lp_history(&riot_id);
         self.finish(Change::Desktop, cx);
     }
 
@@ -562,6 +654,56 @@ impl AppState {
         self.finish(Change::Desktop, cx);
     }
 
+    pub fn check_for_updates(&mut self, quiet: bool, cx: &mut Context<Self>) {
+        if matches!(self.update_phase, UpdatePhase::Downloading(_)) {
+            return;
+        }
+        if matches!(self.update_phase, UpdatePhase::Checking { quiet: false }) {
+            return;
+        }
+        if quiet && matches!(self.update_phase, UpdatePhase::Checking { quiet: true }) {
+            return;
+        }
+        self.update_request = self.update_request.wrapping_add(1);
+        let request = self.update_request;
+        self.update_phase = UpdatePhase::Checking { quiet };
+        let local_sha = update::local_commit().to_string();
+        let dirty = update::local_dirty();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = update::check_github(&local_sha, dirty).await;
+            let _ = tx.send(AppEvent::UpdateChecked { request, result }).await;
+        });
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn install_update(&mut self, cx: &mut Context<Self>) {
+        if update::phase_busy(&self.update_phase) || !update::phase_can_install(&self.update_phase)
+        {
+            return;
+        }
+        let Some(offer) = update::phase_offer(&self.update_phase).cloned() else {
+            return;
+        };
+        self.update_request = self.update_request.wrapping_add(1);
+        let request = self.update_request;
+        self.update_phase = UpdatePhase::Downloading(offer.clone());
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = update::download_update(&offer).await;
+            let _ = tx
+                .send(AppEvent::UpdateDownloaded { request, result })
+                .await;
+        });
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn note_update_error(&mut self, message: String, cx: &mut Context<Self>) {
+        let retry = update::phase_offer(&self.update_phase).cloned();
+        self.update_phase = UpdatePhase::Failed { message, retry };
+        self.finish(Change::Desktop, cx);
+    }
+
     pub fn set_hibernate(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.hibernate_main_window_in_game = enabled;
         if enabled && self.gameflow_phase == GameflowPhase::InProgress {
@@ -629,14 +771,16 @@ impl AppState {
     }
 
     pub fn nudge_scoreboard_y(&mut self, delta: i32, cx: &mut Context<Self>) {
-        self.config.scoreboard_offset_y = (self.config.scoreboard_offset_y + delta).clamp(-400, 400);
+        self.config.scoreboard_offset_y =
+            (self.config.scoreboard_offset_y + delta).clamp(-400, 400);
         let saved = self.persist_config();
         self.note_settings(saved);
         self.finish(Change::Overlay, cx);
     }
 
     pub fn nudge_scoreboard_row_step(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.config.scoreboard_row_step = (self.config.scoreboard_row_step + delta).clamp(40.0, 120.0);
+        self.config.scoreboard_row_step =
+            (self.config.scoreboard_row_step + delta).clamp(40.0, 120.0);
         let saved = self.persist_config();
         self.note_settings(saved);
         self.finish(Change::Overlay, cx);
@@ -997,6 +1141,55 @@ impl AppState {
         }
     }
 
+    fn apply_update_checked(
+        &mut self,
+        request: u64,
+        result: std::result::Result<UpdateOffer, String>,
+    ) -> Change {
+        if request != self.update_request {
+            return Change::Silent;
+        }
+        let quiet = matches!(self.update_phase, UpdatePhase::Checking { quiet: true });
+        match result {
+            Ok(offer) => self.update_phase = UpdatePhase::Ready(offer),
+            Err(_) if quiet => self.update_phase = UpdatePhase::Idle,
+            Err(message) => {
+                self.update_phase = UpdatePhase::Failed {
+                    message,
+                    retry: None,
+                }
+            }
+        }
+        Change::Desktop
+    }
+
+    fn apply_update_downloaded(
+        &mut self,
+        request: u64,
+        result: std::result::Result<PathBuf, String>,
+    ) -> (Change, bool) {
+        if request != self.update_request {
+            return (Change::Silent, false);
+        }
+        let retry = match &self.update_phase {
+            UpdatePhase::Downloading(offer) => Some(offer.clone()),
+            _ => None,
+        };
+        match result {
+            Ok(path) => match update::schedule_relaunch(&path) {
+                Ok(()) => (Change::Desktop, true),
+                Err(message) => {
+                    self.update_phase = UpdatePhase::Failed { message, retry };
+                    (Change::Desktop, false)
+                }
+            },
+            Err(message) => {
+                self.update_phase = UpdatePhase::Failed { message, retry };
+                (Change::Desktop, false)
+            }
+        }
+    }
+
     fn finish(&mut self, change: Change, cx: &mut Context<Self>) {
         if matches!(change, Change::Silent) {
             return;
@@ -1290,6 +1483,234 @@ impl AppState {
             }
         }
     }
+}
+
+fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
+    let matches = vec![
+        MatchSummary {
+            match_id: "EUW1_demo_1".into(),
+            game_id: GameId::Lol,
+            queue: QueueType::RankedSolo,
+            champion_id: 103,
+            champion_name: "Ahri".into(),
+            role: Role::Mid,
+            win: true,
+            is_remake: false,
+            kills: 11,
+            deaths: 2,
+            assists: 9,
+            cs: 214,
+            jungle_cs: 18,
+            gold: 14820,
+            damage: 32400,
+            vision_score: 29,
+            kill_participation: 68.0,
+            level: 17,
+            duration_secs: 1840,
+            creation_epoch_ms: 1_765_400_000_000,
+            items: vec![3157, 3089, 3020, 6655, 4645, 3135, 3364],
+            lp_delta: Some(24),
+            carry_score: Some(92),
+            participants: vec![MatchParticipant {
+                riot_name: riot_id.game_name.clone(),
+                tag_line: riot_id.tag_line.clone(),
+                champion_id: 103,
+                champion_name: "Ahri".into(),
+                team_id: 100,
+                role: Role::Mid,
+            }],
+        },
+        MatchSummary {
+            match_id: "EUW1_demo_2".into(),
+            game_id: GameId::Lol,
+            queue: QueueType::RankedSolo,
+            champion_id: 222,
+            champion_name: "Jinx".into(),
+            role: Role::Adc,
+            win: true,
+            is_remake: false,
+            kills: 8,
+            deaths: 3,
+            assists: 11,
+            cs: 248,
+            jungle_cs: 12,
+            gold: 15600,
+            damage: 38900,
+            vision_score: 21,
+            kill_participation: 61.0,
+            level: 16,
+            duration_secs: 1920,
+            creation_epoch_ms: 1_765_395_000_000,
+            items: vec![3031, 3085, 3006, 3036, 3072, 3363],
+            lp_delta: Some(22),
+            carry_score: Some(88),
+            participants: vec![],
+        },
+        MatchSummary {
+            match_id: "EUW1_demo_3".into(),
+            game_id: GameId::Lol,
+            queue: QueueType::RankedFlex,
+            champion_id: 134,
+            champion_name: "Syndra".into(),
+            role: Role::Mid,
+            win: false,
+            is_remake: false,
+            kills: 5,
+            deaths: 4,
+            assists: 6,
+            cs: 196,
+            jungle_cs: 8,
+            gold: 11900,
+            damage: 24100,
+            vision_score: 24,
+            kill_participation: 55.0,
+            level: 15,
+            duration_secs: 1690,
+            creation_epoch_ms: 1_765_390_000_000,
+            items: vec![6655, 3157, 3020, 4645],
+            lp_delta: Some(-18),
+            carry_score: Some(74),
+            participants: vec![],
+        },
+        MatchSummary {
+            match_id: "EUW1_demo_4".into(),
+            game_id: GameId::Lol,
+            queue: QueueType::Aram,
+            champion_id: 99,
+            champion_name: "Lux".into(),
+            role: Role::None,
+            win: true,
+            is_remake: false,
+            kills: 14,
+            deaths: 5,
+            assists: 22,
+            cs: 64,
+            jungle_cs: 0,
+            gold: 16200,
+            damage: 41200,
+            vision_score: 0,
+            kill_participation: 79.0,
+            level: 18,
+            duration_secs: 1120,
+            creation_epoch_ms: 1_765_385_000_000,
+            items: vec![6655, 3089, 4645, 3157, 3020],
+            lp_delta: None,
+            carry_score: Some(95),
+            participants: vec![],
+        },
+    ];
+    let pool = vec![
+        ChampionPoolEntry {
+            champion_id: 103,
+            champion_name: "Ahri".into(),
+            games: 48,
+            wins: 31,
+            avg_kills: 7.4,
+            avg_deaths: 3.1,
+            avg_assists: 8.6,
+            avg_cs: 212.0,
+            avg_gold: 13400.0,
+            avg_damage: 26800.0,
+        },
+        ChampionPoolEntry {
+            champion_id: 134,
+            champion_name: "Syndra".into(),
+            games: 26,
+            wins: 15,
+            avg_kills: 6.2,
+            avg_deaths: 3.8,
+            avg_assists: 6.9,
+            avg_cs: 218.0,
+            avg_gold: 12900.0,
+            avg_damage: 25400.0,
+        },
+        ChampionPoolEntry {
+            champion_id: 222,
+            champion_name: "Jinx".into(),
+            games: 19,
+            wins: 12,
+            avg_kills: 8.1,
+            avg_deaths: 4.0,
+            avg_assists: 7.5,
+            avg_cs: 239.0,
+            avg_gold: 14200.0,
+            avg_damage: 31100.0,
+        },
+    ];
+    PlayerProfile {
+        game_id: GameId::Lol,
+        riot_id: riot_id.clone(),
+        puuid: None,
+        summoner_level: 342,
+        profile_icon_id: 29,
+        ranks: vec![
+            RankedEntry {
+                queue: QueueType::RankedSolo,
+                tier: "EMERALD".into(),
+                division: "II".into(),
+                lp: 64,
+                wins: 72,
+                losses: 54,
+            },
+            RankedEntry {
+                queue: QueueType::RankedFlex,
+                tier: "PLATINUM".into(),
+                division: "I".into(),
+                lp: 38,
+                wins: 18,
+                losses: 14,
+            },
+        ],
+        recent_matches: matches,
+        champion_pool: pool,
+        tags: vec![
+            PlayerTag {
+                label: "Hot Streak (3W)".into(),
+                tooltip: "Won the last 3 ranked games".into(),
+                sentiment: TagSentiment::Positive,
+            },
+            PlayerTag {
+                label: "Ahri Main".into(),
+                tooltip: "64.6% win rate over 48 games".into(),
+                sentiment: TagSentiment::Positive,
+            },
+            PlayerTag {
+                label: "High CS (7.6/m)".into(),
+                tooltip: "Consistently out-farms lane opponents".into(),
+                sentiment: TagSentiment::Neutral,
+            },
+        ],
+        source_label: "Demo Snapshot".into(),
+        updated_at_epoch: 1_765_400_000,
+    }
+}
+
+fn demo_lp_history(riot_id: &RiotId) -> Vec<LpSnapshot> {
+    let key = riot_id.display();
+    vec![
+        LpSnapshot {
+            puuid_or_key: key.clone(),
+            game_id: GameId::Lol,
+            queue_id: 420,
+            tier: "EMERALD".into(),
+            division: "II".into(),
+            lp: 64,
+            wins: 72,
+            losses: 54,
+            recorded_at_epoch: 1_765_400_000,
+        },
+        LpSnapshot {
+            puuid_or_key: key,
+            game_id: GameId::Lol,
+            queue_id: 420,
+            tier: "EMERALD".into(),
+            division: "II".into(),
+            lp: 40,
+            wins: 71,
+            losses: 54,
+            recorded_at_epoch: 1_765_395_000,
+        },
+    ]
 }
 
 pub(crate) fn should_hibernate(

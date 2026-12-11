@@ -1,17 +1,20 @@
 use gpui::{AnyElement, Context, Entity, div, prelude::*, px};
-use yumyum_core::{DataSourceMode, OverlayDisplayMode};
+use yumyum_core::{DataSourceMode, OverlayDisplayMode, ThemeId};
 
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::format::{data_source_label, overlay_mode_label};
 use crate::ui::main_window::MainWindowView;
+use crate::ui::shadcn;
 use crate::ui::text_input::TextInput;
 use crate::ui::widgets::{card, muted, pill_button, section_label, t};
+use crate::update::{self, UpdatePhase};
 
 pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
     let model = {
         let state = view.state.read(cx);
         SettingsModel {
+            theme: state.config.theme,
             mode: state.config.data_source_mode,
             key_set: state.provider.riot_key_set(),
             hibernate: state.config.hibernate_main_window_in_game,
@@ -35,6 +38,7 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             auto_spells: state.config.auto_import_spells,
             flash_on_f: state.config.flash_on_f,
             status: state.settings_status.clone(),
+            update: state.update_phase.clone(),
         }
     };
     div()
@@ -44,6 +48,8 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
         .gap(px(12.))
         .id("settings-scroll")
         .overflow_y_scroll()
+        .child(updates_card(&model, cx))
+        .child(theme_card(model.theme, cx))
         .child(source_card(&model, view.api_key_input.clone(), cx))
         .child(performance_card(&model, cx))
         .child(overlay_card(&model, cx))
@@ -52,6 +58,7 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
 }
 
 struct SettingsModel {
+    theme: ThemeId,
     mode: DataSourceMode,
     key_set: bool,
     hibernate: bool,
@@ -75,6 +82,92 @@ struct SettingsModel {
     auto_spells: bool,
     flash_on_f: bool,
     status: Option<String>,
+    update: UpdatePhase,
+}
+
+fn updates_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let summary = update::phase_summary(&model.update);
+    let failed = update::phase_failed(&model.update);
+    let busy = update::phase_busy(&model.update);
+    let can_install = update::phase_can_install(&model.update);
+    let check_label = match &model.update {
+        UpdatePhase::Checking { .. } => "Checking",
+        UpdatePhase::Downloading(_) => "Downloading",
+        _ => "Check for updates",
+    };
+    card()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(section_label("UPDATES"))
+        .child(muted(
+            "Compares this program with the latest Windows build on GitHub, then replaces it and restarts.",
+        ))
+        .child(muted("github.com/ItsYuma/yumyum-gg"))
+        .child(t(format!("This build   {}", update::version_label())))
+        .child(
+            div()
+                .text_sm()
+                .text_color(if failed {
+                    theme::amber_warn()
+                } else if update::phase_highlight(&model.update) {
+                    theme::gold_accent()
+                } else {
+                    theme::text_primary()
+                })
+                .child(t(summary)),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .flex_wrap()
+                .child(pill_button(
+                    "check-updates",
+                    check_label,
+                    busy,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.check_for_updates(false, cx));
+                    }),
+                ))
+                .when(can_install, |row| {
+                    row.child(pill_button(
+                        "install-update",
+                        "Update and restart",
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.install_update(cx));
+                        }),
+                    ))
+                })
+                .child(pill_button(
+                    "open-github-releases",
+                    "View on GitHub",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        if let Err(message) = update::open_release_page() {
+                            this.state
+                                .update(cx, |state, cx| state.note_update_error(message, cx));
+                        }
+                    }),
+                )),
+        )
+        .into_any_element()
+}
+
+fn theme_card(active: ThemeId, cx: &mut Context<MainWindowView>) -> AnyElement {
+    shadcn::card()
+        .child(
+            shadcn::card_header()
+                .child(shadcn::card_title("Color Theme"))
+                .child(shadcn::card_description(
+                    "Pick any of the 5 shadcn/ui palettes across the desktop shell and overlays.",
+                )),
+        )
+        .child(shadcn::card_content().child(shadcn::theme_switcher("settings-theme", active, cx)))
+        .into_any_element()
 }
 
 fn source_card(

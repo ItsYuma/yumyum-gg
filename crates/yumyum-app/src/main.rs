@@ -2,6 +2,7 @@ mod shell;
 mod state;
 mod theme;
 mod ui;
+mod update;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -27,6 +28,7 @@ fn main() {
 
 fn boot() -> anyhow::Result<()> {
     init_tracing();
+    update::remove_previous_install_leftovers();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -35,6 +37,7 @@ fn boot() -> anyhow::Result<()> {
 
     let storage = Storage::open_default()?;
     let config = storage.load_config()?;
+    theme::set_active_theme(config.theme);
     let (items, champions, patch) = load_cached_catalogs(&storage);
     let item_catalog = Arc::new(RwLock::new(items));
     let champ_catalog = Arc::new(std::sync::RwLock::new(champions));

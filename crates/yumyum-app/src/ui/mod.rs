@@ -6,11 +6,12 @@ mod names;
 mod overlays;
 mod profile_view;
 mod settings_view;
+pub mod shadcn;
 mod text_input;
 mod widgets;
 
 pub use main_window::MainWindowView;
 pub use overlays::{
-    BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH, BuildOverlayView, GOLD_BASE_HEIGHT,
-    GOLD_BASE_WIDTH, GoldDiffOverlayView,
+    BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH, BuildOverlayView, GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH,
+    GoldDiffOverlayView,
 };
