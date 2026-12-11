@@ -107,6 +107,16 @@ impl IconStore {
         }
     }
 
+    /// Clears cached download failures so icons can be retried after Data Dragon patch syncs.
+    pub fn clear_failed(&self) {
+        let mut guard = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.failed.clear();
+    }
+
     pub fn ensure_batch(
         &self,
         keys: Vec<IconKey>,
@@ -479,7 +489,10 @@ fn spell_ddragon_key(spell_id: u32) -> Option<&'static str> {
         21 | 721 => Some("SummonerBarrier"),
         30 => Some("SummonerPoroRecall"),
         31 => Some("SummonerPoroThrow"),
-        32 | 39 => Some("SummonerSnowball"),
+        32 => Some("SummonerSnowball"),
+        39 => Some("SummonerSnowURFSnowball_Mark"),
+        54 => Some("Summoner_UltBookPlaceholder"),
+        55 => Some("Summoner_UltBookSmitePlaceholder"),
         2201 => Some("SummonerCherryHold"),
         2202 => Some("SummonerCherryFlash"),
         _ => None,

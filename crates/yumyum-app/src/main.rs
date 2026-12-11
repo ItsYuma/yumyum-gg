@@ -45,6 +45,8 @@ fn boot() -> anyhow::Result<()> {
     let storage = Storage::open_default()?;
     let config = storage.load_config()?;
     theme::set_active_theme(config.theme);
+    theme::set_profile_win_color(config.profile_win_color);
+    theme::set_profile_loss_color(config.profile_loss_color);
     let icons = icons::IconStore::open_default();
     let (items, champions, patch) = load_cached_catalogs(&storage);
     let item_catalog = Arc::new(RwLock::new(items));

@@ -1,7 +1,7 @@
 //! Transparent click-through HUD strips. They repaint only when `AppState` notifies.
 
 use gpui::{Context, Entity, Render, Rgba, Subscription, Window, div, prelude::*, px, rgb};
-use yumyum_core::{AppConfig, BuildRowHighlight, GoldDiffSnapshot, TeamSide};
+use yumyum_core::{AppConfig, BuildRowHighlight, GoldDiffSnapshot};
 
 use crate::state::AppState;
 use crate::theme;
@@ -67,11 +67,6 @@ impl Render for GoldDiffOverlayView {
                         .top(px(bar_y))
                         .w(px(bar_w))
                         .h(px(28.0 * s))
-                        .px(px(10.0 * s))
-                        .rounded(px(6.0 * s))
-                        .bg(alpha_hex(0x0B0E14, cfg.overlay_opacity))
-                        .border_1()
-                        .border_color(theme::border())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -158,8 +153,6 @@ fn render_scoreboard_gold(
     s: f32,
     preview: bool,
 ) -> gpui::AnyElement {
-    let opacity = cfg.overlay_opacity.clamp(0.35, 1.0);
-    let badge_w = 90.0 * s;
     let badge_h = 22.0 * s;
 
     for (idx, lane) in snapshot.lanes.iter().take(5).enumerate() {
@@ -190,31 +183,22 @@ fn render_scoreboard_gold(
                 ));
         }
 
-        let order_local = lane.is_local_lane && snapshot.local_team == TeamSide::Order;
-        let chaos_local = lane.is_local_lane && snapshot.local_team == TeamSide::Chaos;
-
         // Left column: ORDER champion vs direct opposite.
         root = root.child(lane_diff_badge(
             cfg.scoreboard_left_col_x * s,
             row_y,
-            badge_w,
             badge_h,
             s,
             lane.order_diff,
-            order_local,
-            opacity,
         ));
 
         // Right column: CHAOS champion vs direct opposite.
         root = root.child(lane_diff_badge(
             cfg.scoreboard_right_col_x * s,
             row_y,
-            badge_w,
             badge_h,
             s,
             -lane.order_diff,
-            chaos_local,
-            opacity,
         ));
     }
 
@@ -229,25 +213,12 @@ fn render_scoreboard_gold(
     let order_diff = order_gold as i32 - chaos_gold as i32;
     let abs_diff = order_diff.unsigned_abs();
 
-    let order_winning = order_gold >= chaos_gold;
-    let chaos_winning = chaos_gold >= order_gold;
-
-    let order_bg = if order_winning {
-        alpha_hex(0x162238, opacity)
-    } else {
-        alpha_hex(0x0B0E14, opacity)
-    };
-    let chaos_bg = if chaos_winning {
-        alpha_hex(0x2D161E, opacity)
-    } else {
-        alpha_hex(0x0B0E14, opacity)
-    };
-    let center_bg = if order_diff > 0 {
-        alpha_hex(UGG_BLUE_ARROW, opacity.max(0.88))
+    let center_color = if order_diff > 0 {
+        rgb(UGG_BLUE_ARROW)
     } else if order_diff < 0 {
-        alpha_hex(UGG_RED_ARROW, opacity.max(0.88))
+        rgb(UGG_RED_ARROW)
     } else {
-        alpha_hex(0x1A2130, opacity)
+        rgb(0xFFFFFF)
     };
     let center_label = if order_diff > 0 {
         format!("◀ {abs_diff}")
@@ -271,53 +242,22 @@ fn render_scoreboard_gold(
                 div()
                     .w_full()
                     .h(px(bar_h))
-                    .rounded(px(4.0 * s))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(alpha_hex(0x2A3346, 0.85))
                     .flex()
                     .items_center()
                     .text_size(px(12.0 * s))
                     .font_weight(gpui::FontWeight::BOLD)
+                    .child(team_gold_readout(s, order_gold))
                     .child(
                         div()
                             .flex_1()
                             .h_full()
-                            .bg(order_bg)
-                            .border_b_2()
-                            .border_color(rgb(UGG_BLUE_ARROW))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(4.0 * s))
-                            .child(coin_dot(s))
-                            .child(t(order_gold.to_string())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .bg(center_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(0xFFFFFF))
+                            .text_color(center_color)
                             .child(t(center_label)),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .bg(chaos_bg)
-                            .border_b_2()
-                            .border_color(rgb(UGG_RED_ARROW))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(4.0 * s))
-                            .child(coin_dot(s))
-                            .child(t(chaos_gold.to_string())),
-                    ),
+                    .child(team_gold_readout(s, chaos_gold)),
             )
             .child(
                 div()
@@ -335,17 +275,7 @@ fn render_scoreboard_gold(
     root.into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lane_diff_badge(
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    s: f32,
-    diff: i32,
-    is_local: bool,
-    opacity: f32,
-) -> gpui::Div {
+fn lane_diff_badge(x: f32, y: f32, h: f32, s: f32, diff: i32) -> gpui::Div {
     let arrow = if diff > 0 {
         Some(("▲", rgb(UGG_BLUE_ARROW)))
     } else if diff < 0 {
@@ -354,40 +284,20 @@ fn lane_diff_badge(
         None
     };
 
-    let border = if is_local {
-        theme::gold_accent()
-    } else {
-        alpha_hex(0x2A3346, 0.90)
-    };
-
     div()
         .absolute()
         .left(px(x))
         .top(px(y))
-        .w(px(w))
         .h(px(h))
-        .px(px(6.0 * s))
-        .rounded(px(4.0 * s))
-        .bg(alpha_hex(0x0B0E14, opacity.max(0.82)))
-        .border_1()
-        .border_color(border)
         .flex()
         .items_center()
-        .justify_between()
         .gap(px(4.0 * s))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(4.0 * s))
-                .child(coin_dot(s))
-                .child(
-                    div()
-                        .text_size(px(11.5 * s))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .child(t(format_signed(diff))),
-                ),
+                .text_size(px(11.5 * s))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(UGG_COIN_GOLD))
+                .child(t(format_signed(diff))),
         )
         .when_some(arrow, |el, (glyph, color)| {
             el.child(
@@ -398,6 +308,19 @@ fn lane_diff_badge(
                     .child(t(glyph)),
             )
         })
+}
+
+fn team_gold_readout(s: f32, gold: u32) -> gpui::Div {
+    div()
+        .flex_1()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0 * s))
+        .text_color(rgb(0xFFFFFF))
+        .child(coin_dot(s))
+        .child(t(gold.to_string()))
 }
 
 fn ghost_slot(x: f32, y: f32, w: f32, h: f32, s: f32, label: String, is_order: bool) -> gpui::Div {

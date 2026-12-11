@@ -10,9 +10,9 @@ use rustc_hash::FxHashMap;
 use serde_json::Value;
 use std::sync::{Arc, RwLock};
 use yumyum_core::{
-    ChampionCatalog, ChampionPoolEntry, GameId, LiveGameScouting, LiveScoutingPlayer,
-    MatchParticipant, MatchSummary, PlayerProfile, ProfileProvider, QueueType, RankedEntry, Region,
-    RiotId, Role, derive_local_player_tags,
+    ChampionCatalog, ChampionPoolEntry, GameId, LiveGameScouting, LiveScoutingPlayer, MatchDetail,
+    MatchParticipant, MatchPlayerDetail, MatchSummary, PlayerProfile, ProfileProvider, QueueType,
+    RankedEntry, Region, RiotId, Role, TeamObjectives, derive_local_player_tags,
 };
 
 const RECENT_MATCH_COUNT: usize = 15;
@@ -138,6 +138,25 @@ impl RiotApiProvider {
                 vec![first, second, third, fourth]
             }
         }
+    }
+
+    pub async fn fetch_match_detail(
+        &self,
+        riot_id: &RiotId,
+        match_id: &str,
+    ) -> Result<MatchDetail> {
+        if self.api_key.trim().is_empty() {
+            anyhow::bail!("Riot API key is not set.");
+        }
+        let url = format!(
+            "{}/lol/match/v5/matches/{}",
+            Self::regional_base(riot_id.region),
+            urlencoding::encode(match_id)
+        );
+        let body = self.riot_get_required(&url).await?;
+        let catalog = self.champions.read().unwrap_or_else(|e| e.into_inner());
+        parse_riot_match_detail(&body, match_id, riot_id, &catalog)
+            .ok_or_else(|| anyhow!("Riot match-v5 payload for {match_id} had no participants"))
     }
 }
 
@@ -512,6 +531,208 @@ pub(crate) fn parse_lol_match(
         lp_delta: None,
         carry_score: None,
         participants: roster,
+    })
+}
+
+fn parse_riot_match_detail(
+    body: &Value,
+    match_id: &str,
+    riot_id: &RiotId,
+    catalog: &ChampionCatalog,
+) -> Option<MatchDetail> {
+    let info = body.get("info")?;
+    let participants = info.get("participants")?.as_array()?;
+    if participants.is_empty() {
+        return None;
+    }
+
+    let mut winning_team = 0u32;
+    let mut team_blue = TeamObjectives::default();
+    let mut team_red = TeamObjectives::default();
+    let mut bans_blue = Vec::new();
+    let mut bans_red = Vec::new();
+
+    if let Some(teams) = info.get("teams").and_then(Value::as_array) {
+        for team in teams {
+            let tid = json_u32(team.get("teamId"));
+            if team.get("win").and_then(Value::as_bool).unwrap_or(false) {
+                winning_team = tid;
+            }
+            let obj = team.get("objectives");
+            let parsed = TeamObjectives {
+                kills: json_u32(obj.and_then(|o| o.pointer("/champion/kills"))),
+                gold: 0,
+                barons: json_u32(obj.and_then(|o| o.pointer("/baron/kills"))),
+                dragons: json_u32(obj.and_then(|o| o.pointer("/dragon/kills"))),
+                heralds: json_u32(obj.and_then(|o| o.pointer("/riftHerald/kills"))),
+                towers: json_u32(obj.and_then(|o| o.pointer("/tower/kills"))),
+                inhibitors: json_u32(obj.and_then(|o| o.pointer("/inhibitor/kills"))),
+                hordes: json_u32(obj.and_then(|o| o.pointer("/horde/kills"))),
+                atakhan: json_u32(obj.and_then(|o| o.pointer("/atakhan/kills"))),
+            };
+            let bans: Vec<u32> = team
+                .get("bans")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|b| json_u32(b.get("championId")))
+                        .filter(|&id| id > 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if tid == 100 {
+                team_blue = parsed;
+                bans_blue = bans;
+            } else {
+                team_red = parsed;
+                bans_red = bans;
+            }
+        }
+    }
+
+    let mut team_totals: FxHashMap<u32, (u32, u32, u32)> = FxHashMap::default();
+    for p in participants {
+        let tid = json_u32(p.get("teamId"));
+        let entry = team_totals.entry(tid).or_default();
+        entry.0 += json_u32(p.get("kills"));
+        entry.1 += json_u32(p.get("totalDamageDealtToChampions"));
+        entry.2 += json_u32(p.get("goldEarned"));
+    }
+    team_blue.gold = team_totals.get(&100).map(|t| t.2).unwrap_or(0);
+    team_red.gold = team_totals.get(&200).map(|t| t.2).unwrap_or(0);
+    if team_blue.kills == 0 {
+        team_blue.kills = team_totals.get(&100).map(|t| t.0).unwrap_or(0);
+    }
+    if team_red.kills == 0 {
+        team_red.kills = team_totals.get(&200).map(|t| t.0).unwrap_or(0);
+    }
+
+    let mut primary_style = 0u32;
+    let mut sub_style = 0u32;
+    let mut runes = Vec::new();
+    let mut stat_shards = Vec::new();
+    let mut players = Vec::with_capacity(participants.len());
+
+    for p in participants {
+        let tid = json_u32(p.get("teamId"));
+        let riot_name = json_str(p.get("riotIdGameName")).to_string();
+        let tag_line = json_str(p.get("riotIdTagline")).to_string();
+        let champion_id = json_u32(p.get("championId"));
+        let kills = json_u32(p.get("kills"));
+        let deaths = json_u32(p.get("deaths"));
+        let assists = json_u32(p.get("assists"));
+        let damage = json_u32(p.get("totalDamageDealtToChampions"));
+        let gold = json_u32(p.get("goldEarned"));
+
+        let mut items = Vec::new();
+        for slot in 0..6 {
+            let id = json_u32(p.get(format!("item{slot}")));
+            if id > 0 {
+                items.push(id);
+            }
+        }
+        let trinket_id = json_u32(p.get("item6"));
+        let styles = p.pointer("/perks/styles").and_then(Value::as_array);
+        let p_primary = styles
+            .and_then(|s| s.first())
+            .map(|s| json_u32(s.get("style")))
+            .unwrap_or(0);
+        let keystone_id = styles
+            .and_then(|s| s.first())
+            .and_then(|s| s.get("selections"))
+            .and_then(Value::as_array)
+            .and_then(|sel| sel.first())
+            .map(|sel| json_u32(sel.get("perk")))
+            .unwrap_or(0);
+        let sub_style_id = styles
+            .and_then(|s| s.get(1))
+            .map(|s| json_u32(s.get("style")))
+            .unwrap_or(0);
+
+        if riot_name.eq_ignore_ascii_case(&riot_id.game_name)
+            && (tag_line.is_empty() || tag_line.eq_ignore_ascii_case(&riot_id.tag_line))
+        {
+            primary_style = p_primary;
+            sub_style = sub_style_id;
+            if let Some(styles) = styles {
+                for style in styles {
+                    if let Some(sels) = style.get("selections").and_then(Value::as_array) {
+                        for sel in sels {
+                            let perk = json_u32(sel.get("perk"));
+                            if perk > 0 {
+                                runes.push(perk);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(stat_perks) = p.pointer("/perks/statPerks") {
+                for key in ["offense", "flex", "defense"] {
+                    let id = json_u32(stat_perks.get(key));
+                    if id > 0 {
+                        stat_shards.push(id);
+                    }
+                }
+            }
+        }
+
+        let (t_kills, t_dmg, t_gold) = team_totals.get(&tid).copied().unwrap_or((0, 0, 0));
+        players.push(MatchPlayerDetail {
+            riot_name,
+            tag_line,
+            champion_id,
+            champion_name: catalog.name(champion_id).to_string(),
+            team_id: tid,
+            role: role_from_participant(p),
+            level: json_u32(p.get("champLevel")),
+            kills,
+            deaths,
+            assists,
+            cs: json_u32(p.get("totalMinionsKilled")),
+            jungle_cs: json_u32(p.get("neutralMinionsKilled")),
+            gold,
+            damage,
+            damage_taken: json_u32(p.get("totalDamageTaken")),
+            wards_placed: json_u32(p.get("wardsPlaced")),
+            control_wards: json_u32(p.get("visionWardsBoughtInGame")),
+            total_heal: json_u32(p.get("totalHeal")),
+            cc_time: json_u32(p.get("timeCCingOthers")),
+            items,
+            trinket_id,
+            role_bound_item: 0,
+            summoner_spells: [
+                json_u32(p.get("summoner1Id")),
+                json_u32(p.get("summoner2Id")),
+            ],
+            keystone_id,
+            sub_style_id,
+            rank_tier: None,
+            rank_division: None,
+            carry_score: None,
+            op_score_rank: None,
+            damage_share: (t_dmg > 0).then(|| 100.0 * damage as f32 / t_dmg as f32),
+            gold_share: (t_gold > 0).then(|| 100.0 * gold as f32 / t_gold as f32),
+            kill_participation: (t_kills > 0)
+                .then(|| 100.0 * (kills + assists) as f32 / t_kills as f32),
+        });
+    }
+
+    Some(MatchDetail {
+        match_id: match_id.to_string(),
+        winning_team,
+        team_blue,
+        team_red,
+        players,
+        primary_style,
+        sub_style,
+        runes,
+        stat_shards,
+        skill_path: Vec::new(),
+        gold_diff_frames: Vec::new(),
+        average_tier: None,
+        bans_blue,
+        bans_red,
+        op_score_timeline: Vec::new(),
     })
 }
 

@@ -71,6 +71,96 @@ impl ThemeId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileWinColor {
+    #[default]
+    ElectricBlue,
+    Green,
+    Yellow,
+}
+
+impl ProfileWinColor {
+    pub const ALL: &'static [Self] = &[Self::ElectricBlue, Self::Green, Self::Yellow];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ElectricBlue => "Electric Blue",
+            Self::Green => "Green",
+            Self::Yellow => "Yellow",
+        }
+    }
+
+    pub const fn swatch_hex(self) -> u32 {
+        match self {
+            Self::ElectricBlue => 0x00A8FF,
+            Self::Green => 0x34D399,
+            Self::Yellow => 0xFACC15,
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::ElectricBlue => 0,
+            Self::Green => 1,
+            Self::Yellow => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Green,
+            2 => Self::Yellow,
+            _ => Self::ElectricBlue,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileLossColor {
+    #[default]
+    Red,
+    NeonPink,
+    Purple,
+}
+
+impl ProfileLossColor {
+    pub const ALL: &'static [Self] = &[Self::Red, Self::NeonPink, Self::Purple];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Red => "Red",
+            Self::NeonPink => "Neon Pink",
+            Self::Purple => "Purple",
+        }
+    }
+
+    pub const fn swatch_hex(self) -> u32 {
+        match self {
+            Self::Red => 0xFF5D6C,
+            Self::NeonPink => 0xFF2E93,
+            Self::Purple => 0xA855F7,
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Red => 0,
+            Self::NeonPink => 1,
+            Self::Purple => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::NeonPink,
+            2 => Self::Purple,
+            _ => Self::Red,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DataSourceMode {
@@ -91,6 +181,8 @@ pub struct AppConfig {
     pub active_game: GameId,
     pub default_region: Region,
     pub theme: ThemeId,
+    pub profile_win_color: ProfileWinColor,
+    pub profile_loss_color: ProfileLossColor,
     pub data_source_mode: DataSourceMode,
     /// Optional user-supplied Riot Games Developer API key (used by Hybrid / RiotOfficialOnly).
     pub riot_api_key: Option<String>,
@@ -147,6 +239,8 @@ impl Default for AppConfig {
             active_game: GameId::Lol,
             default_region: Region::Euw1,
             theme: ThemeId::NeonPink,
+            profile_win_color: ProfileWinColor::ElectricBlue,
+            profile_loss_color: ProfileLossColor::Red,
             data_source_mode: DataSourceMode::Hybrid,
             riot_api_key: None,
             last_riot_name: None,
@@ -197,5 +291,19 @@ mod tests {
 
         let json = serde_json::to_value(DataSourceMode::OpggMcpOnly).unwrap();
         assert_eq!(json, serde_json::json!("opgg_mcp_only"));
+    }
+
+    #[test]
+    fn profile_win_and_loss_colors_default_and_roundtrip() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.profile_win_color, super::ProfileWinColor::ElectricBlue);
+        assert_eq!(cfg.profile_loss_color, super::ProfileLossColor::Red);
+
+        for color in super::ProfileWinColor::ALL {
+            assert_eq!(super::ProfileWinColor::from_u8(color.to_u8()), *color);
+        }
+        for color in super::ProfileLossColor::ALL {
+            assert_eq!(super::ProfileLossColor::from_u8(color.to_u8()), *color);
+        }
     }
 }

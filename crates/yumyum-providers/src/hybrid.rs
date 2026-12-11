@@ -282,6 +282,7 @@ pub struct HybridProvider {
     matchup_cache: Mutex<BoundedTtlCache<ChampionMatchupIntel>>,
     meta_flights: Arc<FlightMap<DraftMetaTable>>,
     matchup_flights: Arc<FlightMap<ChampionMatchupIntel>>,
+    match_detail_cache: Mutex<BoundedTtlCache<MatchDetail>>,
     draft_disk_ttl: i64,
 }
 
@@ -339,6 +340,10 @@ impl HybridProvider {
             )),
             meta_flights: Arc::new(Mutex::new(FxHashMap::default())),
             matchup_flights: Arc::new(Mutex::new(FxHashMap::default())),
+            match_detail_cache: Mutex::new(BoundedTtlCache::new(
+                MAX_CACHED_PROFILES,
+                PROFILE_RAM_CACHE_TTL.as_millis() as u64,
+            )),
             draft_disk_ttl: DRAFT_META_DISK_TTL.as_secs() as i64,
         }
     }
@@ -519,16 +524,79 @@ impl HybridProvider {
         self.opgg.set_patch(patch);
     }
 
-    /// OP.GG's public tools do not include match timelines.
+    /// Fetches full 10-player post-game match details from OP.GG MCP or Riot match-v5.
     pub async fn fetch_match_detail(
         &self,
-        _riot_id: &RiotId,
-        _match_id: &str,
-        _version: &str,
+        riot_id: &RiotId,
+        match_id: &str,
+        created_at: &str,
     ) -> Result<MatchDetail> {
-        anyhow::bail!(
-            "OP.GG MCP does not include full match timelines. Objectives, rune pages, and gold graphs are not part of the public OP.GG tools."
+        let riot = self.riot();
+        let route = route_profile(self.data_source_mode(), riot.is_some());
+        if route == ProfileRoute::MissingRiotKey {
+            anyhow::bail!(MISSING_RIOT_KEY);
+        }
+        let cache_key = format!(
+            "{route:?}|{}|{}|{}|{}",
+            riot_id.region.short_label(),
+            riot_id.game_name.to_lowercase(),
+            riot_id.tag_line.to_lowercase(),
+            match_id
         );
+        if let Some(hit) = cache_lock(&self.match_detail_cache).get(&cache_key, now_ms()) {
+            return Ok(hit);
+        }
+
+        let detail = match route {
+            ProfileRoute::Opgg => {
+                self.opgg
+                    .fetch_match_detail(riot_id, match_id, created_at)
+                    .await?
+            }
+            ProfileRoute::Riot => {
+                riot.ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
+                    .fetch_match_detail(riot_id, match_id)
+                    .await?
+            }
+            ProfileRoute::RiotThenOpgg => {
+                let looks_riot_id = match_id.contains('_') && !match_id.ends_with('=');
+                if looks_riot_id {
+                    match riot
+                        .ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
+                        .fetch_match_detail(riot_id, match_id)
+                        .await
+                    {
+                        Ok(detail) => detail,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "riot match detail failed; trying op.gg");
+                            self.opgg
+                                .fetch_match_detail(riot_id, match_id, created_at)
+                                .await?
+                        }
+                    }
+                } else {
+                    match self
+                        .opgg
+                        .fetch_match_detail(riot_id, match_id, created_at)
+                        .await
+                    {
+                        Ok(detail) => detail,
+                        Err(err) => {
+                            if let Some(riot) = riot {
+                                tracing::warn!(error = %err, "op.gg match detail failed; trying riot");
+                                riot.fetch_match_detail(riot_id, match_id).await?
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+            ProfileRoute::MissingRiotKey => anyhow::bail!(MISSING_RIOT_KEY),
+        };
+
+        cache_lock(&self.match_detail_cache).insert(cache_key, detail.clone(), now_ms());
+        Ok(detail)
     }
 
     fn riot(&self) -> Option<RiotApiProvider> {
@@ -1258,10 +1326,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn match_timelines_are_not_served_by_opgg() {
+    async fn match_detail_requires_timestamp_for_opgg_lookup() {
         let provider = HybridProvider::new(Arc::new(RwLock::new(ChampionCatalog::default())));
         let error = provider
-            .fetch_match_detail(&RiotId::new("Player", "EUW", Region::Euw1), "m1", "15.24")
+            .fetch_match_detail(&RiotId::new("Player", "EUW", Region::Euw1), "m1", "")
             .await
             .unwrap_err();
         assert!(error.to_string().contains("OP.GG"), "{error}");

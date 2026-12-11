@@ -15,7 +15,8 @@ use yumyum_core::{
     ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect, LiveGameScouting, LiveGameState,
     LiveItem, LivePlayer, LocalMasteryEntry, LocalSummoner, LpSnapshot, MatchDetail,
     MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode, PlayerProfile,
-    PlayerTag, ProfileProvider, QueueType, RankedEntry, Region, RiotId, Role, TagSentiment,
+    PlayerTag, ProfileLossColor, ProfileProvider, ProfileWinColor, QueueType, RankedEntry, Region,
+    RiotId, Role, TagSentiment,
     TeamObjectives, TeamSide, ThemeId, apply_sandbox_bench_swap, apply_sandbox_champion,
     compute_build_progress, compute_cs_per_min, compute_gold_diff, draft_stage, next_lane,
     sample_draft_state, strip_riot_tag,
@@ -74,15 +75,10 @@ pub(crate) struct ProfileLiveSeat {
     pub tags: Vec<String>,
 }
 
-/// Client session plus the live seat for one Riot ID.
+/// Live seat dashboard for one Riot ID.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProfileDashboard {
-    pub show_client: bool,
-    pub connected: bool,
-    pub phase: GameflowPhase,
     pub preview: bool,
-    pub client_champion: Option<String>,
-    pub client_role: Option<String>,
     pub seat: Option<ProfileLiveSeat>,
 }
 
@@ -610,6 +606,28 @@ impl AppState {
         self.finish(Change::Overlay, cx);
     }
 
+    pub fn set_profile_win_color(&mut self, color: ProfileWinColor, cx: &mut Context<Self>) {
+        if self.config.profile_win_color == color {
+            return;
+        }
+        self.config.profile_win_color = color;
+        crate::theme::set_profile_win_color(color);
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_profile_loss_color(&mut self, color: ProfileLossColor, cx: &mut Context<Self>) {
+        if self.config.profile_loss_color == color {
+            return;
+        }
+        self.config.profile_loss_color = color;
+        crate::theme::set_profile_loss_color(color);
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Desktop, cx);
+    }
+
     pub fn load_sample_profile(&mut self, cx: &mut Context<Self>) {
         let riot_id = RiotId::parse(&self.search_text, self.search_region)
             .unwrap_or_else(|| RiotId::new("Yuma", "EUW", self.search_region));
@@ -803,37 +821,10 @@ impl AppState {
                 existing.is_local = true;
             }
         }
-        let (client_champion, client_role) = self.champ_select_summary();
         ProfileDashboard {
-            show_client,
-            connected: self.lcu_connected,
-            phase: self.gameflow_phase,
             preview: self.using_preview_samples,
-            client_champion,
-            client_role,
             seat,
         }
-    }
-
-    fn champ_select_summary(&self) -> (Option<String>, Option<String>) {
-        let Some(select) = self.champ_select.as_ref() else {
-            return (None, None);
-        };
-        let champion = select.local_champion_id.and_then(|id| {
-            let name = self.champion_name(id);
-            if name.is_empty() || name == "Unknown" {
-                None
-            } else {
-                Some(name)
-            }
-        });
-        let role = match select.local_role {
-            Role::Top | Role::Jungle | Role::Mid | Role::Adc | Role::Support => {
-                Some(select.local_role.short_label().to_string())
-            }
-            Role::None | Role::All => None,
-        };
-        (champion, role)
     }
 
     pub fn toggle_profile_champion_filter(&mut self, champion_id: u32, cx: &mut Context<Self>) {
@@ -868,7 +859,15 @@ impl AppState {
                     .recent_matches
                     .iter()
                     .find(|m| m.match_id == match_id)
-                    .map(|m| m.version.clone())
+                    .map(|m| {
+                        if !m.version.trim().is_empty() {
+                            m.version.clone()
+                        } else if m.creation_epoch_ms > 0 {
+                            m.creation_epoch_ms.to_string()
+                        } else {
+                            String::new()
+                        }
+                    })
                     .unwrap_or_default();
                 self.match_detail_loading = Some(match_id.clone());
                 let provider = Arc::clone(&self.provider);
@@ -1460,18 +1459,23 @@ impl AppState {
         let mut keys = Vec::new();
         keys.push(IconKey::Profile(profile.profile_icon_id));
 
-        let mut has_solo = false;
-        let mut has_flex = false;
         for rank in &profile.ranks {
-            if rank.queue == QueueType::RankedSolo {
-                has_solo = true;
-            } else if rank.queue == QueueType::RankedFlex {
-                has_flex = true;
-            }
             keys.push(IconKey::rank(&rank.tier));
         }
-        if !has_solo || !has_flex {
-            keys.push(IconKey::rank("unranked"));
+        for tier in [
+            "iron",
+            "bronze",
+            "silver",
+            "gold",
+            "platinum",
+            "emerald",
+            "diamond",
+            "master",
+            "grandmaster",
+            "challenger",
+            "unranked",
+        ] {
+            keys.push(IconKey::rank(tier));
         }
 
         let catalog = self
@@ -1888,6 +1892,7 @@ impl AppState {
                 self.match_detail_error = None;
                 self.repair_profile_champion_names();
                 self.prefetch_profile_icons();
+                self.queue_background_roster_hydration();
                 if let Err(err) = self.persist_config() {
                     self.settings_status = Some(format!("Couldn't save settings: {err}"));
                 }
@@ -1898,6 +1903,68 @@ impl AppState {
                 Change::Desktop
             }
         }
+    }
+
+    /// Hydrates full 10-player rosters in the background for recent matches that only
+    /// returned the target player (e.g. OP.GG's `lol_list_summoner_matches`).
+    fn queue_background_roster_hydration(&self) {
+        let Some(profile) = self.current_profile.as_ref() else {
+            return;
+        };
+        if profile.game_id != GameId::Lol {
+            return;
+        }
+        let riot_id = profile.riot_id.clone();
+        let jobs: Vec<(String, String)> = profile
+            .recent_matches
+            .iter()
+            .filter(|m| m.participants.len() < 10)
+            .take(10)
+            .filter_map(|m| {
+                let created_at = if !m.version.trim().is_empty() {
+                    m.version.clone()
+                } else if m.creation_epoch_ms > 0 {
+                    m.creation_epoch_ms.to_string()
+                } else {
+                    return None;
+                };
+                Some((m.match_id.clone(), created_at))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+
+        let provider = Arc::clone(&self.provider);
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            for (match_id, created_at) in jobs {
+                match provider
+                    .fetch_match_detail(&riot_id, &match_id, &created_at)
+                    .await
+                {
+                    Ok(detail) => {
+                        if tx
+                            .send(AppEvent::MatchDetailReady {
+                                match_id,
+                                result: Ok(detail),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            match_id,
+                            "background roster hydration skipped"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     fn apply_match_detail(
@@ -1923,6 +1990,51 @@ impl AppState {
                             }
                         }
                     }
+                }
+                // Backfill 10-player roster (and any missing trinket/role-bound item)
+                // onto the collapsed match summary and persist to SQLite cache.
+                let mut profile_updated = false;
+                if let Some(profile) = self.current_profile.as_mut()
+                    && let Some(summary) = profile
+                        .recent_matches
+                        .iter_mut()
+                        .find(|m| m.match_id == match_id)
+                {
+                    if detail.players.len() > summary.participants.len() {
+                        summary.participants = detail
+                            .players
+                            .iter()
+                            .map(|pl| MatchParticipant {
+                                riot_name: pl.riot_name.clone(),
+                                tag_line: pl.tag_line.clone(),
+                                champion_id: pl.champion_id,
+                                champion_name: pl.champion_name.clone(),
+                                team_id: pl.team_id,
+                                role: pl.role,
+                            })
+                            .collect();
+                        profile_updated = true;
+                    }
+                    if let Some(self_pl) = detail.players.iter().find(|pl| {
+                        pl.riot_name.eq_ignore_ascii_case(&profile.riot_id.game_name)
+                            && (pl.tag_line.is_empty()
+                                || pl.tag_line.eq_ignore_ascii_case(&profile.riot_id.tag_line))
+                    }) {
+                        if summary.trinket_id == 0 && self_pl.trinket_id > 0 {
+                            summary.trinket_id = self_pl.trinket_id;
+                            profile_updated = true;
+                        }
+                        if self_pl.role_bound_item > 0
+                            && !summary.items.contains(&self_pl.role_bound_item)
+                            && summary.items.len() < 6
+                        {
+                            summary.items.push(self_pl.role_bound_item);
+                            profile_updated = true;
+                        }
+                    }
+                }
+                if profile_updated && let Some(profile) = self.current_profile.as_ref() {
+                    let _ = self.storage.upsert_profile(profile);
                 }
                 self.prefetch_match_detail_icons(&detail);
                 self.match_details.insert(match_id, detail);
@@ -1999,11 +2111,15 @@ impl AppState {
     fn apply_catalog(&mut self, patch: String) -> Change {
         self.provider.set_ddragon_patch(patch.clone());
         self.ddragon_patch = patch;
+        self.icons.clear_failed();
         if self.active_tab == AppTab::Draft || self.draft_sandbox || self.champ_select.is_some() {
             self.prefetch_draft_icons();
         }
         self.repair_profile_champion_names();
         self.prefetch_profile_icons();
+        for detail in self.match_details.values() {
+            self.prefetch_match_detail_icons(detail);
+        }
         self.recompute_gold();
         self.recompute_build_progress();
         if self.session_active() {
@@ -3183,30 +3299,51 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
 
 fn demo_lp_history(riot_id: &RiotId) -> Vec<LpSnapshot> {
     let key = riot_id.display();
-    vec![
-        LpSnapshot {
+    let now = 1_765_400_000_i64;
+    let day = 86_400_i64;
+    // Chronological 30-day climb from Gold I -> Platinum -> Emerald II (reversed below to newest-first).
+    let steps: &[(&str, &str, i32, u32, u32, i64)] = &[
+        ("GOLD", "I", 38, 48, 44, now - 30 * day),
+        ("GOLD", "I", 59, 49, 44, now - 28 * day),
+        ("GOLD", "I", 64, 50, 45, now - 26 * day),
+        ("GOLD", "I", 86, 51, 45, now - 25 * day),
+        ("PLATINUM", "IV", 18, 52, 45, now - 24 * day),
+        ("PLATINUM", "IV", 42, 53, 45, now - 22 * day),
+        ("PLATINUM", "IV", 22, 53, 46, now - 21 * day),
+        ("PLATINUM", "IV", 46, 54, 46, now - 19 * day),
+        ("PLATINUM", "III", 12, 55, 46, now - 18 * day),
+        ("PLATINUM", "III", 34, 56, 46, now - 16 * day),
+        ("PLATINUM", "III", 55, 57, 46, now - 15 * day),
+        ("PLATINUM", "III", 78, 58, 46, now - 14 * day),
+        ("PLATINUM", "II", 16, 59, 46, now - 13 * day),
+        ("PLATINUM", "II", 40, 60, 46, now - 11 * day),
+        ("PLATINUM", "II", 68, 61, 46, now - 10 * day),
+        ("PLATINUM", "I", 12, 62, 46, now - 9 * day),
+        ("PLATINUM", "I", 48, 64, 47, now - 7 * day),
+        ("PLATINUM", "I", 82, 66, 48, now - 6 * day),
+        ("EMERALD", "IV", 24, 67, 48, now - 5 * day),
+        ("EMERALD", "IV", 62, 69, 49, now - 4 * day),
+        ("EMERALD", "III", 28, 70, 50, now - 3 * day),
+        ("EMERALD", "III", 76, 71, 51, now - 2 * day),
+        ("EMERALD", "II", 40, 71, 54, now - day),
+        ("EMERALD", "II", 64, 72, 54, now),
+    ];
+
+    steps
+        .iter()
+        .rev()
+        .map(|&(tier, division, lp, wins, losses, ts)| LpSnapshot {
             puuid_or_key: key.clone(),
             game_id: GameId::Lol,
             queue_id: 420,
-            tier: "EMERALD".into(),
-            division: "II".into(),
-            lp: 64,
-            wins: 72,
-            losses: 54,
-            recorded_at_epoch: 1_765_400_000,
-        },
-        LpSnapshot {
-            puuid_or_key: key,
-            game_id: GameId::Lol,
-            queue_id: 420,
-            tier: "EMERALD".into(),
-            division: "II".into(),
-            lp: 40,
-            wins: 71,
-            losses: 54,
-            recorded_at_epoch: 1_765_395_000,
-        },
-    ]
+            tier: tier.into(),
+            division: division.into(),
+            lp,
+            wins,
+            losses,
+            recorded_at_epoch: ts,
+        })
+        .collect()
 }
 
 fn demo_match_details(
@@ -3402,6 +3539,9 @@ fn demo_match_details(
                 damage: dmg,
                 damage_taken: dmg_taken,
                 wards_placed: wards,
+                control_wards: if slot == 4 { 6 } else { 2 },
+                total_heal: 4200 + slot as u32 * 900,
+                cc_time: 18 + slot as u32 * 6,
                 items: p_items,
                 trinket_id: p_trinket,
                 role_bound_item: 0,
@@ -3411,6 +3551,7 @@ fn demo_match_details(
                 rank_tier: Some(tier.into()),
                 rank_division: Some(div.into()),
                 carry_score: Some(score),
+                op_score_rank: Some(if is_self { 1 } else { (slot as u32) + 2 }),
                 damage_share: None,
                 gold_share: None,
                 kill_participation: None,
@@ -3490,6 +3631,8 @@ fn demo_match_details(
                     heralds: if winning_team == 100 { 1 } else { 0 },
                     towers: if winning_team == 100 { 9 } else { 3 },
                     inhibitors: if winning_team == 100 { 2 } else { 0 },
+                    hordes: if winning_team == 100 { 3 } else { 1 },
+                    atakhan: if winning_team == 100 { 1 } else { 0 },
                 },
                 team_red: TeamObjectives {
                     kills: red_kills,
@@ -3499,6 +3642,8 @@ fn demo_match_details(
                     heralds: if winning_team == 200 { 1 } else { 0 },
                     towers: if winning_team == 200 { 9 } else { 3 },
                     inhibitors: if winning_team == 200 { 2 } else { 0 },
+                    hordes: if winning_team == 200 { 3 } else { 1 },
+                    atakhan: if winning_team == 200 { 1 } else { 0 },
                 },
                 players,
                 primary_style: 8100,
@@ -3512,6 +3657,17 @@ fn demo_match_details(
                 .map(String::from)
                 .collect(),
                 gold_diff_frames: frames,
+                average_tier: Some("EMERALD II".into()),
+                bans_blue: vec![157, 238, 83, 517, 523],
+                bans_red: vec![104, 122, 64, 51, 412],
+                op_score_timeline: vec![
+                    (5.0, 56.0),
+                    (10.0, 64.0),
+                    (15.0, 75.0),
+                    (20.0, 82.0),
+                    (25.0, 88.0),
+                    (30.0, 92.0),
+                ],
             },
         );
     }
@@ -3659,7 +3815,7 @@ async fn fetch_profile_bundle(
     }
     let mut lp_history = Vec::new();
     for queue in queues {
-        match storage.get_lp_history(game, &key, queue.queue_id(), 12) {
+        match storage.get_lp_history(game, &key, queue.queue_id(), 120) {
             Ok(rows) => lp_history.extend(rows),
             Err(err) => tracing::warn!("lp history read failed: {err:#}"),
         }

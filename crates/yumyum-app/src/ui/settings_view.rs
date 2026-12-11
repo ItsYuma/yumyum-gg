@@ -1,5 +1,5 @@
-use gpui::{AnyElement, Context, Entity, div, prelude::*, px};
-use yumyum_core::{DataSourceMode, OverlayDisplayMode, ThemeId};
+use gpui::{AnyElement, Context, CursorStyle, Entity, div, prelude::*, px, rgb};
+use yumyum_core::{DataSourceMode, OverlayDisplayMode, ProfileLossColor, ProfileWinColor, ThemeId};
 
 use crate::state::AppState;
 use crate::theme;
@@ -15,6 +15,8 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
         let state = view.state.read(cx);
         SettingsModel {
             theme: state.config.theme,
+            profile_win_color: state.config.profile_win_color,
+            profile_loss_color: state.config.profile_loss_color,
             mode: state.config.data_source_mode,
             key_set: state.provider.riot_key_set(),
             hibernate: state.config.hibernate_main_window_in_game,
@@ -52,6 +54,11 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
         .overflow_y_scroll()
         .child(updates_card(&model, cx))
         .child(theme_card(model.theme, cx))
+        .child(profile_colors_card(
+            model.profile_win_color,
+            model.profile_loss_color,
+            cx,
+        ))
         .child(source_card(&model, view.api_key_input.clone(), cx))
         .child(performance_card(&model, cx))
         .child(overlay_card(&model, cx))
@@ -62,6 +69,8 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
 
 struct SettingsModel {
     theme: ThemeId,
+    profile_win_color: ProfileWinColor,
+    profile_loss_color: ProfileLossColor,
     mode: DataSourceMode,
     key_set: bool,
     hibernate: bool,
@@ -172,6 +181,126 @@ fn theme_card(active: ThemeId, cx: &mut Context<MainWindowView>) -> AnyElement {
                 )),
         )
         .child(shadcn::card_content().child(shadcn::theme_switcher("settings-theme", active, cx)))
+        .into_any_element()
+}
+
+fn profile_colors_card(
+    active_win: ProfileWinColor,
+    active_loss: ProfileLossColor,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    shadcn::card()
+        .child(
+            shadcn::card_header()
+                .child(shadcn::card_title("Profile Match Colors"))
+                .child(shadcn::card_description(
+                    "Choose the win and loss accent colors displayed on summoner profiles.",
+                )),
+        )
+        .child(
+            shadcn::card_content()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(section_label("WIN COLOR"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(ProfileWinColor::ALL.iter().copied().enumerate().map(
+                                    |(i, color)| {
+                                        color_swatch_pill(
+                                            ("settings-win-color", i),
+                                            color.label(),
+                                            color.swatch_hex(),
+                                            color == active_win,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.state.update(cx, |state, cx| {
+                                                    state.set_profile_win_color(color, cx)
+                                                });
+                                            }),
+                                        )
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(section_label("LOSS COLOR"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(ProfileLossColor::ALL.iter().copied().enumerate().map(
+                                    |(i, color)| {
+                                        color_swatch_pill(
+                                            ("settings-loss-color", i),
+                                            color.label(),
+                                            color.swatch_hex(),
+                                            color == active_loss,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.state.update(cx, |state, cx| {
+                                                    state.set_profile_loss_color(color, cx)
+                                                });
+                                            }),
+                                        )
+                                    },
+                                )),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn color_swatch_pill(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    swatch_hex: u32,
+    selected: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let p = theme::palette();
+    let swatch = rgb(swatch_hex);
+    div()
+        .id(id)
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(px(999.))
+        .border_1()
+        .border_color(if selected { swatch } else { rgb(p.border) })
+        .bg(if selected {
+            theme::with_alpha(swatch_hex, 0.16)
+        } else {
+            rgb(p.secondary)
+        })
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .cursor(CursorStyle::PointingHand)
+        .text_xs()
+        .font_weight(if selected {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
+        .text_color(if selected {
+            rgb(p.foreground)
+        } else {
+            rgb(p.muted_foreground)
+        })
+        .hover(|style| style.bg(rgb(p.accent)))
+        .on_click(on_click)
+        .child(div().w(px(9.)).h(px(9.)).rounded(px(999.)).bg(swatch))
+        .child(t(label))
         .into_any_element()
 }
 

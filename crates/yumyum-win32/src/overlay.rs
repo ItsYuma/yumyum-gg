@@ -6,22 +6,71 @@
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, SetLastError},
+    Graphics::Dwm::{
+        DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmSetWindowAttribute,
+    },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     },
 };
 
-/// Applies layered, click-through, no-activate extended styles and pins the
-/// window topmost without focusing it.
+#[cfg(windows)]
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const FrameMargins) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleA(module_name: *const u8) -> *mut core::ffi::c_void;
+    fn GetProcAddress(
+        module: *mut core::ffi::c_void,
+        proc_name: *const u8,
+    ) -> *mut core::ffi::c_void;
+}
+
+/// Sheet-of-glass margins. `-1` on every edge lets the DirectComposition
+/// swapchain own the whole client, including pixels GPUI clears to alpha 0.
+#[cfg(windows)]
+#[repr(C)]
+struct FrameMargins {
+    cx_left_width: i32,
+    cx_right_width: i32,
+    cy_top_height: i32,
+    cy_bottom_height: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    data: *mut core::ffi::c_void,
+    size: usize,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct AccentPolicy {
+    state: u32,
+    flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+/// Applies click-through, no-activate extended styles and pins the window
+/// topmost without focusing it.
 ///
-/// Uses `GetWindowLongPtrW` / `SetWindowLongPtrW` (`GWL_EXSTYLE`) for
-/// `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW |
-/// WS_EX_TOPMOST`, then `SetWindowPos` with `SWP_NOACTIVATE` so League keeps
-/// focus. Returns false when `hwnd` is not a live window.
+/// `WS_EX_LAYERED` plus `SetLayeredWindowAttributes` is intentionally not used.
+/// That pair replaces DirectComposition's per-pixel alpha with one window-wide
+/// alpha, so the client paints as a visible rectangle. Click-through comes from
+/// `WS_EX_TRANSPARENT`. Empty pixels stay clear because the frame is extended
+/// over a backdrop-less window. Returns false when `hwnd` is not a live window.
 pub fn apply_click_through_overlay_styles(hwnd: isize) -> bool {
     #[cfg(windows)]
     {
@@ -48,7 +97,11 @@ pub fn set_overlay_rect(hwnd: isize, x: i32, y: i32, w: i32, h: i32, visible: bo
             } else {
                 SWP_HIDEWINDOW
             };
-        SetWindowPos(hwnd_of(hwnd), HWND_TOPMOST, x, y, w, h, flags);
+        let window = hwnd_of(hwnd);
+        SetWindowPos(window, HWND_TOPMOST, x, y, w, h, flags);
+        if hwnd != 0 {
+            make_client_fully_transparent(window);
+        }
     }
     #[cfg(not(windows))]
     {
@@ -83,17 +136,93 @@ fn apply_click_through_overlay_styles_win32(hwnd: isize) -> bool {
         if current == 0 && GetLastError() != 0 {
             return false;
         }
-        let extras =
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let style = current | extras as isize;
+        let extras = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let style = (current & !(WS_EX_LAYERED as isize)) | extras as isize;
         SetLastError(0);
         if SetWindowLongPtrW(window, GWL_EXSTYLE, style) == 0 && GetLastError() != 0 {
             return false;
         }
-        // Ensure a newly layered DirectComposition window is never stuck at alpha 0.
-        let _ = SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
-        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, flags) != 0
+        let positioned = SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, flags) != 0;
+        make_client_fully_transparent(window);
+        positioned
+    }
+}
+
+/// Drops the Win11 system backdrop, border, and accent veil so unpainted
+/// overlay pixels composite as fully transparent.
+#[cfg(windows)]
+fn make_client_fully_transparent(window: HWND) {
+    unsafe {
+        let backdrop = DWMSBT_NONE;
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            &backdrop as *const _ as *const _,
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+        let border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_BORDER_COLOR as u32,
+            &border as *const _ as *const _,
+            std::mem::size_of_val(&border) as u32,
+        );
+        let corners = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &corners as *const _ as *const _,
+            std::mem::size_of_val(&corners) as u32,
+        );
+        let transitions_disabled = 1i32;
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            &transitions_disabled as *const _ as *const _,
+            std::mem::size_of_val(&transitions_disabled) as u32,
+        );
+        let margins = FrameMargins {
+            cx_left_width: -1,
+            cx_right_width: -1,
+            cy_top_height: -1,
+            cy_bottom_height: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(window, &margins);
+        disable_accent_veil(window);
+    }
+}
+
+/// `ACCENT_ENABLE_TRANSPARENTGRADIENT` (the GPUI transparent-window policy)
+/// still composites a faint rectangle on current Windows 11 builds.
+#[cfg(windows)]
+fn disable_accent_veil(window: HWND) {
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_DISABLED: u32 = 0;
+
+    unsafe {
+        let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if user32.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr());
+        if proc.is_null() {
+            return;
+        }
+        let set: unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32 =
+            std::mem::transmute(proc);
+        let mut policy = AccentPolicy {
+            state: ACCENT_DISABLED,
+            flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            data: (&mut policy as *mut AccentPolicy).cast(),
+            size: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = set(window, &mut data);
     }
 }
 

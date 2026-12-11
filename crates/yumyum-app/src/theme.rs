@@ -6,9 +6,11 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{Rgba, rgb};
-use yumyum_core::ThemeId;
+use yumyum_core::{ProfileLossColor, ProfileWinColor, ThemeId};
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+static PROFILE_WIN_COLOR: AtomicU8 = AtomicU8::new(0);
+static PROFILE_LOSS_COLOR: AtomicU8 = AtomicU8::new(0);
 
 pub const BLUE_ORDER: u32 = 0x4C9DFF;
 pub const RED_CHAOS: u32 = 0xFF5D6C;
@@ -160,6 +162,38 @@ pub fn set_active_theme(id: ThemeId) {
 
 pub fn active_theme() -> ThemeId {
     ThemeId::from_u8(ACTIVE_THEME.load(Ordering::Acquire))
+}
+
+pub fn set_profile_win_color(color: ProfileWinColor) {
+    PROFILE_WIN_COLOR.store(color.to_u8(), Ordering::Release);
+}
+
+pub fn profile_win_color() -> ProfileWinColor {
+    ProfileWinColor::from_u8(PROFILE_WIN_COLOR.load(Ordering::Acquire))
+}
+
+pub fn profile_win_hex() -> u32 {
+    profile_win_color().swatch_hex()
+}
+
+pub fn profile_win() -> Rgba {
+    rgb(profile_win_hex())
+}
+
+pub fn set_profile_loss_color(color: ProfileLossColor) {
+    PROFILE_LOSS_COLOR.store(color.to_u8(), Ordering::Release);
+}
+
+pub fn profile_loss_color() -> ProfileLossColor {
+    ProfileLossColor::from_u8(PROFILE_LOSS_COLOR.load(Ordering::Acquire))
+}
+
+pub fn profile_loss_hex() -> u32 {
+    profile_loss_color().swatch_hex()
+}
+
+pub fn profile_loss() -> Rgba {
+    rgb(profile_loss_hex())
 }
 
 pub fn palette() -> ThemePalette {

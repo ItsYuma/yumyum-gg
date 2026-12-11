@@ -177,6 +177,10 @@ pub struct TeamObjectives {
     pub heralds: u32,
     pub towers: u32,
     pub inhibitors: u32,
+    #[serde(default)]
+    pub hordes: u32,
+    #[serde(default)]
+    pub atakhan: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,6 +201,12 @@ pub struct MatchPlayerDetail {
     pub damage: u32,
     pub damage_taken: u32,
     pub wards_placed: u32,
+    #[serde(default)]
+    pub control_wards: u32,
+    #[serde(default)]
+    pub total_heal: u32,
+    #[serde(default)]
+    pub cc_time: u32,
     pub items: Vec<u32>,
     pub trinket_id: u32,
     pub role_bound_item: u32,
@@ -206,6 +216,8 @@ pub struct MatchPlayerDetail {
     pub rank_tier: Option<String>,
     pub rank_division: Option<String>,
     pub carry_score: Option<u32>,
+    #[serde(default)]
+    pub op_score_rank: Option<u32>,
     pub damage_share: Option<f32>,
     pub gold_share: Option<f32>,
     pub kill_participation: Option<f32>,
@@ -268,6 +280,14 @@ pub struct MatchDetail {
     pub stat_shards: Vec<u32>,
     pub skill_path: Vec<String>,
     pub gold_diff_frames: Vec<GoldDiffPoint>,
+    #[serde(default)]
+    pub average_tier: Option<String>,
+    #[serde(default)]
+    pub bans_blue: Vec<u32>,
+    #[serde(default)]
+    pub bans_red: Vec<u32>,
+    #[serde(default)]
+    pub op_score_timeline: Vec<(f32, f32)>,
 }
 
 impl MatchSummary {

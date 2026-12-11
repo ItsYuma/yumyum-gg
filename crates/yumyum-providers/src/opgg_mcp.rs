@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 use yumyum_core::{
     BuildDamageStyle, BuildProvider, ChampionBuild, ChampionCatalog, ChampionMatchupIntel,
     ChampionPoolEntry, DamageType, DraftCounterEntry, DraftMetaTable, DraftSynergyEntry, GameId,
-    ItemOption, LaneMetaChampion, LiveGameScouting, MatchParticipant, MatchSummary, PlayerProfile,
-    ProfileProvider, QueueType, RankedEntry, Region, RiotId, Role, derive_local_player_tags,
-    normalize_rate,
+    ItemOption, LaneMetaChampion, LiveGameScouting, MatchDetail, MatchParticipant,
+    MatchPlayerDetail, MatchSummary, PlayerProfile, ProfileProvider, QueueType, RankedEntry,
+    Region, RiotId, Role, TeamObjectives, derive_local_player_tags, normalize_rate,
 };
 
 const OPGG_MCP_URL: &str = "https://mcp-api.op.gg/mcp";
@@ -81,6 +81,17 @@ const MATCH_FIELDS: &[&str] = &[
     "data.game_history[].participants[].summoner.{game_name,tagline,puuid}",
     "data.game_history[].participants[].rune.{primary_page_id,primary_rune_id,secondary_page_id}",
     "data.game_history[].participants[].stats.{result,kill,death,assist,minion_kill,neutral_minion_kill,gold_earned,total_damage_dealt_to_champions,champion_level,largest_multi_kill,op_score,ward_place,vision_wards_bought_in_game}",
+];
+
+const MATCH_DETAIL_FIELDS: &[&str] = &[
+    "data.game_detail.average_tier_info.{division,tier}",
+    "data.game_detail.teams[].{key,banned_champions[]}",
+    "data.game_detail.teams[].game_stat.{atakhan_kill,baron_kill,champion_kill,dragon_kill,gold_earned,horde_kill,inhibitor_kill,is_win,rift_herald_kill,tower_kill}",
+    "data.game_detail.teams[].participants[].{champion_id,champion_name,is_target,items[],position,role_bound_item,spells[],team_key}",
+    "data.game_detail.teams[].participants[].summoner.{game_name,tagline,puuid}",
+    "data.game_detail.teams[].participants[].rune.{primary_page_id,primary_rune_id,secondary_page_id}",
+    "data.game_detail.teams[].participants[].stats.{assist,champion_level,death,gold_earned,kill,largest_multi_kill,minion_kill,neutral_minion_kill,op_score,op_score_rank,result,time_ccing_others,total_damage_dealt_to_champions,total_damage_taken,total_heal,vision_wards_bought_in_game,ward_place}",
+    "data.game_detail.teams[].participants[].stats.op_score_timeline[].{score,second}",
 ];
 
 /// Blank, missing, or not-yet-synced patch labels become the OP.GG "latest" bucket.
@@ -899,6 +910,46 @@ impl OpggMcpProvider {
         let payload = response.text().await.context("read OP.GG MCP response")?;
         decode_mcp_payload(&payload, Some(content_type.as_str()))
     }
+    pub async fn fetch_match_detail(
+        &self,
+        riot_id: &RiotId,
+        match_id: &str,
+        created_at: &str,
+    ) -> Result<MatchDetail> {
+        let created_at = normalize_opgg_created_at(created_at)?;
+        let arguments = serde_json::json!({
+            "region": riot_id.region.short_label(),
+            "game_id": match_id,
+            "created_at": created_at,
+            "game_name": riot_id.game_name,
+            "tag_line": riot_id.tag_line,
+            "focus_riot_id": riot_id.display(),
+            "lang": "en_US",
+            "client_app": CLIENT_APP,
+            "desired_output_fields": field_list(MATCH_DETAIL_FIELDS),
+        });
+        let parsed = self
+            .tools_call("lol_get_summoner_game_detail", arguments)
+            .await?;
+        let catalog = self.champions.read().unwrap_or_else(|err| err.into_inner());
+        map_match_detail(&parsed, match_id, riot_id, &catalog)
+    }
+}
+
+fn normalize_opgg_created_at(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "OP.GG match detail requires the match timestamp (refresh the profile first)."
+        );
+    }
+    if let Ok(ms) = trimmed.parse::<i64>()
+        && ms > 0
+        && let Some(dt) = chrono::DateTime::from_timestamp_millis(ms)
+    {
+        return Ok(dt.to_rfc3339());
+    }
+    Ok(trimmed.to_string())
 }
 
 #[async_trait]
@@ -1708,13 +1759,216 @@ fn map_match(
         keystone_id: json_u32(rune.and_then(|rune| rune.get("primary_rune_id"))),
         sub_style_id: json_u32(rune.and_then(|rune| rune.get("secondary_page_id"))),
         max_multikill: json_u32(stats.get("largest_multi_kill")),
-        version: String::new(),
+        version: json_str(row.get("created_at")).to_string(),
         lp_delta: None,
         carry_score: carry_score(stats.get("op_score")),
         participants: participants
             .iter()
             .map(|participant| map_participant(participant, catalog))
             .collect(),
+    })
+}
+
+fn map_match_detail(
+    parsed: &Value,
+    match_id: &str,
+    riot_id: &RiotId,
+    catalog: &ChampionCatalog,
+) -> Result<MatchDetail> {
+    let detail = parsed
+        .pointer("/data/game_detail")
+        .or_else(|| parsed.get("game_detail"))
+        .context("OP.GG match detail response had no game_detail")?;
+    let teams = detail
+        .get("teams")
+        .and_then(Value::as_array)
+        .context("OP.GG match detail had no teams")?;
+
+    let average_tier = detail.get("average_tier_info").and_then(|info| {
+        let tier = json_str(info.get("tier")).trim();
+        if tier.is_empty() {
+            return None;
+        }
+        let div = division_label(info.get("division"));
+        if div.is_empty() {
+            Some(tier.to_string())
+        } else {
+            Some(format!("{tier} {div}"))
+        }
+    });
+
+    let mut winning_team = 0u32;
+    let mut team_blue = TeamObjectives::default();
+    let mut team_red = TeamObjectives::default();
+    let mut bans_blue = Vec::new();
+    let mut bans_red = Vec::new();
+    let mut players = Vec::new();
+    let mut primary_style = 0u32;
+    let mut sub_style = 0u32;
+    let mut runes = Vec::new();
+    let mut op_score_timeline = Vec::new();
+
+    for team in teams {
+        let tid = team_id(json_str(team.get("key")));
+        let gs = team.get("game_stat");
+        let is_win = gs
+            .and_then(|g| g.get("is_win"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_win {
+            winning_team = tid;
+        }
+
+        let objectives = TeamObjectives {
+            kills: json_u32(gs.and_then(|g| g.get("champion_kill"))),
+            gold: json_u32(gs.and_then(|g| g.get("gold_earned"))),
+            barons: json_u32(gs.and_then(|g| g.get("baron_kill"))),
+            dragons: json_u32(gs.and_then(|g| g.get("dragon_kill"))),
+            heralds: json_u32(gs.and_then(|g| g.get("rift_herald_kill"))),
+            towers: json_u32(gs.and_then(|g| g.get("tower_kill"))),
+            inhibitors: json_u32(gs.and_then(|g| g.get("inhibitor_kill"))),
+            hordes: json_u32(gs.and_then(|g| g.get("horde_kill"))),
+            atakhan: json_u32(gs.and_then(|g| g.get("atakhan_kill"))),
+        };
+        let bans = u32s(team.get("banned_champions"));
+        if tid == 100 {
+            team_blue = objectives;
+            bans_blue = bans;
+        } else {
+            team_red = objectives;
+            bans_red = bans;
+        }
+
+        let Some(parts) = team.get("participants").and_then(Value::as_array) else {
+            continue;
+        };
+
+        let team_kills: u32 = parts
+            .iter()
+            .map(|p| json_u32(p.pointer("/stats/kill")))
+            .sum();
+        let team_damage: u32 = parts
+            .iter()
+            .map(|p| json_u32(p.pointer("/stats/total_damage_dealt_to_champions")))
+            .sum();
+        let team_gold: u32 = parts
+            .iter()
+            .map(|p| json_u32(p.pointer("/stats/gold_earned")))
+            .sum();
+
+        for part in parts {
+            let summoner = part.get("summoner");
+            let stats = part.get("stats");
+            let rune = part.get("rune");
+            let riot_name = json_str(summoner.and_then(|s| s.get("game_name"))).to_string();
+            let tag_line = json_str(summoner.and_then(|s| s.get("tagline"))).to_string();
+            let champion_id = json_u32(part.get("champion_id"));
+            let (items, trinket_id) = split_items(&u32s(part.get("items")));
+            let spells = u32s(part.get("spells"));
+            let kills = json_u32(stats.and_then(|s| s.get("kill")));
+            let deaths = json_u32(stats.and_then(|s| s.get("death")));
+            let assists = json_u32(stats.and_then(|s| s.get("assist")));
+            let damage = json_u32(stats.and_then(|s| s.get("total_damage_dealt_to_champions")));
+            let gold = json_u32(stats.and_then(|s| s.get("gold_earned")));
+            let keystone_id = json_u32(rune.and_then(|r| r.get("primary_rune_id")));
+            let p_primary_style = json_u32(rune.and_then(|r| r.get("primary_page_id")));
+            let sub_style_id = json_u32(rune.and_then(|r| r.get("secondary_page_id")));
+            let rank = stats
+                .and_then(|s| s.get("op_score_rank"))
+                .filter(|v| !v.is_null())
+                .map(|v| json_u32(Some(v)))
+                .filter(|&r| r > 0);
+
+            let is_target = part
+                .get("is_target")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || (riot_name.eq_ignore_ascii_case(&riot_id.game_name)
+                    && tag_line.eq_ignore_ascii_case(&riot_id.tag_line));
+
+            if is_target {
+                primary_style = p_primary_style;
+                sub_style = sub_style_id;
+                if keystone_id > 0 {
+                    runes = vec![keystone_id];
+                }
+                if let Some(tl) = stats
+                    .and_then(|s| s.get("op_score_timeline"))
+                    .and_then(Value::as_array)
+                {
+                    op_score_timeline = tl
+                        .iter()
+                        .map(|pt| {
+                            let sec = json_f64(pt.get("second")) as f32;
+                            let score = (json_f64(pt.get("score")) * 10.0) as f32;
+                            (sec / 60.0, score)
+                        })
+                        .collect();
+                }
+            }
+
+            players.push(MatchPlayerDetail {
+                riot_name,
+                tag_line,
+                champion_id,
+                champion_name: champion_label(part, catalog),
+                team_id: tid,
+                role: role_from_opgg(json_str(part.get("position"))),
+                level: json_u32(stats.and_then(|s| s.get("champion_level"))),
+                kills,
+                deaths,
+                assists,
+                cs: json_u32(stats.and_then(|s| s.get("minion_kill"))),
+                jungle_cs: json_u32(stats.and_then(|s| s.get("neutral_minion_kill"))),
+                gold,
+                damage,
+                damage_taken: json_u32(stats.and_then(|s| s.get("total_damage_taken"))),
+                wards_placed: json_u32(stats.and_then(|s| s.get("ward_place"))),
+                control_wards: json_u32(stats.and_then(|s| s.get("vision_wards_bought_in_game"))),
+                total_heal: json_u32(stats.and_then(|s| s.get("total_heal"))),
+                cc_time: json_u32(stats.and_then(|s| s.get("time_ccing_others"))),
+                items,
+                trinket_id,
+                role_bound_item: json_u32(part.get("role_bound_item")),
+                summoner_spells: [
+                    spells.first().copied().unwrap_or(0),
+                    spells.get(1).copied().unwrap_or(0),
+                ],
+                keystone_id,
+                sub_style_id,
+                rank_tier: None,
+                rank_division: None,
+                carry_score: carry_score(stats.and_then(|s| s.get("op_score"))),
+                op_score_rank: rank,
+                damage_share: (team_damage > 0)
+                    .then(|| 100.0 * damage as f32 / team_damage as f32),
+                gold_share: (team_gold > 0).then(|| 100.0 * gold as f32 / team_gold as f32),
+                kill_participation: (team_kills > 0)
+                    .then(|| 100.0 * (kills + assists) as f32 / team_kills as f32),
+            });
+        }
+    }
+
+    if players.is_empty() {
+        anyhow::bail!("OP.GG match detail for {match_id} contained no participants");
+    }
+
+    Ok(MatchDetail {
+        match_id: match_id.to_string(),
+        winning_team,
+        team_blue,
+        team_red,
+        players,
+        primary_style,
+        sub_style,
+        runes,
+        stat_shards: Vec::new(),
+        skill_path: Vec::new(),
+        gold_diff_frames: Vec::new(),
+        average_tier,
+        bans_blue,
+        bans_red,
+        op_score_timeline,
     })
 }
 

@@ -1,9 +1,14 @@
 //! GPU-accelerated vector charts rendered with GPUI's `canvas` + `PathBuilder`.
 
 use std::f32::consts::{PI, TAU};
+use std::path::PathBuf;
 
-use gpui::{AnyElement, PathBuilder, Rgba, canvas, div, point, prelude::*, px};
-use yumyum_core::{GoldDiffPoint, MatchSummary, QueueType, compute_kda_ratio};
+use gpui::{
+    AnyElement, ObjectFit, PathBuilder, Rgba, canvas, div, img, point, prelude::*, px, rgb,
+};
+use yumyum_core::{
+    GoldDiffPoint, LpSnapshot, MatchSummary, QueueType, RankedEntry, compute_kda_ratio,
+};
 
 use crate::theme;
 use crate::ui::shadcn;
@@ -33,9 +38,9 @@ pub fn winrate_donut_chart(wins: u32, losses: u32, size: f32) -> AnyElement {
     let bg_ring = if total == 0 {
         theme::muted_bg()
     } else {
-        theme::red_chaos()
+        theme::profile_loss()
     };
-    let fg_ring = theme::green_win();
+    let fg_ring = theme::profile_win();
     let label_color = if total == 0 {
         theme::muted_fg()
     } else {
@@ -192,91 +197,229 @@ pub fn trend_sparkline_chart(
     width: f32,
     height: f32,
 ) -> AnyElement {
-    let p = theme::palette();
-    let baseline_color = theme::with_alpha(p.border, 0.9);
-    let win_dot = theme::green_win();
-    let loss_dot = theme::red_chaos();
-
     div()
         .w(px(width))
         .h(px(height))
         .flex_shrink_0()
+        .child(trend_sparkline_canvas(
+            values, baseline, line_color, fill_color,
+        ))
+        .into_any_element()
+}
+
+fn trend_sparkline_canvas(
+    values: Vec<(f32, bool)>,
+    baseline: Option<f32>,
+    line_color: Rgba,
+    fill_color: Rgba,
+) -> AnyElement {
+    let p = theme::palette();
+    let baseline_color = theme::with_alpha(p.border, 0.9);
+    let win_dot = theme::profile_win();
+    let loss_dot = theme::profile_loss();
+
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            let pad = 5.0;
+            let (points, base_y) = normalize_series(&values, baseline, w, h, pad);
+            if points.is_empty() {
+                return;
+            }
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+
+            if let Some(y_b) = base_y {
+                let mut base = PathBuilder::stroke(px(1.0));
+                base.move_to(point(px(ox + pad), px(oy + y_b)));
+                base.line_to(point(px(ox + w - pad), px(oy + y_b)));
+                if let Ok(path) = base.build() {
+                    window.paint_path(path, baseline_color);
+                }
+            }
+
+            if points.len() >= 2 {
+                let bottom_y = oy + h - pad;
+                let mut area = PathBuilder::fill();
+                area.move_to(point(px(ox + points[0].0), px(bottom_y)));
+                for &(x, y, _) in &points {
+                    area.line_to(point(px(ox + x), px(oy + y)));
+                }
+                if let Some(&(last_x, _, _)) = points.last() {
+                    area.line_to(point(px(ox + last_x), px(bottom_y)));
+                }
+                area.close();
+                if let Ok(path) = area.build() {
+                    window.paint_path(path, fill_color);
+                }
+
+                let mut line = PathBuilder::stroke(px(2.0));
+                for (idx, &(x, y, _)) in points.iter().enumerate() {
+                    let pt = point(px(ox + x), px(oy + y));
+                    if idx == 0 {
+                        line.move_to(pt);
+                    } else {
+                        line.line_to(pt);
+                    }
+                }
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, line_color);
+                }
+            }
+
+            let dot_r = 2.6;
+            let dot_segs = 12usize;
+            for &(x, y, is_win) in &points {
+                let cx = ox + x;
+                let cy = oy + y;
+                let mut dot = PathBuilder::fill();
+                for s in 0..dot_segs {
+                    let angle = TAU * (s as f32 / dot_segs as f32);
+                    let pt = point(px(cx + dot_r * angle.cos()), px(cy + dot_r * angle.sin()));
+                    if s == 0 {
+                        dot.move_to(pt);
+                    } else {
+                        dot.line_to(pt);
+                    }
+                }
+                dot.close();
+                if let Ok(path) = dot.build() {
+                    window.paint_path(path, if is_win { win_dot } else { loss_dot });
+                }
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
+/// Renders a compact U.GG/OP.GG-style score pill with bold score + MVP/ACE label on the left
+/// and a GPU-drawn circular ring gauge on the right.
+pub fn score_ring_badge(score: u32, is_win: bool) -> AnyElement {
+    let p = theme::palette();
+    let ratio = (score as f32 / 100.0).clamp(0.0, 1.0);
+    let is_top = score >= 85;
+    let ring_col = if is_top {
+        theme::amber_warn()
+    } else if score >= 70 {
+        theme::primary()
+    } else {
+        theme::muted_fg()
+    };
+    let track_col = theme::with_alpha(p.muted, 0.9);
+    let border_col = if is_top {
+        theme::with_alpha(p.warning, 0.45)
+    } else {
+        theme::with_alpha(p.border, 0.8)
+    };
+    let sub_label = if is_top {
+        if is_win { "MVP" } else { "ACE" }
+    } else {
+        "OP"
+    };
+
+    div()
+        .flex_shrink_0()
+        .h(px(34.))
+        .pl(px(9.))
+        .pr(px(5.))
+        .rounded(px(999.))
+        .bg(theme::with_alpha(p.card, 0.92))
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .items_center()
+        .gap(px(6.))
         .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let w = f32::from(bounds.size.width);
-                    let h = f32::from(bounds.size.height);
-                    let pad = 5.0;
-                    let (points, base_y) = normalize_series(&values, baseline, w, h, pad);
-                    if points.is_empty() {
-                        return;
-                    }
-                    let ox = f32::from(bounds.origin.x);
-                    let oy = f32::from(bounds.origin.y);
-
-                    if let Some(y_b) = base_y {
-                        let mut base = PathBuilder::stroke(px(1.0));
-                        base.move_to(point(px(ox + pad), px(oy + y_b)));
-                        base.line_to(point(px(ox + w - pad), px(oy + y_b)));
-                        if let Ok(path) = base.build() {
-                            window.paint_path(path, baseline_color);
-                        }
-                    }
-
-                    if points.len() >= 2 {
-                        let bottom_y = oy + h - pad;
-                        let mut area = PathBuilder::fill();
-                        area.move_to(point(px(ox + points[0].0), px(bottom_y)));
-                        for &(x, y, _) in &points {
-                            area.line_to(point(px(ox + x), px(oy + y)));
-                        }
-                        if let Some(&(last_x, _, _)) = points.last() {
-                            area.line_to(point(px(ox + last_x), px(bottom_y)));
-                        }
-                        area.close();
-                        if let Ok(path) = area.build() {
-                            window.paint_path(path, fill_color);
-                        }
-
-                        let mut line = PathBuilder::stroke(px(2.0));
-                        for (idx, &(x, y, _)) in points.iter().enumerate() {
-                            let pt = point(px(ox + x), px(oy + y));
-                            if idx == 0 {
-                                line.move_to(pt);
-                            } else {
-                                line.line_to(pt);
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(12.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(ring_col)
+                        .child(t(score.to_string())),
+                )
+                .child(
+                    div()
+                        .text_size(px(8.))
+                        .line_height(px(9.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(ring_col)
+                        .child(t(sub_label)),
+                ),
+        )
+        .child(
+            div()
+                .w(px(24.))
+                .h(px(24.))
+                .flex_shrink_0()
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let w = f32::from(bounds.size.width);
+                            let h = f32::from(bounds.size.height);
+                            if w <= 2.0 || h <= 2.0 {
+                                return;
                             }
-                        }
-                        if let Ok(path) = line.build() {
-                            window.paint_path(path, line_color);
-                        }
-                    }
+                            let cx = f32::from(bounds.origin.x) + w * 0.5;
+                            let cy = f32::from(bounds.origin.y) + h * 0.5;
+                            let stroke_w = 3.4;
+                            let radius = (w.min(h) * 0.5 - stroke_w * 0.5 - 0.5).max(2.0);
+                            let segs = 40usize;
 
-                    let dot_r = 2.6;
-                    let dot_segs = 12usize;
-                    for &(x, y, is_win) in &points {
-                        let cx = ox + x;
-                        let cy = oy + y;
-                        let mut dot = PathBuilder::fill();
-                        for s in 0..dot_segs {
-                            let angle = TAU * (s as f32 / dot_segs as f32);
-                            let pt =
-                                point(px(cx + dot_r * angle.cos()), px(cy + dot_r * angle.sin()));
-                            if s == 0 {
-                                dot.move_to(pt);
-                            } else {
-                                dot.line_to(pt);
+                            let mut bg = PathBuilder::stroke(px(stroke_w));
+                            for i in 0..=segs {
+                                let angle = -PI * 0.5 + TAU * (i as f32 / segs as f32);
+                                let pt = point(
+                                    px(cx + radius * angle.cos()),
+                                    px(cy + radius * angle.sin()),
+                                );
+                                if i == 0 {
+                                    bg.move_to(pt);
+                                } else {
+                                    bg.line_to(pt);
+                                }
                             }
-                        }
-                        dot.close();
-                        if let Ok(path) = dot.build() {
-                            window.paint_path(path, if is_win { win_dot } else { loss_dot });
-                        }
-                    }
-                },
-            )
-            .size_full(),
+                            bg.close();
+                            if let Ok(path) = bg.build() {
+                                window.paint_path(path, track_col);
+                            }
+
+                            if ratio > 0.01 {
+                                let arc_segs = ((segs as f32 * ratio).ceil() as usize).max(2);
+                                let mut fg = PathBuilder::stroke(px(stroke_w));
+                                for i in 0..=arc_segs {
+                                    let frac = (i as f32 / arc_segs as f32) * ratio;
+                                    let angle = -PI * 0.5 + TAU * frac;
+                                    let pt = point(
+                                        px(cx + radius * angle.cos()),
+                                        px(cy + radius * angle.sin()),
+                                    );
+                                    if i == 0 {
+                                        fg.move_to(pt);
+                                    } else {
+                                        fg.line_to(pt);
+                                    }
+                                }
+                                if ratio >= 0.999 {
+                                    fg.close();
+                                }
+                                if let Ok(path) = fg.build() {
+                                    window.paint_path(path, ring_col);
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
         )
         .into_any_element()
 }
@@ -465,24 +608,6 @@ pub fn stat_bar_row(label: &str, value_text: String, ratio: f32, fill: Rgba) -> 
         .into_any_element()
 }
 
-/// Builds a cumulative LP trend series (oldest → newest) from ranked non-remake matches
-/// with non-zero tracked LP deltas, returning `(points, net_lp)`.
-pub fn compute_lp_trend_points(matches: &[&MatchSummary]) -> (Vec<(f32, bool)>, i32) {
-    let mut cum = 0i32;
-    let mut points = Vec::new();
-    for m in matches.iter().rev() {
-        if !matches!(m.queue, QueueType::RankedSolo | QueueType::RankedFlex) || m.is_remake {
-            continue;
-        }
-        let Some(lp) = m.lp_delta.filter(|&delta| delta != 0) else {
-            continue;
-        };
-        cum += lp;
-        points.push((cum as f32, m.win));
-    }
-    (points, cum)
-}
-
 /// Builds a chronological (oldest → newest) KDA series capped at 12.0 across non-remake games.
 pub fn compute_kda_trend_points(matches: &[&MatchSummary]) -> Vec<(f32, bool)> {
     matches
@@ -495,6 +620,512 @@ pub fn compute_kda_trend_points(matches: &[&MatchSummary]) -> Vec<(f32, bool)> {
             (ratio, m.win)
         })
         .collect()
+}
+
+pub const RANK_TIERS: [&str; 10] = [
+    "IRON",
+    "BRONZE",
+    "SILVER",
+    "GOLD",
+    "PLATINUM",
+    "EMERALD",
+    "DIAMOND",
+    "MASTER",
+    "GRANDMASTER",
+    "CHALLENGER",
+];
+
+/// Converts a tier, division, and LP into a continuous absolute LP value (400 LP per tier).
+pub fn rank_to_abs_lp(tier: &str, division: &str, lp: i32) -> Option<i32> {
+    let base = match tier.trim().to_ascii_uppercase().as_str() {
+        "IRON" => 0,
+        "BRONZE" => 400,
+        "SILVER" => 800,
+        "GOLD" => 1200,
+        "PLATINUM" => 1600,
+        "EMERALD" => 2000,
+        "DIAMOND" => 2400,
+        "MASTER" | "GRANDMASTER" | "CHALLENGER" => return Some(2800 + lp.max(0)),
+        _ => return None,
+    };
+    let div = match division.trim().to_ascii_uppercase().as_str() {
+        "I" => 300,
+        "II" => 200,
+        "III" => 100,
+        _ => 0,
+    };
+    Some(base + div + lp.clamp(0, 100))
+}
+
+/// Signature color for each League rank tier index (`0 = IRON` .. `9 = CHALLENGER`).
+pub const fn tier_color_hex(tier_idx: usize) -> u32 {
+    match tier_idx {
+        0 => 0x78716C, // Iron
+        1 => 0xC27849, // Bronze
+        2 => 0x94A3B8, // Silver
+        3 => 0xF5B942, // Gold
+        4 => 0x38BDF8, // Platinum
+        5 => 0x34D399, // Emerald
+        6 => 0x60A5FA, // Diamond
+        7 => 0xA855F7, // Master
+        8 => 0xF43F5E, // Grandmaster
+        _ => 0xFDE047, // Challenger
+    }
+}
+
+fn tier_short_badge(tier_idx: usize) -> &'static str {
+    match tier_idx {
+        0 => "I",
+        1 => "B",
+        2 => "S",
+        3 => "G",
+        4 => "P",
+        5 => "E",
+        6 => "D",
+        7 => "M",
+        8 => "GM",
+        _ => "C",
+    }
+}
+
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+/// Returns a smooth tier-colored stroke color for any continuous absolute LP value.
+fn abs_lp_stroke_color(abs_lp: f32) -> Rgba {
+    let clamped = abs_lp.max(0.0);
+    let tier_idx = ((clamped / 400.0).floor() as usize).min(RANK_TIERS.len() - 1);
+    let within = clamped - (tier_idx as f32 * 400.0);
+    let cur = rgb(tier_color_hex(tier_idx));
+    if within > 340.0 && tier_idx + 1 < RANK_TIERS.len() {
+        let next = rgb(tier_color_hex(tier_idx + 1));
+        lerp_rgba(cur, next, (within - 340.0) / 60.0)
+    } else {
+        cur
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankLpPoint {
+    pub abs_lp: f32,
+    pub epoch_secs: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RankProgressionSeries {
+    pub points: Vec<RankLpPoint>,
+    pub delta_30d: Option<i32>,
+    pub delta_7d: Option<i32>,
+    /// `(tier_idx, tier_name, abs_lp_boundary)` ordered highest → lowest.
+    pub tier_bands: Vec<(usize, &'static str, f32)>,
+    pub min_lp: f32,
+    pub max_lp: f32,
+}
+
+fn window_lp_delta(points: &[RankLpPoint], window_secs: i64) -> Option<i32> {
+    if points.len() < 2 {
+        return None;
+    }
+    let latest = points.last()?;
+    if latest.epoch_secs <= 0 {
+        let first = points.first()?;
+        return Some((latest.abs_lp - first.abs_lp).round() as i32);
+    }
+    let cutoff = latest.epoch_secs - window_secs;
+    // Prefer the latest snapshot at/before the cutoff, otherwise the earliest snapshot inside the window.
+    let anchor = points
+        .iter()
+        .rev()
+        .find(|pt| pt.epoch_secs <= cutoff)
+        .or_else(|| points.iter().find(|pt| pt.epoch_secs >= cutoff))?;
+    if std::ptr::eq(anchor, latest) {
+        return None;
+    }
+    Some((latest.abs_lp - anchor.abs_lp).round() as i32)
+}
+
+/// Builds a continuous rank/LP progression series (oldest → newest) with 30d/7d deltas
+/// and surrounding rank tier bands for Y-axis emblems and dashed guide lines.
+pub fn compute_rank_progression(
+    matches: &[MatchSummary],
+    history: &[LpSnapshot],
+    current_rank: Option<&RankedEntry>,
+    queue: QueueType,
+) -> RankProgressionSeries {
+    let extract_history = |q: QueueType| -> Vec<RankLpPoint> {
+        history
+            .iter()
+            .filter(|row| row.queue_id == q.queue_id())
+            .rev()
+            .filter_map(|row| {
+                let abs = rank_to_abs_lp(&row.tier, &row.division, row.lp)?;
+                Some(RankLpPoint {
+                    abs_lp: abs as f32,
+                    epoch_secs: row.recorded_at_epoch,
+                })
+            })
+            .collect()
+    };
+
+    let mut points = extract_history(queue);
+    if points.len() < 2 && queue == QueueType::RankedSolo {
+        let flex_pts = extract_history(QueueType::RankedFlex);
+        if flex_pts.len() >= 2 {
+            points = flex_pts;
+        }
+    }
+
+    // Fallback: reconstruct backwards from current rank + match LP deltas when snapshot history is short.
+    if points.len() < 2
+        && let Some(rank) = current_rank
+        && let Some(curr_abs) = rank_to_abs_lp(&rank.tier, &rank.division, rank.lp)
+    {
+        let ranked_deltas: Vec<(i32, i64)> = matches
+            .iter()
+            .filter(|m| {
+                matches!(m.queue, QueueType::RankedSolo | QueueType::RankedFlex) && !m.is_remake
+            })
+            .filter_map(|m| {
+                let d = m.lp_delta.filter(|&v| v != 0)?;
+                Some((d, m.creation_epoch_ms / 1000))
+            })
+            .collect();
+
+        if !ranked_deltas.is_empty() {
+            let mut running = curr_abs;
+            let mut rev_pts = Vec::with_capacity(ranked_deltas.len() + 1);
+            let latest_epoch = ranked_deltas
+                .first()
+                .map(|(_, ts)| *ts)
+                .unwrap_or(0);
+            rev_pts.push(RankLpPoint {
+                abs_lp: running as f32,
+                epoch_secs: latest_epoch,
+            });
+            for (delta, ts) in ranked_deltas {
+                running = (running - delta).max(0);
+                rev_pts.push(RankLpPoint {
+                    abs_lp: running as f32,
+                    epoch_secs: ts.saturating_sub(1800),
+                });
+            }
+            rev_pts.reverse();
+            points = rev_pts;
+        } else if points.is_empty() {
+            points.push(RankLpPoint {
+                abs_lp: curr_abs as f32,
+                epoch_secs: 0,
+            });
+        }
+    }
+
+    let delta_30d = window_lp_delta(&points, 30 * 86_400);
+    let delta_7d = window_lp_delta(&points, 7 * 86_400);
+
+    let (data_min, data_max) = if points.is_empty() {
+        (1200.0_f32, 2400.0_f32)
+    } else {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for pt in &points {
+            lo = lo.min(pt.abs_lp);
+            hi = hi.max(pt.abs_lp);
+        }
+        (lo, hi)
+    };
+
+    let min_tier = ((data_min / 400.0).floor() as i32).clamp(0, (RANK_TIERS.len() - 1) as i32);
+    let max_tier = ((data_max / 400.0).floor() as i32).clamp(0, (RANK_TIERS.len() - 1) as i32);
+
+    // Frame at least 4 rank tiers (1 above and 1 below when possible), matching DPM's rank ladder.
+    let mut low_tier = (min_tier - 1).max(0);
+    let mut high_tier = (max_tier + 1).min((RANK_TIERS.len() - 1) as i32);
+    while high_tier - low_tier < 3 {
+        if high_tier + 1 < RANK_TIERS.len() as i32 {
+            high_tier += 1;
+        } else if low_tier > 0 {
+            low_tier -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let tier_bands: Vec<(usize, &'static str, f32)> = (low_tier..=high_tier)
+        .rev()
+        .map(|idx| {
+            let i = idx as usize;
+            (i, RANK_TIERS[i], (i as f32) * 400.0)
+        })
+        .collect();
+
+    let min_lp = (low_tier as f32) * 400.0 - 80.0;
+    let max_lp = (high_tier as f32) * 400.0 + 120.0;
+
+    RankProgressionSeries {
+        points,
+        delta_30d,
+        delta_7d,
+        tier_bands,
+        min_lp,
+        max_lp,
+    }
+}
+
+/// Renders a DPM-style Rank & LP progression chart with left-axis rank emblems,
+/// horizontal dashed tier boundaries, translucent area fill, and a tier-colored smooth curve.
+pub fn rank_progression_chart(
+    series: RankProgressionSeries,
+    rank_icons: Vec<(usize, Option<PathBuf>)>,
+    height: f32,
+) -> AnyElement {
+    let p = theme::palette();
+    let dash_color = theme::with_alpha(p.border, 0.9);
+    let mid_dash_color = theme::with_alpha(p.border, 0.35);
+
+    let pad_y = 12.0_f32;
+    let inner_h = (height - pad_y * 2.0).max(10.0);
+    let span = (series.max_lp - series.min_lp).max(400.0);
+    let lp_to_y = move |lp: f32| -> f32 {
+        let norm = ((lp - series.min_lp) / span).clamp(0.0, 1.0);
+        pad_y + inner_h * (1.0 - norm)
+    };
+
+    let icon_size = 18.0_f32;
+    let y_axis_icons: Vec<AnyElement> = series
+        .tier_bands
+        .iter()
+        .map(|&(tier_idx, _, boundary_lp)| {
+            let y = lp_to_y(boundary_lp);
+            let top = (y - icon_size * 0.5).clamp(0.0, (height - icon_size).max(0.0));
+            let icon_path = rank_icons
+                .iter()
+                .find(|(idx, _)| *idx == tier_idx)
+                .and_then(|(_, path)| path.clone());
+            let tier_col = rgb(tier_color_hex(tier_idx));
+            let mut slot = div()
+                .absolute()
+                .left(px(0.))
+                .top(px(top))
+                .w(px(icon_size))
+                .h(px(icon_size))
+                .flex()
+                .items_center()
+                .justify_center();
+            if let Some(path) = icon_path {
+                slot = slot.child(
+                    img(path)
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                );
+            } else {
+                slot = slot
+                    .rounded(px(999.))
+                    .bg(theme::with_alpha(tier_color_hex(tier_idx), 0.18))
+                    .border_1()
+                    .border_color(theme::with_alpha(tier_color_hex(tier_idx), 0.55))
+                    .text_size(px(9.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(tier_col)
+                    .child(t(tier_short_badge(tier_idx)));
+            }
+            slot.into_any_element()
+        })
+        .collect();
+
+    let tier_boundaries: Vec<f32> = series.tier_bands.iter().map(|&(_, _, lp)| lp).collect();
+    let points = series.points;
+    let min_lp = series.min_lp;
+
+    div()
+        .w_full()
+        .h(px(height))
+        .flex()
+        .items_stretch()
+        .gap(px(6.))
+        .child(
+            div()
+                .relative()
+                .w(px(icon_size + 2.0))
+                .h(px(height))
+                .flex_shrink_0()
+                .children(y_axis_icons),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .h(px(height))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let w = f32::from(bounds.size.width);
+                            let h = f32::from(bounds.size.height);
+                            if w <= 8.0 || h <= 8.0 {
+                                return;
+                            }
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let pad_x = 4.0_f32;
+                            let inner_w = (w - pad_x * 2.0).max(4.0);
+                            let chart_inner_h = (h - pad_y * 2.0).max(10.0);
+                            let to_y = |lp: f32| -> f32 {
+                                let norm = ((lp - min_lp) / span).clamp(0.0, 1.0);
+                                oy + pad_y + chart_inner_h * (1.0 - norm)
+                            };
+
+                            // Horizontal dashed tier guide lines + subtle midpoint guides
+                            for (i, &boundary) in tier_boundaries.iter().enumerate() {
+                                let y = to_y(boundary);
+                                paint_dashed_hline(window, ox + pad_x, ox + w - pad_x, y, 5.0, 5.0, dash_color);
+                                if i + 1 < tier_boundaries.len() {
+                                    let mid_y = to_y((boundary + tier_boundaries[i + 1]) * 0.5);
+                                    paint_dashed_hline(window, ox + pad_x, ox + w - pad_x, mid_y, 2.0, 6.0, mid_dash_color);
+                                }
+                            }
+
+                            if points.is_empty() {
+                                return;
+                            }
+
+                            if points.len() == 1 {
+                                let cx = ox + pad_x + inner_w * 0.5;
+                                let cy = to_y(points[0].abs_lp);
+                                let col = abs_lp_stroke_color(points[0].abs_lp);
+                                paint_circle(window, cx, cy, 4.0, col);
+                                return;
+                            }
+
+                            // Map points to screen coordinates and build a smooth Catmull-Rom curve.
+                            let count = points.len();
+                            let raw: Vec<(f32, f32, f32)> = points
+                                .iter()
+                                .enumerate()
+                                .map(|(i, pt)| {
+                                    let x = ox + pad_x + inner_w * (i as f32 / (count - 1) as f32);
+                                    let y = to_y(pt.abs_lp);
+                                    (x, y, pt.abs_lp)
+                                })
+                                .collect();
+
+                            let steps = 6usize;
+                            let mut smooth: Vec<(f32, f32, f32)> =
+                                Vec::with_capacity((count - 1) * steps + 1);
+                            for i in 0..count - 1 {
+                                let p0 = if i == 0 { raw[0] } else { raw[i - 1] };
+                                let p1 = raw[i];
+                                let p2 = raw[i + 1];
+                                let p3 = if i + 2 < count {
+                                    raw[i + 2]
+                                } else {
+                                    raw[count - 1]
+                                };
+                                let y_lo = p1.1.min(p2.1);
+                                let y_hi = p1.1.max(p2.1);
+                                for s in 0..steps {
+                                    let t = s as f32 / steps as f32;
+                                    let x = p1.0 + (p2.0 - p1.0) * t;
+                                    let y = catmull_rom(p0.1, p1.1, p2.1, p3.1, t)
+                                        .clamp(y_lo - 4.0, y_hi + 4.0);
+                                    let lp = p1.2 + (p2.2 - p1.2) * t;
+                                    smooth.push((x, y, lp));
+                                }
+                            }
+                            if let Some(&last) = raw.last() {
+                                smooth.push(last);
+                            }
+
+                            // Subtle translucent fill underneath the curve
+                            let bottom_y = oy + h - pad_y * 0.5;
+                            let fill_col = theme::with_alpha(p.foreground, 0.08);
+                            let mut area = PathBuilder::fill();
+                            area.move_to(point(px(smooth[0].0), px(bottom_y)));
+                            for &(x, y, _) in &smooth {
+                                area.line_to(point(px(x), px(y)));
+                            }
+                            if let Some(&(last_x, _, _)) = smooth.last() {
+                                area.line_to(point(px(last_x), px(bottom_y)));
+                            }
+                            area.close();
+                            if let Ok(path) = area.build() {
+                                window.paint_path(path, fill_col);
+                            }
+
+                            // Multi-colored tier-gradient stroke
+                            for seg in smooth.windows(2) {
+                                let (x0, y0, lp0) = seg[0];
+                                let (x1, y1, lp1) = seg[1];
+                                let col = abs_lp_stroke_color((lp0 + lp1) * 0.5);
+                                let mut stroke = PathBuilder::stroke(px(2.4));
+                                stroke.move_to(point(px(x0), px(y0)));
+                                stroke.line_to(point(px(x1), px(y1)));
+                                if let Ok(path) = stroke.build() {
+                                    window.paint_path(path, col);
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
+        .into_any_element()
+}
+
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+fn paint_dashed_hline(
+    window: &mut gpui::Window,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    dash: f32,
+    gap: f32,
+    color: Rgba,
+) {
+    let mut x = x_start;
+    let step = (dash + gap).max(2.0);
+    while x < x_end {
+        let seg_end = (x + dash).min(x_end);
+        let mut line = PathBuilder::stroke(px(1.0));
+        line.move_to(point(px(x), px(y)));
+        line.line_to(point(px(seg_end), px(y)));
+        if let Ok(path) = line.build() {
+            window.paint_path(path, color);
+        }
+        x += step;
+    }
+}
+
+fn paint_circle(window: &mut gpui::Window, cx: f32, cy: f32, radius: f32, color: Rgba) {
+    let segs = 12usize;
+    let mut dot = PathBuilder::fill();
+    for s in 0..segs {
+        let angle = TAU * (s as f32 / segs as f32);
+        let pt = point(px(cx + radius * angle.cos()), px(cy + radius * angle.sin()));
+        if s == 0 {
+            dot.move_to(pt);
+        } else {
+            dot.line_to(pt);
+        }
+    }
+    dot.close();
+    if let Ok(path) = dot.build() {
+        window.paint_path(path, color);
+    }
 }
 
 /// Vertex radius on DPM's 100×100 radar: `14 + 26 * share`.
@@ -878,25 +1509,59 @@ mod tests {
     }
 
     #[test]
-    fn lp_trend_accumulates_oldest_to_newest_and_skips_untracked_or_remakes() {
-        let m_newest = test_match(QueueType::RankedSolo, true, false, 8, 2, 6, Some(19));
-        let m_untracked = test_match(QueueType::RankedSolo, true, false, 4, 2, 3, Some(0));
-        let m_aram = test_match(QueueType::Aram, true, false, 10, 2, 12, Some(25));
-        let m_remake = test_match(QueueType::RankedSolo, false, true, 0, 0, 0, Some(-15));
-        let m_mid = test_match(QueueType::RankedSolo, true, false, 7, 3, 5, Some(19));
-        let m_oldest = test_match(QueueType::RankedSolo, false, false, 2, 6, 4, Some(-22));
-
-        let slice = [
-            &m_newest,
-            &m_untracked,
-            &m_aram,
-            &m_remake,
-            &m_mid,
-            &m_oldest,
+    fn rank_progression_computes_30d_7d_deltas_and_surrounding_tier_bands() {
+        let now = 1_765_400_000_i64;
+        let day = 86_400_i64;
+        let snap = |tier: &str, div: &str, lp: i32, ts: i64| LpSnapshot {
+            puuid_or_key: "Yuma#EUW".into(),
+            game_id: GameId::Lol,
+            queue_id: QueueType::RankedSolo.queue_id(),
+            tier: tier.into(),
+            division: div.into(),
+            lp,
+            wins: 50,
+            losses: 40,
+            recorded_at_epoch: ts,
+        };
+        // Newest-first history: Emerald II 64 (2264), Platinum I 80 (1980) 7d ago, Gold I 40 (1540) 30d ago.
+        let history = vec![
+            snap("EMERALD", "II", 64, now),
+            snap("PLATINUM", "I", 80, now - 7 * day),
+            snap("GOLD", "I", 40, now - 30 * day),
         ];
-        let (pts, net) = compute_lp_trend_points(&slice);
-        assert_eq!(net, 16);
-        assert_eq!(pts, vec![(-22.0, false), (-3.0, true), (16.0, true)]);
+
+        let series = compute_rank_progression(&[], &history, None, QueueType::RankedSolo);
+        assert_eq!(series.points.len(), 3);
+        assert_eq!(series.delta_30d, Some(2264 - 1540));
+        assert_eq!(series.delta_7d, Some(2264 - 1980));
+        assert!(series.tier_bands.len() >= 4);
+        assert_eq!(series.tier_bands.first().unwrap().1, "DIAMOND");
+        assert_eq!(series.tier_bands.last().unwrap().1, "SILVER");
+    }
+
+    #[test]
+    fn rank_progression_falls_back_to_match_lp_deltas_from_current_rank() {
+        let m_newest = test_match(QueueType::RankedSolo, true, false, 8, 2, 6, Some(24));
+        let m_older = test_match(QueueType::RankedSolo, false, false, 2, 6, 4, Some(-18));
+        let rank = RankedEntry {
+            queue: QueueType::RankedSolo,
+            tier: "EMERALD".into(),
+            division: "II".into(),
+            lp: 64,
+            wins: 72,
+            losses: 54,
+        };
+
+        let series = compute_rank_progression(
+            &[m_newest, m_older],
+            &[],
+            Some(&rank),
+            QueueType::RankedSolo,
+        );
+        assert_eq!(series.points.len(), 3);
+        assert_eq!(series.points.first().unwrap().abs_lp, 2258.0);
+        assert_eq!(series.points.last().unwrap().abs_lp, 2264.0);
+        assert_eq!(series.delta_30d, Some(6));
     }
 
     #[test]
