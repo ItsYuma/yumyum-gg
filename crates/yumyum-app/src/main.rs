@@ -1,0 +1,211 @@
+mod shell;
+mod state;
+mod theme;
+mod ui;
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use tokio::sync::{RwLock, mpsc, watch};
+use yumyum_core::{AppConfig, AppRuntimeEvent, ChampionCatalog, ItemCatalog, OverlayDisplayMode};
+use yumyum_providers::HybridProvider;
+use yumyum_riot::{
+    DataDragonClient, parse_champion_catalog_json, parse_item_catalog_json, spawn_riot_supervisor,
+};
+use yumyum_storage::Storage;
+use yumyum_win32::{spawn_hotkey_listener, spawn_league_window_tracker};
+
+use crate::shell::{LaunchArgs, PlatformIo};
+use crate::state::{AppDeps, AppEvent};
+
+fn main() {
+    if let Err(err) = boot() {
+        eprintln!("YumYum.gg failed to start: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn boot() -> anyhow::Result<()> {
+    init_tracing();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_name("yumyum-io")
+        .build()?;
+
+    let storage = Storage::open_default()?;
+    let config = storage.load_config()?;
+    let (items, champions, patch) = load_cached_catalogs(&storage);
+    let item_catalog = Arc::new(RwLock::new(items));
+    let champ_catalog = Arc::new(std::sync::RwLock::new(champions));
+    let provider = Arc::new(HybridProvider::new(Arc::clone(&champ_catalog)));
+    provider.set_data_source_mode(config.data_source_mode);
+    provider.set_riot_api_key(config.riot_api_key.clone());
+
+    let (config_tx, config_rx) = watch::channel(config.clone());
+    let (runtime_tx, runtime_rx) = mpsc::channel(256);
+    let (ui_tx, ui_rx) = mpsc::channel(64);
+    let lane_swaps = Arc::new(RwLock::new(Vec::new()));
+
+    let lcu_slot = runtime.block_on(async {
+        spawn_riot_supervisor(
+            Arc::clone(&item_catalog),
+            Arc::clone(&lane_swaps),
+            config_rx,
+            runtime_tx.clone(),
+        )
+    });
+
+    let refresh_items = Arc::clone(&item_catalog);
+    let refresh_champs = Arc::clone(&champ_catalog);
+    let refresh_storage = storage.clone();
+    let refresh_tx = ui_tx.clone();
+    runtime.spawn(async move {
+        sync_ddragon(refresh_storage, refresh_items, refresh_champs, refresh_tx).await;
+    });
+
+    let is_league_focused = Arc::new(AtomicBool::new(false));
+    let hold_enabled = Arc::new(AtomicBool::new(initial_hold(&config)));
+    let hotkey_tx = runtime_tx.clone();
+    let hotkeys = spawn_hotkey_listener(
+        Arc::clone(&is_league_focused),
+        Arc::clone(&hold_enabled),
+        move |hotkey| {
+            let _ = hotkey_tx.try_send(AppRuntimeEvent::HotkeyTriggered(hotkey));
+        },
+    );
+    let window_tx = runtime_tx;
+    let tracker = spawn_league_window_tracker(move |rect| {
+        let _ = window_tx.try_send(AppRuntimeEvent::LeagueWindowChanged(rect));
+    });
+
+    tracing::info!("YumYum.gg ready on a 2-thread runtime");
+    shell::launch(LaunchArgs {
+        deps: AppDeps {
+            rt: runtime.handle().clone(),
+            storage,
+            provider,
+            lcu_slot,
+            item_catalog,
+            champ_catalog,
+            lane_swaps,
+            config_tx,
+            ui_tx,
+            config,
+            patch,
+        },
+        events: ui_rx,
+        runtime_events: runtime_rx,
+        platform: PlatformIo {
+            hotkeys,
+            tracker,
+            is_league_focused,
+            hold_enabled,
+        },
+    });
+    Ok(())
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+fn initial_hold(config: &AppConfig) -> bool {
+    if !config.overlays_enabled {
+        return false;
+    }
+    let gold = config.gold_diff_enabled && config.gold_diff_mode == OverlayDisplayMode::Hold;
+    let build =
+        config.build_overlay_enabled && config.build_overlay_mode == OverlayDisplayMode::Hold;
+    gold || build
+}
+
+fn load_cached_catalogs(storage: &Storage) -> (ItemCatalog, ChampionCatalog, String) {
+    let mut items = ItemCatalog::default();
+    let mut champions = ChampionCatalog::default();
+    let mut patch = "syncing".to_string();
+    match storage.get_ddragon_cache("items", None) {
+        Ok(Some((cached_patch, json))) => {
+            if let Ok(catalog) = parse_item_catalog_json(&cached_patch, &json) {
+                patch = cached_patch;
+                items = catalog;
+            }
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!("item cache read failed: {err:#}"),
+    }
+    match storage.get_ddragon_cache("champions", None) {
+        Ok(Some((_cached_patch, json))) => {
+            if let Ok(catalog) = parse_champion_catalog_json(&json) {
+                champions = catalog;
+            }
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!("champion cache read failed: {err:#}"),
+    }
+    (items, champions, patch)
+}
+
+async fn sync_ddragon(
+    storage: Storage,
+    items: Arc<RwLock<ItemCatalog>>,
+    champions: Arc<std::sync::RwLock<ChampionCatalog>>,
+    tx: mpsc::Sender<AppEvent>,
+) {
+    let client = match DataDragonClient::new() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!("Data Dragon client failed: {err:#}");
+            return;
+        }
+    };
+    let latest = match client.fetch_latest_patch().await {
+        Ok(patch) => patch,
+        Err(err) => {
+            tracing::warn!("Data Dragon patch check failed: {err:#}");
+            return;
+        }
+    };
+    let mut changed = false;
+    match storage.get_ddragon_cache("items", Some(&latest)) {
+        Ok(Some((_, json))) => {
+            if let Ok(catalog) = parse_item_catalog_json(&latest, &json) {
+                *items.write().await = catalog;
+                changed = true;
+            }
+        }
+        _ => match client.fetch_item_catalog(&latest).await {
+            Ok((catalog, raw)) => {
+                if let Err(err) = storage.set_ddragon_cache("items", &latest, &raw) {
+                    tracing::warn!("item cache write failed: {err:#}");
+                }
+                *items.write().await = catalog;
+                changed = true;
+            }
+            Err(err) => tracing::warn!("item catalog download failed: {err:#}"),
+        },
+    }
+    match storage.get_ddragon_cache("champions", Some(&latest)) {
+        Ok(Some((_, json))) => {
+            if let Ok(catalog) = parse_champion_catalog_json(&json) {
+                *champions.write().unwrap_or_else(|err| err.into_inner()) = catalog;
+                changed = true;
+            }
+        }
+        _ => match client.fetch_champion_catalog(&latest).await {
+            Ok((catalog, raw)) => {
+                if let Err(err) = storage.set_ddragon_cache("champions", &latest, &raw) {
+                    tracing::warn!("champion cache write failed: {err:#}");
+                }
+                *champions.write().unwrap_or_else(|err| err.into_inner()) = catalog;
+                changed = true;
+            }
+            Err(err) => tracing::warn!("champion catalog download failed: {err:#}"),
+        },
+    }
+    if changed {
+        let _ = tx.send(AppEvent::CatalogReady(latest)).await;
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "yumyum-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yumyum-gg"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+raw-window-handle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+yumyum-core.workspace = true
+yumyum-providers.workspace = true
+yumyum-riot.workspace = true
+yumyum-storage.workspace = true
+yumyum-win32.workspace = true

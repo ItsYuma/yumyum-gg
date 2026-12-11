@@ -1,0 +1,1209 @@
+//! Ultra-low-RAM embedded SQLite storage for YumYum.gg.
+//!
+//! Every player-scoped table is partitioned by [`GameId`] (`lol` / `tft`) so League
+//! and Teamfight Tactics never share profiles, LP history, or recent searches.
+//! The SQLite page cache is capped at about 2 MB and memory mapping is off, so the
+//! database does not inflate the app's RSS.
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use yumyum_core::{AppConfig, GameId, LpSnapshot, PlayerProfile, Region, RiotId, compute_lp_delta};
+
+const SCHEMA_VERSION: i64 = 1;
+const MAX_RECENT_SEARCHES_PER_GAME: i64 = 8;
+
+/// Shared, cloneable handle to the YumYum.gg database.
+///
+/// Clones share one connection behind a mutex, so async tasks and GPUI can use
+/// the same [`Storage`] without opening extra SQLite connections.
+#[derive(Clone)]
+pub struct Storage {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Storage {
+    /// Opens `yumyum.db` in the per-user local data directory.
+    ///
+    /// Resolves the directory with `ProjectDirs::from("gg", "yumyum", "YumYumGG")`
+    /// and creates it when missing.
+    pub fn open_default() -> Result<Self> {
+        let dirs = directories::ProjectDirs::from("gg", "yumyum", "YumYumGG")
+            .context("unable to resolve the YumYum.gg data directory")?;
+        let dir = dirs.data_local_dir();
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create data directory {}", dir.display()))?;
+        let path = dir.join("yumyum.db");
+        tracing::info!(path = %path.display(), "opening default yumyum-storage database");
+        Self::open_path(path)
+    }
+
+    /// Opens (and creates) a database file at `path`, including parent directories.
+    pub fn open_path(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create directory {}", parent.display()))?;
+            }
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("open sqlite database {}", path.display()))?;
+        tracing::debug!(path = %path.display(), "opened yumyum-storage database");
+        Self::from_connection(conn)
+    }
+
+    /// Opens a private in-memory database. Used by unit tests and throwaway sessions.
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("open in-memory sqlite database")?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(mut conn: Connection) -> Result<Self> {
+        apply_pragmas(&conn)?;
+        apply_migrations(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|err| anyhow::anyhow!("storage mutex poisoned: {err}"))
+    }
+
+    /// Loads the singleton app config, or [`AppConfig::default`] when none is stored.
+    pub fn load_config(&self) -> Result<AppConfig> {
+        let json = {
+            let conn = self.lock()?;
+            conn.query_row("SELECT json FROM app_config WHERE id = 1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .context("read app config")?
+        };
+        match json {
+            Some(json) => serde_json::from_str(&json).context("decode app config"),
+            None => Ok(AppConfig::default()),
+        }
+    }
+
+    /// Inserts or replaces the singleton app config.
+    pub fn save_config(&self, cfg: &AppConfig) -> Result<()> {
+        let json = serde_json::to_string(cfg).context("encode app config")?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO app_config (id, json, updated_at) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+                json = excluded.json,
+                updated_at = excluded.updated_at",
+            params![json, unix_secs()],
+        )
+        .context("save app config")?;
+        Ok(())
+    }
+
+    /// Returns a cached profile when it is younger than `max_age_secs`.
+    ///
+    /// Freshness is measured from [`PlayerProfile::updated_at_epoch`] (unix seconds).
+    /// `riot_key` is the lowercased `name#tag`. An unknown player, a different
+    /// [`GameId`], or a stale row yields `Ok(None)`.
+    pub fn get_cached_profile(
+        &self,
+        game: GameId,
+        riot_id: &RiotId,
+        max_age_secs: i64,
+    ) -> Result<Option<PlayerProfile>> {
+        let row = {
+            let conn = self.lock()?;
+            conn.query_row(
+                "SELECT json, updated_at
+                 FROM cached_profiles
+                 WHERE game_id = ?1 AND region = ?2 AND riot_key = ?3",
+                params![
+                    game.as_str(),
+                    riot_id.region.platform_id(),
+                    riot_cache_key(riot_id)
+                ],
+                |row| {
+                    let json: String = row.get(0)?;
+                    let updated_at: i64 = row.get(1)?;
+                    Ok((json, updated_at))
+                },
+            )
+            .optional()
+            .context("read cached profile")?
+        };
+        let Some((json, updated_at)) = row else {
+            return Ok(None);
+        };
+        if cache_is_stale(updated_at, unix_secs(), max_age_secs) {
+            return Ok(None);
+        }
+        let profile = serde_json::from_str(&json).context("decode cached player profile")?;
+        Ok(Some(profile))
+    }
+
+    /// Inserts or replaces a profile, keyed by game, region, and lowercased Riot ID.
+    pub fn upsert_profile(&self, profile: &PlayerProfile) -> Result<()> {
+        let json = serde_json::to_string(profile).context("encode player profile")?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO cached_profiles (game_id, region, riot_key, json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(game_id, region, riot_key) DO UPDATE SET
+                json = excluded.json,
+                updated_at = excluded.updated_at",
+            params![
+                profile.game_id.as_str(),
+                profile.riot_id.region.platform_id(),
+                riot_cache_key(&profile.riot_id),
+                json,
+                profile.updated_at_epoch,
+            ],
+        )
+        .context("upsert cached profile")?;
+        Ok(())
+    }
+
+    /// Records an LP snapshot when rank or W-L changed since the latest row.
+    ///
+    /// Returns `Ok(None)` when `(tier, division, lp, wins, losses)` matches the
+    /// latest snapshot for the same game, player, and queue (tier and division
+    /// are compared case-insensitively) and nothing is written.
+    ///
+    /// Returns `Ok(Some(delta))` after an insert. `delta` is [`compute_lp_delta`]
+    /// against the previous snapshot. The first snapshot for a key returns `Some(0)`.
+    /// A win is inferred when the win count rose by more than the loss count, which
+    /// is what the promotion / demotion adjustment in `compute_lp_delta` needs.
+    pub fn record_lp_snapshot(&self, snap: &LpSnapshot) -> Result<Option<i32>> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .context("begin lp snapshot transaction")?;
+
+        let latest = tx
+            .query_row(
+                "SELECT tier, division, lp, wins, losses, recorded_at
+                 FROM lp_snapshots
+                 WHERE game_id = ?1 AND player_key = ?2 AND queue_id = ?3
+                 ORDER BY recorded_at DESC, id DESC
+                 LIMIT 1",
+                params![snap.game_id.as_str(), snap.puuid_or_key, snap.queue_id],
+                |row| {
+                    Ok(LatestLp {
+                        tier: row.get(0)?,
+                        division: row.get(1)?,
+                        lp: row.get(2)?,
+                        wins: row.get(3)?,
+                        losses: row.get(4)?,
+                        recorded_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .context("read latest lp snapshot")?;
+
+        if let Some(prev) = &latest {
+            if prev.same_state(snap) {
+                return Ok(None);
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO lp_snapshots (
+                game_id, player_key, queue_id, tier, division, lp, wins, losses, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                snap.game_id.as_str(),
+                snap.puuid_or_key,
+                snap.queue_id,
+                snap.tier,
+                snap.division,
+                snap.lp,
+                snap.wins,
+                snap.losses,
+                snap.recorded_at_epoch,
+            ],
+        )
+        .context("insert lp snapshot")?;
+
+        let delta = match &latest {
+            Some(prev) => {
+                let won = infer_win(prev.wins, prev.losses, snap.wins, snap.losses);
+                compute_lp_delta(&prev.to_snapshot(snap), snap, won)
+            }
+            None => 0,
+        };
+        tx.commit().context("commit lp snapshot")?;
+        Ok(Some(delta))
+    }
+
+    /// LP history for one game, player, and queue, newest first.
+    pub fn get_lp_history(
+        &self,
+        game: GameId,
+        player_key: &str,
+        queue_id: u32,
+        limit: usize,
+    ) -> Result<Vec<LpSnapshot>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT tier, division, lp, wins, losses, recorded_at
+                 FROM lp_snapshots
+                 WHERE game_id = ?1 AND player_key = ?2 AND queue_id = ?3
+                 ORDER BY recorded_at DESC, id DESC
+                 LIMIT ?4",
+            )
+            .context("prepare lp history query")?;
+        let rows = stmt
+            .query_map(
+                params![
+                    game.as_str(),
+                    player_key,
+                    queue_id,
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok(LpSnapshot {
+                        puuid_or_key: player_key.to_string(),
+                        game_id: game,
+                        queue_id,
+                        tier: row.get(0)?,
+                        division: row.get(1)?,
+                        lp: row.get(2)?,
+                        wins: row.get(3)?,
+                        losses: row.get(4)?,
+                        recorded_at_epoch: row.get(5)?,
+                    })
+                },
+            )
+            .context("query lp history")?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.context("read lp history row")?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `(patch, json)` for `key`.
+    ///
+    /// When `expected_patch` is set, a row from any other patch is treated as a miss.
+    pub fn get_ddragon_cache(
+        &self,
+        key: &str,
+        expected_patch: Option<&str>,
+    ) -> Result<Option<(String, String)>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT patch, json FROM ddragon_cache WHERE cache_key = ?1",
+                params![key],
+                |row| {
+                    let patch: String = row.get(0)?;
+                    let json: String = row.get(1)?;
+                    Ok((patch, json))
+                },
+            )
+            .optional()
+            .context("read data dragon cache")?;
+        Ok(row.filter(|(patch, _)| expected_patch.is_none_or(|expected| expected == patch)))
+    }
+
+    /// Inserts or replaces a Data Dragon payload for `key`.
+    pub fn set_ddragon_cache(&self, key: &str, patch: &str, json: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO ddragon_cache (cache_key, patch, json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                patch = excluded.patch,
+                json = excluded.json,
+                updated_at = excluded.updated_at",
+            params![key, patch, json, unix_secs()],
+        )
+        .context("write data dragon cache")?;
+        Ok(())
+    }
+
+    /// Records a search and keeps the latest 8 searches for `game`.
+    ///
+    /// Re-searching an existing Riot ID refreshes its position. League and TFT
+    /// each have their own cap.
+    pub fn add_recent_search(&self, game: GameId, riot_id: &RiotId) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction()
+            .context("begin recent search transaction")?;
+        let searched_at = next_searched_at(&tx, game)?;
+        tx.execute(
+            "INSERT INTO recent_searches (game_id, region, game_name, tag_line, searched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(game_id, region, game_name, tag_line)
+             DO UPDATE SET searched_at = excluded.searched_at",
+            params![
+                game.as_str(),
+                riot_id.region.platform_id(),
+                riot_id.game_name,
+                riot_id.tag_line,
+                searched_at,
+            ],
+        )
+        .context("upsert recent search")?;
+
+        let count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM recent_searches WHERE game_id = ?1",
+                params![game.as_str()],
+                |row| row.get(0),
+            )
+            .context("count recent searches")?;
+        if count > MAX_RECENT_SEARCHES_PER_GAME {
+            tx.execute(
+                "DELETE FROM recent_searches
+                 WHERE game_id = ?1
+                   AND rowid IN (
+                       SELECT rowid FROM recent_searches
+                       WHERE game_id = ?1
+                       ORDER BY searched_at ASC, rowid ASC
+                       LIMIT ?2
+                   )",
+                params![game.as_str(), count - MAX_RECENT_SEARCHES_PER_GAME],
+            )
+            .context("trim recent searches")?;
+        }
+        tx.commit().context("commit recent search")?;
+        Ok(())
+    }
+
+    /// Recent searches for `game`, newest first.
+    pub fn get_recent_searches(&self, game: GameId, limit: usize) -> Result<Vec<RiotId>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT region, game_name, tag_line
+                 FROM recent_searches
+                 WHERE game_id = ?1
+                 ORDER BY searched_at DESC, rowid DESC
+                 LIMIT ?2",
+            )
+            .context("prepare recent search query")?;
+        let rows = stmt
+            .query_map(
+                params![game.as_str(), i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| {
+                    let region: String = row.get(0)?;
+                    Ok(RiotId {
+                        game_name: row.get(1)?,
+                        tag_line: row.get(2)?,
+                        region: Region::normalize(&region),
+                    })
+                },
+            )
+            .context("query recent searches")?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.context("read recent search row")?);
+        }
+        Ok(out)
+    }
+}
+
+struct LatestLp {
+    tier: String,
+    division: String,
+    lp: i32,
+    wins: u32,
+    losses: u32,
+    recorded_at: i64,
+}
+
+impl LatestLp {
+    fn same_state(&self, snap: &LpSnapshot) -> bool {
+        self.tier.eq_ignore_ascii_case(&snap.tier)
+            && self.division.eq_ignore_ascii_case(&snap.division)
+            && self.lp == snap.lp
+            && self.wins == snap.wins
+            && self.losses == snap.losses
+    }
+
+    fn to_snapshot(&self, current: &LpSnapshot) -> LpSnapshot {
+        LpSnapshot {
+            puuid_or_key: current.puuid_or_key.clone(),
+            game_id: current.game_id,
+            queue_id: current.queue_id,
+            tier: self.tier.clone(),
+            division: self.division.clone(),
+            lp: self.lp,
+            wins: self.wins,
+            losses: self.losses,
+            recorded_at_epoch: self.recorded_at,
+        }
+    }
+}
+
+/// `true` when the snapshot is older than `max_age_secs`.
+///
+/// A timestamp equal to the limit is still fresh. A timestamp in the future is fresh.
+fn cache_is_stale(updated_at: i64, now: i64, max_age_secs: i64) -> bool {
+    now.saturating_sub(updated_at) > max_age_secs
+}
+
+/// Lowercased `name#tag`, matching the `cached_profiles.riot_key` column.
+fn riot_cache_key(riot_id: &RiotId) -> String {
+    format!("{}#{}", riot_id.game_name.trim(), riot_id.tag_line.trim()).to_lowercase()
+}
+
+/// The last result was a win when wins increased by more than losses.
+fn infer_win(prev_wins: u32, prev_losses: u32, curr_wins: u32, curr_losses: u32) -> bool {
+    let wins = curr_wins.saturating_sub(prev_wins);
+    let losses = curr_losses.saturating_sub(prev_losses);
+    wins > losses
+}
+
+fn unix_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Busts same-second ties so a burst of searches still has a total order.
+fn next_searched_at(conn: &Connection, game: GameId) -> Result<i64> {
+    let now = unix_secs();
+    let max_existing: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(searched_at), 0) FROM recent_searches WHERE game_id = ?1",
+            params![game.as_str()],
+            |row| row.get(0),
+        )
+        .context("read latest search timestamp")?;
+    Ok(if now > max_existing {
+        now
+    } else {
+        max_existing + 1
+    })
+}
+
+fn apply_pragmas(conn: &Connection) -> Result<()> {
+    // `journal_mode=WAL` returns a row; `execute_batch` drains it.
+    // In-memory databases stay on the memory journal, which is expected.
+    // cache_size is kibibytes when negative: -2000 ≈ 2 MB of page cache.
+    // mmap_size = 0 keeps SQLite from mapping the file into the process RSS.
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA cache_size = -2000;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA mmap_size = 0;
+        PRAGMA busy_timeout = 3000;
+        ",
+    )
+    .context("apply sqlite pragmas")?;
+    Ok(())
+}
+
+fn apply_migrations(conn: &mut Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            version INTEGER NOT NULL
+        );",
+    )
+    .context("create schema_meta")?;
+
+    let version: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_meta",
+            [],
+            |row| row.get(0),
+        )
+        .context("read schema version")?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().context("begin schema migration")?;
+    tx.execute_batch(SCHEMA_V1).context("apply schema v1")?;
+    tx.execute(
+        "INSERT INTO schema_meta (id, version) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET version = excluded.version",
+        params![SCHEMA_VERSION],
+    )
+    .context("record schema version")?;
+    tx.commit().context("commit schema migration")?;
+    tracing::debug!(version = SCHEMA_VERSION, "applied yumyum-storage schema");
+    Ok(())
+}
+
+const SCHEMA_V1: &str = "
+CREATE TABLE IF NOT EXISTS app_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cached_profiles (
+    game_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    riot_key TEXT NOT NULL,
+    json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (game_id, region, riot_key)
+);
+
+CREATE TABLE IF NOT EXISTS lp_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    game_id TEXT NOT NULL,
+    player_key TEXT NOT NULL,
+    queue_id INTEGER NOT NULL,
+    tier TEXT NOT NULL,
+    division TEXT NOT NULL,
+    lp INTEGER NOT NULL,
+    wins INTEGER NOT NULL,
+    losses INTEGER NOT NULL,
+    recorded_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_lp_snapshots_lookup
+    ON lp_snapshots (game_id, player_key, queue_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS ddragon_cache (
+    cache_key TEXT PRIMARY KEY,
+    patch TEXT NOT NULL,
+    json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recent_searches (
+    game_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    game_name TEXT NOT NULL,
+    tag_line TEXT NOT NULL,
+    searched_at INTEGER NOT NULL,
+    PRIMARY KEY (game_id, region, game_name, tag_line)
+);
+
+CREATE TABLE IF NOT EXISTS tft_comps_cache (
+    set_number INTEGER NOT NULL,
+    comp_id TEXT NOT NULL,
+    json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (set_number, comp_id)
+);
+";
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::MutexGuard;
+
+    use rusqlite::params;
+    use yumyum_core::{
+        AppConfig, DataSourceMode, GameId, LpSnapshot, OverlayDisplayMode, PlayerProfile,
+        PlayerTag, QueueType, RankedEntry, Region, RiotId, TagSentiment,
+    };
+
+    use super::{Storage, cache_is_stale};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path =
+                std::env::temp_dir().join(format!("yumyum-storage-{nanos}-{}", std::process::id()));
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn memory() -> Storage {
+        Storage::open_in_memory().expect("open in-memory database")
+    }
+
+    fn sample_config() -> AppConfig {
+        AppConfig {
+            active_game: GameId::Tft,
+            default_region: Region::Kr,
+            data_source_mode: DataSourceMode::RiotOfficialOnly,
+            riot_api_key: Some("rgapi-test".to_string()),
+            last_riot_name: Some("Hide on bush".to_string()),
+            last_riot_tag: Some("KR1".to_string()),
+            hibernate_main_window_in_game: false,
+            lcd_poll_interval_ms: 400,
+            overlays_enabled: true,
+            gold_diff_enabled: false,
+            gold_diff_mode: OverlayDisplayMode::Hold,
+            build_overlay_enabled: true,
+            build_overlay_mode: OverlayDisplayMode::Never,
+            overlay_opacity: 0.5,
+            auto_import_runes: true,
+            auto_import_items: true,
+            auto_import_spells: false,
+            flash_on_f: true,
+            swap_other_spells: true,
+            build_rank_bucket: 8,
+            ..AppConfig::default()
+        }
+    }
+
+    fn profile(
+        game: GameId,
+        name: &str,
+        tag: &str,
+        region: Region,
+        updated_at: i64,
+    ) -> PlayerProfile {
+        PlayerProfile {
+            game_id: game,
+            riot_id: RiotId::new(name, tag, region),
+            puuid: Some(format!("puuid-{name}")),
+            summoner_level: 247,
+            profile_icon_id: 29,
+            ranks: vec![RankedEntry {
+                queue: QueueType::RankedSolo,
+                tier: "EMERALD".to_string(),
+                division: "II".to_string(),
+                lp: 55,
+                wins: 40,
+                losses: 31,
+            }],
+            recent_matches: vec![],
+            champion_pool: vec![],
+            tags: vec![PlayerTag {
+                label: "Hot Streak (3W)".to_string(),
+                tooltip: "Won the last 3 games".to_string(),
+                sentiment: TagSentiment::Positive,
+            }],
+            source_label: "test".to_string(),
+            updated_at_epoch: updated_at,
+        }
+    }
+
+    fn lp(
+        game: GameId,
+        key: &str,
+        queue_id: u32,
+        tier: &str,
+        division: &str,
+        lp_value: i32,
+        wins: u32,
+        losses: u32,
+        recorded_at: i64,
+    ) -> LpSnapshot {
+        LpSnapshot {
+            puuid_or_key: key.to_string(),
+            game_id: game,
+            queue_id,
+            tier: tier.to_string(),
+            division: division.to_string(),
+            lp: lp_value,
+            wins,
+            losses,
+            recorded_at_epoch: recorded_at,
+        }
+    }
+
+    fn pragma_i64(storage: &Storage, name: &str) -> i64 {
+        match name {
+            "synchronous" | "cache_size" | "temp_store" | "busy_timeout" => {}
+            other => panic!("pragma {other} is not in the test whitelist"),
+        }
+        let conn = lock(storage);
+        conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+            .unwrap_or_else(|err| panic!("read pragma {name}: {err}"))
+    }
+
+    /// File databases report `0` after `PRAGMA mmap_size = 0`.
+    /// In-memory databases have no mmap file-control, so the query returns no row.
+    fn mmap_size(storage: &Storage) -> Option<i64> {
+        use rusqlite::OptionalExtension;
+        let conn = lock(storage);
+        conn.query_row("PRAGMA mmap_size", [], |row| row.get(0))
+            .optional()
+            .expect("read pragma mmap_size")
+    }
+
+    fn pragma_string(storage: &Storage, name: &str) -> String {
+        match name {
+            "journal_mode" => {}
+            other => panic!("pragma {other} is not in the test whitelist"),
+        }
+        let conn = lock(storage);
+        conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+            .unwrap_or_else(|err| panic!("read pragma {name}: {err}"))
+    }
+
+    fn schema_version(storage: &Storage) -> i64 {
+        let conn = lock(storage);
+        conn.query_row("SELECT version FROM schema_meta WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("schema version")
+    }
+
+    fn table_exists(storage: &Storage, name: &str) -> bool {
+        let conn = lock(storage);
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("sqlite_master")
+            == 1
+    }
+
+    fn lock(storage: &Storage) -> MutexGuard<'_, rusqlite::Connection> {
+        storage.conn.lock().expect("storage lock")
+    }
+
+    #[test]
+    fn cache_freshness_treats_the_limit_as_fresh() {
+        assert!(!cache_is_stale(100, 200, 100));
+        assert!(cache_is_stale(100, 201, 100));
+        assert!(!cache_is_stale(500, 100, 10));
+        assert!(cache_is_stale(100, 100, -1));
+    }
+
+    #[test]
+    fn config_roundtrip_is_shared_by_clones_and_isolated_per_database() {
+        let storage = memory();
+        assert_eq!(storage.load_config().unwrap(), AppConfig::default());
+
+        let cfg = sample_config();
+        let clone = storage.clone();
+        clone.save_config(&cfg).unwrap();
+        assert_eq!(storage.load_config().unwrap(), cfg);
+
+        let other = memory();
+        assert_eq!(other.load_config().unwrap(), AppConfig::default());
+
+        let threaded = storage.clone();
+        let handle = std::thread::spawn(move || {
+            let mut updated = sample_config();
+            updated.lcd_poll_interval_ms = 250;
+            threaded.save_config(&updated).unwrap();
+        });
+        handle.join().expect("storage thread");
+        assert_eq!(storage.load_config().unwrap().lcd_poll_interval_ms, 250);
+    }
+
+    #[test]
+    fn profile_cache_respects_ttl_and_riot_key_case() {
+        let storage = memory();
+        let now = super::unix_secs();
+        let fresh = profile(GameId::Lol, "Hide on bush", "KR1", Region::Kr, now - 30);
+        storage.upsert_profile(&fresh).unwrap();
+
+        let loaded = storage
+            .get_cached_profile(GameId::Lol, &fresh.riot_id, 3_600)
+            .unwrap()
+            .expect("fresh profile");
+        assert_eq!(loaded, fresh);
+
+        let upper = RiotId::new("HIDE ON BUSH", "kr1", Region::Kr);
+        let via_case = storage
+            .get_cached_profile(GameId::Lol, &upper, 3_600)
+            .unwrap()
+            .expect("case-insensitive riot key");
+        assert_eq!(via_case.summoner_level, fresh.summoner_level);
+
+        assert!(
+            storage
+                .get_cached_profile(GameId::Lol, &fresh.riot_id, 10)
+                .unwrap()
+                .is_none()
+        );
+
+        let stale = profile(GameId::Lol, "Old Timer", "EUW", Region::Euw1, now - 10_000);
+        storage.upsert_profile(&stale).unwrap();
+        assert!(
+            storage
+                .get_cached_profile(GameId::Lol, &stale.riot_id, 1_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_cached_profile(GameId::Lol, &stale.riot_id, 20_000)
+                .unwrap()
+                .is_some()
+        );
+
+        assert!(
+            storage
+                .get_cached_profile(
+                    GameId::Lol,
+                    &RiotId::new("Missing", "NA1", Region::Na1),
+                    3_600
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        let mut replaced = fresh.clone();
+        replaced.summoner_level = 300;
+        replaced.updated_at_epoch = now;
+        storage.upsert_profile(&replaced).unwrap();
+        let loaded = storage
+            .get_cached_profile(GameId::Lol, &fresh.riot_id, 3_600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.summoner_level, 300);
+    }
+
+    #[test]
+    fn lp_snapshots_dedup_and_compute_deltas() {
+        let storage = memory();
+        let key = "puuid-hidesonbush";
+        let first = lp(GameId::Lol, key, 420, "EMERALD", "II", 50, 10, 8, 1_000);
+        assert_eq!(storage.record_lp_snapshot(&first).unwrap(), Some(0));
+
+        let duplicate = lp(GameId::Lol, key, 420, "emerald", "ii", 50, 10, 8, 1_500);
+        assert_eq!(storage.record_lp_snapshot(&duplicate).unwrap(), None);
+        let history = storage.get_lp_history(GameId::Lol, key, 420, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].recorded_at_epoch, 1_000);
+        assert_eq!(history[0].tier, "EMERALD");
+
+        // Same division: delta is the raw LP change (+25).
+        let climbed = lp(GameId::Lol, key, 420, "EMERALD", "II", 75, 11, 8, 2_000);
+        assert_eq!(storage.record_lp_snapshot(&climbed).unwrap(), Some(25));
+
+        // Emerald II 75 -> Emerald I 10 on a win: (10 - 75) + 100 = 35.
+        let promoted = lp(GameId::Lol, key, 420, "EMERALD", "I", 10, 12, 8, 3_000);
+        assert_eq!(storage.record_lp_snapshot(&promoted).unwrap(), Some(35));
+
+        // Emerald I 10 -> Emerald II 76 on a loss: (76 - 10) - 100 = -34.
+        let demoted = lp(GameId::Lol, key, 420, "EMERALD", "II", 76, 12, 9, 4_000);
+        assert_eq!(storage.record_lp_snapshot(&demoted).unwrap(), Some(-34));
+
+        let history = storage.get_lp_history(GameId::Lol, key, 420, 10).unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .map(|snap| snap.recorded_at_epoch)
+                .collect::<Vec<_>>(),
+            vec![4_000, 3_000, 2_000, 1_000]
+        );
+        assert!(
+            storage
+                .get_lp_history(GameId::Lol, key, 420, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            storage
+                .get_lp_history(GameId::Lol, key, 420, 2)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // A different queue does not dedup against solo/duo and starts its own history.
+        let flex = lp(GameId::Lol, key, 440, "EMERALD", "II", 76, 12, 9, 4_100);
+        assert_eq!(storage.record_lp_snapshot(&flex).unwrap(), Some(0));
+        assert_eq!(
+            storage
+                .get_lp_history(GameId::Lol, key, 420, 10)
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
+            storage
+                .get_lp_history(GameId::Lol, key, 440, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn ddragon_cache_is_addressed_by_key_and_patch() {
+        let storage = memory();
+        assert!(
+            storage
+                .get_ddragon_cache("item.json", None)
+                .unwrap()
+                .is_none()
+        );
+
+        storage
+            .set_ddragon_cache("item.json", "14.24.1", r#"{"data":{}}"#)
+            .unwrap();
+        let (patch, json) = storage
+            .get_ddragon_cache("item.json", Some("14.24.1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(patch, "14.24.1");
+        assert_eq!(json, r#"{"data":{}}"#);
+
+        assert!(
+            storage
+                .get_ddragon_cache("item.json", Some("14.23.1"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_ddragon_cache("item.json", None)
+                .unwrap()
+                .is_some()
+        );
+
+        storage
+            .set_ddragon_cache("item.json", "15.1.1", r#"{"data":{"1001":{}}}"#)
+            .unwrap();
+        let (patch, json) = storage
+            .get_ddragon_cache("item.json", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(patch, "15.1.1");
+        assert_eq!(json, r#"{"data":{"1001":{}}}"#);
+
+        storage
+            .set_ddragon_cache("champion.json", "15.1.1", r#"{"champions":[]}"#)
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_ddragon_cache("champion.json", Some("15.1.1"))
+                .unwrap()
+                .unwrap()
+                .1,
+            r#"{"champions":[]}"#
+        );
+    }
+
+    #[test]
+    fn recent_searches_keep_the_latest_eight_per_game() {
+        let storage = memory();
+        let region = Region::Euw1;
+
+        storage
+            .add_recent_search(GameId::Lol, &RiotId::new("Repeat", "EUW", region))
+            .unwrap();
+        storage
+            .add_recent_search(GameId::Lol, &RiotId::new("Repeat", "EUW", region))
+            .unwrap();
+        assert_eq!(
+            storage.get_recent_searches(GameId::Lol, 10).unwrap().len(),
+            1
+        );
+
+        for index in 0..10 {
+            storage
+                .add_recent_search(
+                    GameId::Lol,
+                    &RiotId::new(format!("P{index}"), "EUW", region),
+                )
+                .unwrap();
+        }
+        let names = search_names(&storage, GameId::Lol, 20);
+        assert_eq!(names, vec!["P9", "P8", "P7", "P6", "P5", "P4", "P3", "P2"]);
+
+        storage
+            .add_recent_search(GameId::Lol, &RiotId::new("P2", "EUW", region))
+            .unwrap();
+        assert_eq!(
+            search_names(&storage, GameId::Lol, 20),
+            vec!["P2", "P9", "P8", "P7", "P6", "P5", "P4", "P3"]
+        );
+
+        storage
+            .add_recent_search(GameId::Lol, &RiotId::new("P10", "EUW", region))
+            .unwrap();
+        let names = search_names(&storage, GameId::Lol, 20);
+        assert_eq!(names, vec!["P10", "P2", "P9", "P8", "P7", "P6", "P5", "P4"]);
+        assert_eq!(
+            storage.get_recent_searches(GameId::Lol, 3).unwrap().len(),
+            3
+        );
+
+        let newest = storage.get_recent_searches(GameId::Lol, 1).unwrap();
+        assert_eq!(newest[0].game_name, "P10");
+        assert_eq!(newest[0].tag_line, "EUW");
+        assert_eq!(newest[0].region, Region::Euw1);
+
+        storage
+            .add_recent_search(GameId::Tft, &RiotId::new("Tactician", "EUW", region))
+            .unwrap();
+        storage
+            .add_recent_search(
+                GameId::Tft,
+                &RiotId::new("Little Legend", "NA", Region::Na1),
+            )
+            .unwrap();
+        assert_eq!(
+            search_names(&storage, GameId::Tft, 10),
+            vec!["Little Legend", "Tactician"]
+        );
+        assert_eq!(search_names(&storage, GameId::Lol, 20).len(), 8);
+    }
+
+    #[test]
+    fn lol_and_tft_storage_are_partitioned() {
+        let storage = memory();
+        let now = super::unix_secs();
+        let riot_id = RiotId::new("Player", "EUW", Region::Euw1);
+
+        let mut lol = profile(GameId::Lol, "Player", "EUW", Region::Euw1, now);
+        lol.summoner_level = 100;
+        let mut tft = profile(GameId::Tft, "Player", "EUW", Region::Euw1, now);
+        tft.summoner_level = 42;
+        storage.upsert_profile(&lol).unwrap();
+        storage.upsert_profile(&tft).unwrap();
+
+        let loaded_lol = storage
+            .get_cached_profile(GameId::Lol, &riot_id, 3_600)
+            .unwrap()
+            .unwrap();
+        let loaded_tft = storage
+            .get_cached_profile(GameId::Tft, &riot_id, 3_600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_lol.summoner_level, 100);
+        assert_eq!(loaded_lol.game_id, GameId::Lol);
+        assert_eq!(loaded_tft.summoner_level, 42);
+        assert_eq!(loaded_tft.game_id, GameId::Tft);
+
+        let key = "shared-puuid";
+        assert_eq!(
+            storage
+                .record_lp_snapshot(&lp(GameId::Lol, key, 420, "GOLD", "I", 20, 3, 1, 10))
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            storage
+                .record_lp_snapshot(&lp(GameId::Tft, key, 1100, "GOLD", "I", 80, 5, 2, 11))
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            storage
+                .record_lp_snapshot(&lp(GameId::Lol, key, 420, "GOLD", "I", 45, 4, 1, 12))
+                .unwrap(),
+            Some(25)
+        );
+        assert_eq!(
+            storage
+                .get_lp_history(GameId::Lol, key, 420, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            storage
+                .get_lp_history(GameId::Tft, key, 1100, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            storage
+                .get_lp_history(GameId::Tft, key, 420, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        storage.add_recent_search(GameId::Lol, &riot_id).unwrap();
+        storage
+            .add_recent_search(GameId::Tft, &RiotId::new("Player", "EUW", Region::Euw1))
+            .unwrap();
+        assert_eq!(search_names(&storage, GameId::Lol, 10), vec!["Player"]);
+        assert_eq!(search_names(&storage, GameId::Tft, 10), vec!["Player"]);
+    }
+
+    #[test]
+    fn schema_is_versioned_and_file_pragmas_survive_reopen() {
+        let storage = memory();
+        assert_eq!(schema_version(&storage), 1);
+        for table in [
+            "schema_meta",
+            "app_config",
+            "cached_profiles",
+            "lp_snapshots",
+            "ddragon_cache",
+            "recent_searches",
+            "tft_comps_cache",
+        ] {
+            assert!(table_exists(&storage, table), "missing table {table}");
+        }
+        assert_low_ram_pragmas(&storage);
+        assert_eq!(mmap_size(&storage), None);
+        assert_eq!(pragma_string(&storage, "journal_mode"), "memory");
+
+        {
+            let conn = lock(&storage);
+            conn.execute(
+                "INSERT INTO tft_comps_cache (set_number, comp_id, json, updated_at)
+                 VALUES (12, 'reroll-zeds', '{}', 1)",
+                [],
+            )
+            .unwrap();
+            let json: String = conn
+                .query_row(
+                    "SELECT json FROM tft_comps_cache WHERE set_number = 12 AND comp_id = ?1",
+                    params!["reroll-zeds"],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(json, "{}");
+            let indexed: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params!["idx_lp_snapshots_lookup"],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(indexed, 1);
+        }
+
+        let dir = TestDir::new();
+        let path = dir.0.join("nested").join("yumyum.db");
+        let cfg = sample_config();
+        {
+            let file_db = Storage::open_path(&path).unwrap();
+            assert!(path.is_file());
+            assert_eq!(pragma_string(&file_db, "journal_mode"), "wal");
+            assert_low_ram_pragmas(&file_db);
+            assert_eq!(mmap_size(&file_db), Some(0));
+            assert_eq!(schema_version(&file_db), 1);
+            file_db.save_config(&cfg).unwrap();
+        }
+        let reopened = Storage::open_path(&path).unwrap();
+        assert_eq!(reopened.load_config().unwrap(), cfg);
+        assert_eq!(schema_version(&reopened), 1);
+        assert_eq!(pragma_string(&reopened, "journal_mode"), "wal");
+    }
+
+    fn assert_low_ram_pragmas(storage: &Storage) {
+        assert_eq!(pragma_i64(storage, "synchronous"), 1, "synchronous NORMAL");
+        assert_eq!(pragma_i64(storage, "cache_size"), -2000, "2 MB page cache");
+        assert_eq!(pragma_i64(storage, "temp_store"), 2, "temp_store MEMORY");
+        assert_eq!(pragma_i64(storage, "busy_timeout"), 3000);
+    }
+
+    fn search_names(storage: &Storage, game: GameId, limit: usize) -> Vec<String> {
+        storage
+            .get_recent_searches(game, limit)
+            .unwrap()
+            .into_iter()
+            .map(|riot_id| riot_id.game_name)
+            .collect()
+    }
+}

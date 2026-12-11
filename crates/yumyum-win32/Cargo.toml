@@ -1,0 +1,12 @@
+[package]
+name = "yumyum-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracing.workspace = true
+yumyum-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

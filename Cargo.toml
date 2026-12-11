@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/yumyum-core",
+    "crates/yumyum-storage",
+    "crates/yumyum-riot",
+    "crates/yumyum-providers",
+    "crates/yumyum-win32",
+    "crates/yumyum-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+directories = "6.0"
+futures-util = "0.3"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "http2"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+urlencoding = "2.1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Internal workspace crates
+yumyum-core = { path = "crates/yumyum-core" }
+yumyum-storage = { path = "crates/yumyum-storage" }
+yumyum-riot = { path = "crates/yumyum-riot" }
+yumyum-providers = { path = "crates/yumyum-providers" }
+yumyum-win32 = { path = "crates/yumyum-win32" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

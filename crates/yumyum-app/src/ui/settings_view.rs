@@ -1,0 +1,506 @@
+use gpui::{AnyElement, Context, Entity, div, prelude::*, px};
+use yumyum_core::{DataSourceMode, OverlayDisplayMode};
+
+use crate::state::AppState;
+use crate::theme;
+use crate::ui::format::{data_source_label, overlay_mode_label};
+use crate::ui::main_window::MainWindowView;
+use crate::ui::text_input::TextInput;
+use crate::ui::widgets::{card, muted, pill_button, section_label, t};
+
+pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let model = {
+        let state = view.state.read(cx);
+        SettingsModel {
+            mode: state.config.data_source_mode,
+            key_set: state.provider.riot_key_set(),
+            hibernate: state.config.hibernate_main_window_in_game,
+            poll: state.config.lcd_poll_interval_ms,
+            repaints: state.overlay_repaint_count,
+            overlays: state.config.overlays_enabled,
+            gold: state.config.gold_diff_enabled,
+            gold_mode: state.config.gold_diff_mode,
+            build: state.config.build_overlay_enabled,
+            build_mode: state.config.build_overlay_mode,
+            opacity: state.config.overlay_opacity,
+            scoreboard_scale: state.config.scoreboard_scale,
+            scoreboard_offset_y: state.config.scoreboard_offset_y,
+            scoreboard_row_step: state.config.scoreboard_row_step,
+            scoreboard_left_col_x: state.config.scoreboard_left_col_x,
+            scoreboard_right_col_x: state.config.scoreboard_right_col_x,
+            gold_on_screen: state.gold_overlay_visible,
+            build_on_screen: state.build_overlay_visible,
+            auto_runes: state.config.auto_import_runes,
+            auto_items: state.config.auto_import_items,
+            auto_spells: state.config.auto_import_spells,
+            flash_on_f: state.config.flash_on_f,
+            status: state.settings_status.clone(),
+        }
+    };
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .gap(px(12.))
+        .id("settings-scroll")
+        .overflow_y_scroll()
+        .child(source_card(&model, view.api_key_input.clone(), cx))
+        .child(performance_card(&model, cx))
+        .child(overlay_card(&model, cx))
+        .child(import_card(&model, cx))
+        .into_any_element()
+}
+
+struct SettingsModel {
+    mode: DataSourceMode,
+    key_set: bool,
+    hibernate: bool,
+    poll: u64,
+    repaints: u64,
+    overlays: bool,
+    gold: bool,
+    gold_mode: OverlayDisplayMode,
+    build: bool,
+    build_mode: OverlayDisplayMode,
+    opacity: f32,
+    scoreboard_scale: f32,
+    scoreboard_offset_y: i32,
+    scoreboard_row_step: f32,
+    scoreboard_left_col_x: f32,
+    scoreboard_right_col_x: f32,
+    gold_on_screen: bool,
+    build_on_screen: bool,
+    auto_runes: bool,
+    auto_items: bool,
+    auto_spells: bool,
+    flash_on_f: bool,
+    status: Option<String>,
+}
+
+fn source_card(
+    model: &SettingsModel,
+    api_key: Entity<TextInput>,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    card()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(section_label("DATA SOURCE"))
+        .child(muted(
+            "Hybrid prefers the official Riot API when a key is set, then U.GG. Builds always come from U.GG.",
+        ))
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .flex_wrap()
+                .child(mode_button("mode-hybrid", DataSourceMode::Hybrid, model.mode, cx))
+                .child(mode_button(
+                    "mode-riot",
+                    DataSourceMode::RiotOfficialOnly,
+                    model.mode,
+                    cx,
+                ))
+                .child(mode_button(
+                    "mode-ugg",
+                    DataSourceMode::UggPublicOnly,
+                    model.mode,
+                    cx,
+                )),
+        )
+        .child(muted(format!(
+            "Active route: {}{}",
+            data_source_label(model.mode),
+            if model.key_set {
+                " · Riot key saved"
+            } else {
+                " · no Riot key saved"
+            }
+        )))
+        .child(section_label("RIOT API KEY"))
+        .child(api_key)
+        .child(
+            div().flex().items_center().gap(px(8.)).child(pill_button(
+                "save-settings",
+                "Save",
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |state, cx| state.save_settings(cx));
+                }),
+            )),
+        )
+        .when(model.status.is_some(), |this| {
+            this.child(
+                div()
+                    .text_sm()
+                    .text_color(theme::gold_accent())
+                    .child(t(model.status.clone().unwrap_or_default())),
+            )
+        })
+        .into_any_element()
+}
+
+fn mode_button(
+    id: &'static str,
+    mode: DataSourceMode,
+    current: DataSourceMode,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    pill_button(
+        id,
+        data_source_label(mode),
+        mode == current,
+        cx.listener(move |this, _, _, cx| {
+            this.state
+                .update(cx, |state, cx| state.set_data_source(mode, cx));
+        }),
+    )
+}
+
+fn performance_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    card()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(section_label("PERFORMANCE"))
+        .child(muted(
+            "In-game, the main window closes so its GPU surface is dropped. Two Tokio workers handle Riot and provider I/O. The UI repaints only when an event changes state.",
+        ))
+        .child(pill_button(
+            "hibernate-toggle",
+            if model.hibernate {
+                "Hibernate Main Window In-Game"
+            } else {
+                "Keep Main Window Open In-Game"
+            },
+            model.hibernate,
+            cx.listener(move |this, _, _, cx| {
+                let enabled = !this.state.read(cx).config.hibernate_main_window_in_game;
+                this.state
+                    .update(cx, |state, cx| state.set_hibernate(enabled, cx));
+            }),
+        ))
+        .child(section_label("LCD POLL"))
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(poll_button("poll-200", 200, model.poll, cx))
+                .child(poll_button("poll-250", 250, model.poll, cx))
+                .child(poll_button("poll-500", 500, model.poll, cx)),
+        )
+        .child(
+            card()
+                .bg(theme::canvas())
+                .child(section_label("LIVE TELEMETRY"))
+                .child(t(format!(
+                    "Overlay repaints  {}    ·    Tokio workers  2",
+                    model.repaints
+                )))
+                .child(muted(
+                    "Idle cost stays at 0%. A repaint is counted only while an overlay is actually on screen.",
+                )),
+        )
+        .into_any_element()
+}
+
+fn poll_button(
+    id: &'static str,
+    millis: u64,
+    current: u64,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    pill_button(
+        id,
+        format!("{millis}ms"),
+        millis == current,
+        cx.listener(move |this, _, _, cx| {
+            this.state
+                .update(cx, |state, cx| state.set_poll_interval(millis, cx));
+        }),
+    )
+}
+
+fn overlay_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    card()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(section_label("OVERLAYS"))
+        .child(muted(
+            "Gold diff is Ctrl+G. Build advisor is Ctrl+K. Hold Tab samples the scoreboard key without eating it. Ctrl+Shift+Y brings the desktop window back.",
+        ))
+        .child(toggle_line(
+            "overlays-master",
+            "Overlays",
+            model.overlays,
+            cx,
+            |state, enabled, cx| state.set_overlays_enabled(enabled, cx),
+        ))
+        .child(toggle_line(
+            "gold-enabled",
+            "Gold Diff",
+            model.gold,
+            cx,
+            |state, enabled, cx| state.set_gold_enabled(enabled, cx),
+        ))
+        .child(mode_row(model.gold_mode, true, cx))
+        .child(muted(if model.gold_on_screen {
+            "Gold diff is on screen"
+        } else {
+            "Gold diff is hidden"
+        }))
+        .child(toggle_line(
+            "build-enabled",
+            "Build Advisor",
+            model.build,
+            cx,
+            |state, enabled, cx| state.set_build_overlay_enabled(enabled, cx),
+        ))
+        .child(mode_row(model.build_mode, false, cx))
+        .child(muted(if model.build_on_screen {
+            "Build advisor is on screen"
+        } else {
+            "Build advisor is hidden"
+        }))
+        .child(section_label("OPACITY"))
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(opacity_button("op-75", 0.75, model.opacity, cx))
+                .child(opacity_button("op-85", 0.85, model.opacity, cx))
+                .child(opacity_button("op-92", 0.92, model.opacity, cx))
+                .child(opacity_button("op-100", 1.0, model.opacity, cx)),
+        )
+        .child(section_label("SCOREBOARD ALIGNMENT"))
+        .child(muted(
+            "Gold diff shows while holding Tab over League's scoreboard. Use Preview Overlays or nudge values if your HUD scale differs.",
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(nudge_button(
+                    "sb-scale-dn",
+                    format!("Scale {}%  −", (model.scoreboard_scale * 100.0).round() as i32),
+                    cx,
+                    |state, cx| state.nudge_scoreboard_scale(-0.05, cx),
+                ))
+                .child(nudge_button(
+                    "sb-scale-up",
+                    "Scale +5%",
+                    cx,
+                    |state, cx| state.nudge_scoreboard_scale(0.05, cx),
+                ))
+                .child(nudge_button(
+                    "sb-y-dn",
+                    format!("Y {}px  ↑", model.scoreboard_offset_y),
+                    cx,
+                    |state, cx| state.nudge_scoreboard_y(-10, cx),
+                ))
+                .child(nudge_button("sb-y-up", "Y +10px ↓", cx, |state, cx| {
+                    state.nudge_scoreboard_y(10, cx)
+                }))
+                .child(nudge_button(
+                    "sb-step-dn",
+                    format!("Row {:.0}  −", model.scoreboard_row_step),
+                    cx,
+                    |state, cx| state.nudge_scoreboard_row_step(-2.0, cx),
+                ))
+                .child(nudge_button("sb-step-up", "Row +2", cx, |state, cx| {
+                    state.nudge_scoreboard_row_step(2.0, cx)
+                }))
+                .child(nudge_button(
+                    "sb-lx-dn",
+                    format!("Blue X {:.0}  ←", model.scoreboard_left_col_x),
+                    cx,
+                    |state, cx| state.nudge_scoreboard_left_x(-10.0, cx),
+                ))
+                .child(nudge_button("sb-lx-up", "Blue X →", cx, |state, cx| {
+                    state.nudge_scoreboard_left_x(10.0, cx)
+                }))
+                .child(nudge_button(
+                    "sb-rx-dn",
+                    format!("Red X {:.0}  ←", model.scoreboard_right_col_x),
+                    cx,
+                    |state, cx| state.nudge_scoreboard_right_x(-10.0, cx),
+                ))
+                .child(nudge_button("sb-rx-up", "Red X →", cx, |state, cx| {
+                    state.nudge_scoreboard_right_x(10.0, cx)
+                }))
+                .child(nudge_button("sb-reset", "Reset", cx, |state, cx| {
+                    state.reset_scoreboard_calibration(cx)
+                })),
+        )
+        .into_any_element()
+}
+
+fn toggle_line(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    cx: &mut Context<MainWindowView>,
+    apply: impl Fn(&mut AppState, bool, &mut Context<AppState>) + 'static + Copy,
+) -> AnyElement {
+    pill_button(
+        id,
+        if enabled {
+            format!("{label} on")
+        } else {
+            format!("{label} off")
+        },
+        enabled,
+        cx.listener(move |this, _, _, cx| {
+            let next = !enabled;
+            this.state.update(cx, |state, cx| apply(state, next, cx));
+        }),
+    )
+}
+
+fn mode_row(
+    current: OverlayDisplayMode,
+    gold: bool,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let (always, hold, never) = if gold {
+        ("gold-always", "gold-hold", "gold-never")
+    } else {
+        ("build-always", "build-hold", "build-never")
+    };
+    div()
+        .flex()
+        .gap(px(6.))
+        .child(mode_choice(
+            always,
+            OverlayDisplayMode::Always,
+            current,
+            gold,
+            cx,
+        ))
+        .child(mode_choice(
+            hold,
+            OverlayDisplayMode::Hold,
+            current,
+            gold,
+            cx,
+        ))
+        .child(mode_choice(
+            never,
+            OverlayDisplayMode::Never,
+            current,
+            gold,
+            cx,
+        ))
+        .into_any_element()
+}
+
+fn mode_choice(
+    id: &'static str,
+    mode: OverlayDisplayMode,
+    current: OverlayDisplayMode,
+    gold: bool,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    pill_button(
+        id,
+        overlay_mode_label(mode),
+        mode == current,
+        cx.listener(move |this, _, _, cx| {
+            this.state.update(cx, |state, cx| {
+                if gold {
+                    state.set_gold_mode(mode, cx);
+                } else {
+                    state.set_build_mode(mode, cx);
+                }
+            });
+        }),
+    )
+}
+
+fn opacity_button(
+    id: &'static str,
+    opacity: f32,
+    current: f32,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    pill_button(
+        id,
+        format!("{}%", (opacity * 100.0).round() as u32),
+        (opacity - current).abs() < 0.01,
+        cx.listener(move |this, _, _, cx| {
+            this.state
+                .update(cx, |state, cx| state.set_opacity(opacity, cx));
+        }),
+    )
+}
+
+fn import_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    card()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(section_label("LCU AUTO-IMPORT"))
+        .child(muted(
+            "When a champ-select build changes, YumYum writes only the pieces you enable: one rune page, the item set, and the current spell selection.",
+        ))
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .flex_wrap()
+                .child(bool_toggle("auto-runes", "Auto Runes", model.auto_runes, cx, |state, on, cx| {
+                    state.set_auto_runes(on, cx);
+                }))
+                .child(bool_toggle("auto-items", "Auto Items", model.auto_items, cx, |state, on, cx| {
+                    state.set_auto_items(on, cx);
+                }))
+                .child(bool_toggle(
+                    "auto-spells",
+                    "Auto Spells",
+                    model.auto_spells,
+                    cx,
+                    |state, on, cx| state.set_auto_spells(on, cx),
+                ))
+                .child(bool_toggle(
+                    "flash-slot",
+                    if model.flash_on_f {
+                        "Flash on F"
+                    } else {
+                        "Flash on D"
+                    },
+                    model.flash_on_f,
+                    cx,
+                    |state, on, cx| state.set_flash_on_f(on, cx),
+                )),
+        )
+        .into_any_element()
+}
+
+fn bool_toggle(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    cx: &mut Context<MainWindowView>,
+    apply: impl Fn(&mut AppState, bool, &mut Context<AppState>) + 'static + Copy,
+) -> AnyElement {
+    toggle_line(id, label, enabled, cx, apply)
+}
+
+fn nudge_button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    cx: &mut Context<MainWindowView>,
+    apply: impl Fn(&mut AppState, &mut Context<AppState>) + 'static + Copy,
+) -> AnyElement {
+    pill_button(
+        id,
+        label,
+        false,
+        cx.listener(move |this, _, _, cx| {
+            this.state.update(cx, |state, cx| apply(state, cx));
+        }),
+    )
+}

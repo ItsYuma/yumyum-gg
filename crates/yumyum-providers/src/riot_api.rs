@@ -1,0 +1,774 @@
+//! Official Riot Games API provider (`account-v1`, `summoner-v4`, `league-v4`, `match-v5`, `spectator-v5`, TFT).
+
+use crate::util::{
+    build_http_client, json_f64, json_i64, json_str, json_u32, normalize_duration_secs,
+    normalize_epoch_ms, now_epoch_secs,
+};
+use anyhow::{Context, Result, anyhow};
+use async_trait::async_trait;
+use rustc_hash::FxHashMap;
+use serde_json::Value;
+use std::sync::{Arc, RwLock};
+use yumyum_core::{
+    ChampionCatalog, ChampionPoolEntry, GameId, LiveGameScouting, LiveScoutingPlayer,
+    MatchParticipant, MatchSummary, PlayerProfile, ProfileProvider, QueueType, RankedEntry, Region,
+    RiotId, Role, derive_local_player_tags,
+};
+
+const RECENT_MATCH_COUNT: usize = 15;
+const MATCH_FETCH_CONCURRENCY: usize = 4;
+
+/// Official Riot developer-API provider. Requires the caller's `X-Riot-Token`.
+#[derive(Clone)]
+pub struct RiotApiProvider {
+    api_key: String,
+    client: reqwest::Client,
+    champions: Arc<RwLock<ChampionCatalog>>,
+}
+
+impl RiotApiProvider {
+    pub fn new(api_key: impl Into<String>, champions: Arc<RwLock<ChampionCatalog>>) -> Self {
+        Self::with_client(api_key, build_http_client(), champions)
+    }
+
+    pub fn with_client(
+        api_key: impl Into<String>,
+        client: reqwest::Client,
+        champions: Arc<RwLock<ChampionCatalog>>,
+    ) -> Self {
+        Self {
+            api_key: api_key.into(),
+            client,
+            champions,
+        }
+    }
+
+    fn platform_base(region: Region) -> String {
+        format!("https://{}.api.riotgames.com", region.platform_id())
+    }
+
+    fn regional_base(region: Region) -> String {
+        format!("https://{}.api.riotgames.com", region.regional_routing())
+    }
+
+    fn account_url(region: Region, game_name: &str, tag_line: &str) -> String {
+        format!(
+            "{}/riot/account/v1/accounts/by-riot-id/{}/{}",
+            Self::regional_base(region),
+            urlencoding::encode(game_name),
+            urlencoding::encode(tag_line)
+        )
+    }
+
+    async fn riot_get(&self, url: &str) -> Result<Option<Value>> {
+        let response = self
+            .client
+            .get(url)
+            .header("X-Riot-Token", &self.api_key)
+            .send()
+            .await
+            .with_context(|| format!("Riot API request failed for {url}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            anyhow::bail!("Riot API rate limit reached (429) for {url}");
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            anyhow::bail!(
+                "Riot API key was rejected ({status}). Generate a new key in the Riot Developer Portal."
+            );
+        }
+        if !status.is_success() {
+            anyhow::bail!("Riot API returned {status} for {url}");
+        }
+        let body = response
+            .json()
+            .await
+            .with_context(|| format!("Riot API returned invalid JSON for {url}"))?;
+        Ok(Some(body))
+    }
+
+    async fn riot_get_required(&self, url: &str) -> Result<Value> {
+        self.riot_get(url)
+            .await?
+            .ok_or_else(|| anyhow!("Riot API returned 404 for {url}"))
+    }
+
+    async fn fetch_match_bodies(&self, urls: &[String]) -> Vec<Value> {
+        let mut bodies = Vec::with_capacity(urls.len());
+        for chunk in urls.chunks(MATCH_FETCH_CONCURRENCY) {
+            let batch = self.fetch_match_chunk(chunk).await;
+            for (url, result) in chunk.iter().zip(batch) {
+                match result {
+                    Ok(Some(body)) => bodies.push(body),
+                    Ok(None) => tracing::warn!(url, "skipping Riot match that returned 404"),
+                    Err(error) => tracing::warn!(url, error = %error, "skipping Riot match detail"),
+                }
+            }
+        }
+        bodies
+    }
+
+    async fn fetch_match_chunk(&self, urls: &[String]) -> Vec<Result<Option<Value>>> {
+        match urls.len() {
+            0 => Vec::new(),
+            1 => vec![self.riot_get(&urls[0]).await],
+            2 => {
+                let (first, second) =
+                    tokio::join!(self.riot_get(&urls[0]), self.riot_get(&urls[1]));
+                vec![first, second]
+            }
+            3 => {
+                let (first, second, third) = tokio::join!(
+                    self.riot_get(&urls[0]),
+                    self.riot_get(&urls[1]),
+                    self.riot_get(&urls[2])
+                );
+                vec![first, second, third]
+            }
+            _ => {
+                let (first, second, third, fourth) = tokio::join!(
+                    self.riot_get(&urls[0]),
+                    self.riot_get(&urls[1]),
+                    self.riot_get(&urls[2]),
+                    self.riot_get(&urls[3])
+                );
+                vec![first, second, third, fourth]
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ProfileProvider for RiotApiProvider {
+    fn name(&self) -> &'static str {
+        "riot-api"
+    }
+
+    async fn fetch_profile(&self, riot_id: &RiotId, game: GameId) -> Result<PlayerProfile> {
+        if self.api_key.trim().is_empty() {
+            anyhow::bail!(
+                "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or U.GG Public."
+            );
+        }
+        let account_url = Self::account_url(riot_id.region, &riot_id.game_name, &riot_id.tag_line);
+        let account = self.riot_get(&account_url).await?.ok_or_else(|| {
+            anyhow!(
+                "No Riot account found for {} on {}.",
+                riot_id.display(),
+                riot_id.region.short_label()
+            )
+        })?;
+        let puuid = json_str(account.get("puuid"));
+        if puuid.is_empty() {
+            anyhow::bail!(
+                "Riot account-v1 did not return a puuid for {}.",
+                riot_id.display()
+            );
+        }
+        let puuid_encoded = urlencoding::encode(puuid);
+        let resolved = RiotId::new(
+            nonempty(json_str(account.get("gameName")), &riot_id.game_name),
+            nonempty(json_str(account.get("tagLine")), &riot_id.tag_line),
+            riot_id.region,
+        );
+
+        let platform = Self::platform_base(riot_id.region);
+        let regional = Self::regional_base(riot_id.region);
+        let (summoner_url, league_url, ids_url) = match game {
+            GameId::Lol => (
+                format!("{platform}/lol/summoner/v4/summoners/by-puuid/{puuid_encoded}"),
+                format!("{platform}/lol/league/v4/entries/by-puuid/{puuid_encoded}"),
+                format!(
+                    "{regional}/lol/match/v5/matches/by-puuid/{puuid_encoded}/ids?start=0&count={RECENT_MATCH_COUNT}"
+                ),
+            ),
+            GameId::Tft => (
+                format!("{platform}/tft/summoner/v1/summoners/by-puuid/{puuid_encoded}"),
+                format!("{platform}/tft/league/v1/by-puuid/{puuid_encoded}"),
+                format!(
+                    "{regional}/tft/match/v1/matches/by-puuid/{puuid_encoded}/ids?count={RECENT_MATCH_COUNT}"
+                ),
+            ),
+        };
+
+        let summoner = self.riot_get_required(&summoner_url).await?;
+        let league = match self.riot_get(&league_url).await {
+            Ok(Some(body)) => parse_league_entries(&body),
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(error = %error, "Riot league lookup failed; continuing without ranks");
+                Vec::new()
+            }
+        };
+        let ids = match self.riot_get(&ids_url).await {
+            Ok(Some(body)) => parse_match_ids(&body),
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(error = %error, "Riot match id lookup failed; continuing without matches");
+                Vec::new()
+            }
+        };
+        let match_urls: Vec<String> = ids
+            .iter()
+            .take(RECENT_MATCH_COUNT)
+            .map(|id| match game {
+                GameId::Lol => format!(
+                    "{regional}/lol/match/v5/matches/{}",
+                    urlencoding::encode(id)
+                ),
+                GameId::Tft => format!(
+                    "{regional}/tft/match/v1/matches/{}",
+                    urlencoding::encode(id)
+                ),
+            })
+            .collect();
+        let bodies = self.fetch_match_bodies(&match_urls).await;
+        let catalog = self
+            .champions
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut recent_matches = Vec::with_capacity(bodies.len());
+        for body in &bodies {
+            let parsed = match game {
+                GameId::Lol => parse_lol_match(body, puuid, riot_id.region, &catalog),
+                GameId::Tft => parse_tft_match(body, puuid, riot_id.region),
+            };
+            if let Some(summary) = parsed {
+                recent_matches.push(summary);
+            }
+        }
+        recent_matches.sort_by(|left, right| right.creation_epoch_ms.cmp(&left.creation_epoch_ms));
+        let champion_pool = if game == GameId::Tft {
+            Vec::new()
+        } else {
+            pool_from_matches(&recent_matches, &catalog)
+        };
+        let tags = derive_local_player_tags(&recent_matches, &champion_pool);
+
+        Ok(PlayerProfile {
+            game_id: game,
+            riot_id: resolved,
+            puuid: Some(puuid.to_string()),
+            summoner_level: json_u32(summoner.get("summonerLevel")),
+            profile_icon_id: json_u32(summoner.get("profileIconId")),
+            ranks: league,
+            recent_matches,
+            champion_pool,
+            tags,
+            source_label: "Riot API".to_string(),
+            updated_at_epoch: now_epoch_secs(),
+        })
+    }
+
+    async fn fetch_live_scouting(&self, riot_id: &RiotId) -> Result<Option<LiveGameScouting>> {
+        if self.api_key.trim().is_empty() {
+            anyhow::bail!(
+                "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or U.GG Public."
+            );
+        }
+        let account = self
+            .riot_get(&Self::account_url(
+                riot_id.region,
+                &riot_id.game_name,
+                &riot_id.tag_line,
+            ))
+            .await?
+            .ok_or_else(|| anyhow!("No Riot account found for {}.", riot_id.display()))?;
+        let puuid = json_str(account.get("puuid"));
+        if puuid.is_empty() {
+            anyhow::bail!(
+                "Riot account-v1 did not return a puuid for {}.",
+                riot_id.display()
+            );
+        }
+        let url = format!(
+            "{}/lol/spectator/v5/active-games/by-summoner/{}",
+            Self::platform_base(riot_id.region),
+            urlencoding::encode(puuid)
+        );
+        let Some(body) = self.riot_get(&url).await? else {
+            return Ok(None);
+        };
+        let catalog = self
+            .champions
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(Some(parse_spectator(&body, riot_id.region, &catalog)))
+    }
+
+    async fn search_suggestions(&self, query: &str, region: Region) -> Result<Vec<RiotId>> {
+        if self.api_key.trim().is_empty() {
+            anyhow::bail!(
+                "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or U.GG Public."
+            );
+        }
+        let Some(riot_id) = RiotId::parse(query, region) else {
+            return Ok(Vec::new());
+        };
+        let Some(account) = self
+            .riot_get(&Self::account_url(
+                region,
+                &riot_id.game_name,
+                &riot_id.tag_line,
+            ))
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let puuid = json_str(account.get("puuid"));
+        if puuid.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![RiotId::new(
+            nonempty(json_str(account.get("gameName")), &riot_id.game_name),
+            nonempty(json_str(account.get("tagLine")), &riot_id.tag_line),
+            region,
+        )])
+    }
+}
+
+fn nonempty<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    if value.is_empty() { fallback } else { value }
+}
+
+fn parse_match_ids(body: &Value) -> Vec<String> {
+    let Some(ids) = body.as_array() else {
+        tracing::warn!("Riot match id list was not an array; defaulting to none");
+        return Vec::new();
+    };
+    ids.iter()
+        .filter_map(|id| {
+            let text = match id {
+                Value::String(value) => value.clone(),
+                Value::Number(value) => value.to_string(),
+                _ => return None,
+            };
+            if text.is_empty() { None } else { Some(text) }
+        })
+        .collect()
+}
+
+fn parse_league_entries(body: &Value) -> Vec<RankedEntry> {
+    if let Some(rows) = body.as_array() {
+        rows.iter().filter_map(parse_league_entry).collect()
+    } else {
+        parse_league_entry(body).into_iter().collect()
+    }
+}
+
+fn parse_league_entry(row: &Value) -> Option<RankedEntry> {
+    let queue_name = json_str(row.get("queueType"));
+    let queue = match queue_name {
+        "RANKED_SOLO_5x5" => QueueType::RankedSolo,
+        "RANKED_FLEX_SR" => QueueType::RankedFlex,
+        "RANKED_TFT" => QueueType::TftRanked,
+        "RANKED_TFT_DOUBLE_UP" => QueueType::TftDoubleUp,
+        "RANKED_TFT_TURBO" => QueueType::TftNormal,
+        _ => return None,
+    };
+    let tier = json_str(row.get("tier"));
+    if tier.is_empty() {
+        return None;
+    }
+    Some(RankedEntry {
+        queue,
+        tier: tier.to_ascii_uppercase(),
+        division: json_str(row.get("rank")).to_string(),
+        lp: json_i64(row.get("leaguePoints")) as i32,
+        wins: json_u32(row.get("wins")),
+        losses: json_u32(row.get("losses")),
+    })
+}
+
+pub(crate) fn parse_lol_match(
+    body: &Value,
+    puuid: &str,
+    _region: Region,
+    catalog: &ChampionCatalog,
+) -> Option<MatchSummary> {
+    let info = body.get("info")?;
+    let participants = info.get("participants")?.as_array()?;
+    let player = participants
+        .iter()
+        .find(|participant| json_str(participant.get("puuid")) == puuid)?;
+    let team_id = json_u32(player.get("teamId"));
+    let team_kills: u32 = participants
+        .iter()
+        .filter(|participant| json_u32(participant.get("teamId")) == team_id)
+        .map(|participant| json_u32(participant.get("kills")))
+        .sum();
+    let kills = json_u32(player.get("kills"));
+    let assists = json_u32(player.get("assists"));
+    let kill_participation = if let Some(fraction) = player.pointer("/challenges/killParticipation")
+    {
+        let value = json_f64(Some(fraction));
+        if value <= 1.0 { value * 100.0 } else { value }
+    } else if team_kills > 0 {
+        100.0 * f64::from(kills + assists) / f64::from(team_kills)
+    } else {
+        0.0
+    };
+    let duration = normalize_duration_secs(json_u32(info.get("gameDuration")));
+    let early_surrender = info
+        .get("gameEndedInEarlySurrender")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || player
+            .get("gameEndedInEarlySurrender")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let champion_id = json_u32(player.get("championId"));
+    let champion_name = nonempty(
+        json_str(player.get("championName")),
+        catalog.name(champion_id),
+    )
+    .to_string();
+    let items = (0..7)
+        .filter_map(|slot| {
+            let id = json_u32(player.get(&format!("item{slot}")));
+            if id == 0 { None } else { Some(id) }
+        })
+        .collect();
+    let roster = participants
+        .iter()
+        .map(|participant| {
+            let champion_id = json_u32(participant.get("championId"));
+            MatchParticipant {
+                riot_name: json_str(participant.get("riotIdGameName")).to_string(),
+                tag_line: json_str(participant.get("riotIdTagline")).to_string(),
+                champion_id,
+                champion_name: nonempty(
+                    json_str(participant.get("championName")),
+                    catalog.name(champion_id),
+                )
+                .to_string(),
+                team_id: json_u32(participant.get("teamId")),
+                role: role_from_participant(participant),
+            }
+        })
+        .collect();
+    let match_id = json_str(body.pointer("/metadata/matchId"));
+    let match_id = if match_id.is_empty() {
+        json_i64(info.get("gameId")).to_string()
+    } else {
+        match_id.to_string()
+    };
+
+    Some(MatchSummary {
+        match_id,
+        game_id: GameId::Lol,
+        queue: QueueType::from_queue_id(json_u32(info.get("queueId"))),
+        champion_id,
+        champion_name,
+        role: role_from_participant(player),
+        win: player.get("win").and_then(Value::as_bool).unwrap_or(false),
+        is_remake: early_surrender || duration <= 270,
+        kills,
+        deaths: json_u32(player.get("deaths")),
+        assists,
+        cs: json_u32(player.get("totalMinionsKilled")),
+        jungle_cs: json_u32(player.get("neutralMinionsKilled")),
+        gold: json_u32(player.get("goldEarned")),
+        damage: json_u32(player.get("totalDamageDealtToChampions")),
+        vision_score: json_u32(player.get("visionScore")),
+        kill_participation: kill_participation as f32,
+        level: json_u32(player.get("champLevel")),
+        duration_secs: duration,
+        creation_epoch_ms: normalize_epoch_ms(json_i64(info.get("gameCreation"))),
+        items,
+        lp_delta: None,
+        carry_score: None,
+        participants: roster,
+    })
+}
+
+fn role_from_participant(participant: &Value) -> Role {
+    let position = json_str(participant.get("individualPosition"));
+    if !position.is_empty() && !position.eq_ignore_ascii_case("INVALID") {
+        return Role::from_riot_str(position);
+    }
+    let team_position = json_str(participant.get("teamPosition"));
+    if !team_position.is_empty() && !team_position.eq_ignore_ascii_case("INVALID") {
+        return Role::from_riot_str(team_position);
+    }
+    Role::from_riot_str(json_str(participant.get("role")))
+}
+
+pub(crate) fn parse_tft_match(body: &Value, puuid: &str, _region: Region) -> Option<MatchSummary> {
+    let info = body.get("info")?;
+    let participants = info.get("participants")?.as_array()?;
+    let player = participants
+        .iter()
+        .find(|participant| json_str(participant.get("puuid")) == puuid)?;
+    let placement = json_u32(player.get("placement"));
+    let duration = normalize_duration_secs(
+        json_u32(info.get("game_length")).max(json_f64(info.get("game_length")) as u32),
+    );
+    let match_id = json_str(body.pointer("/metadata/match_id"));
+    Some(MatchSummary {
+        match_id: if match_id.is_empty() {
+            "tft".to_string()
+        } else {
+            match_id.to_string()
+        },
+        game_id: GameId::Tft,
+        queue: QueueType::from_queue_id(json_u32(info.get("queue_id"))),
+        champion_id: 0,
+        champion_name: if placement == 0 {
+            "TFT".to_string()
+        } else {
+            format!("#{placement}")
+        },
+        role: Role::None,
+        win: (1..=4).contains(&placement),
+        is_remake: false,
+        kills: json_u32(player.get("players_eliminated")),
+        deaths: 0,
+        assists: 0,
+        cs: 0,
+        jungle_cs: 0,
+        gold: json_u32(player.get("gold_left")),
+        damage: json_u32(player.get("total_damage_to_players")),
+        vision_score: 0,
+        kill_participation: 0.0,
+        level: json_u32(player.get("level")),
+        duration_secs: duration,
+        creation_epoch_ms: normalize_epoch_ms(json_i64(info.get("game_datetime"))),
+        items: Vec::new(),
+        lp_delta: None,
+        carry_score: None,
+        participants: Vec::new(),
+    })
+}
+
+pub(crate) fn parse_spectator(
+    body: &Value,
+    region: Region,
+    catalog: &ChampionCatalog,
+) -> LiveGameScouting {
+    let participants = body.get("participants").and_then(Value::as_array);
+    let mut team_order = Vec::new();
+    let mut team_chaos = Vec::new();
+    if let Some(participants) = participants {
+        for participant in participants {
+            let champion_id = json_u32(participant.get("championId"));
+            let player = LiveScoutingPlayer {
+                riot_id: spectator_riot_id(participant, region),
+                champion_id,
+                champion_name: catalog.name(champion_id).to_string(),
+                role: Role::None,
+                on_role: true,
+                rank: None,
+                champ_wins: 0,
+                champ_losses: 0,
+                tags: Vec::new(),
+                is_anonymous: participant
+                    .get("bot")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            if json_u32(participant.get("teamId")) == 200 {
+                team_chaos.push(player);
+            } else {
+                team_order.push(player);
+            }
+        }
+    }
+    LiveGameScouting {
+        queue: QueueType::from_queue_id(json_u32(body.get("gameQueueConfigId"))),
+        game_length_secs: json_u32(body.get("gameLength")),
+        team_order,
+        team_chaos,
+    }
+}
+
+fn spectator_riot_id(participant: &Value, region: Region) -> RiotId {
+    if let Some(riot_id) = participant.get("riotId").and_then(Value::as_str)
+        && let Some(parsed) = RiotId::parse(riot_id, region)
+    {
+        return parsed;
+    }
+    let name = nonempty(
+        json_str(participant.get("riotIdGameName")),
+        nonempty(json_str(participant.get("summonerName")), "Player"),
+    );
+    let tag = json_str(participant.get("riotIdTagline"));
+    RiotId::new(name, tag, region)
+}
+
+fn pool_from_matches(
+    matches: &[MatchSummary],
+    catalog: &ChampionCatalog,
+) -> Vec<ChampionPoolEntry> {
+    let mut totals: FxHashMap<u32, (u32, u32, f64, f64, f64, f64, f64, f64)> = FxHashMap::default();
+    for summary in matches.iter().filter(|summary| !summary.is_remake) {
+        let entry = totals.entry(summary.champion_id).or_default();
+        entry.0 += 1;
+        entry.1 += u32::from(summary.win);
+        entry.2 += f64::from(summary.kills);
+        entry.3 += f64::from(summary.deaths);
+        entry.4 += f64::from(summary.assists);
+        entry.5 += f64::from(summary.cs + summary.jungle_cs);
+        entry.6 += f64::from(summary.gold);
+        entry.7 += f64::from(summary.damage);
+    }
+    let mut pool: Vec<ChampionPoolEntry> = totals
+        .into_iter()
+        .filter(|(_, totals)| totals.0 > 0)
+        .map(
+            |(champion_id, (games, wins, kills, deaths, assists, cs, gold, damage))| {
+                let divisor = games as f32;
+                ChampionPoolEntry {
+                    champion_id,
+                    champion_name: catalog.name(champion_id).to_string(),
+                    games,
+                    wins,
+                    avg_kills: (kills as f32) / divisor,
+                    avg_deaths: (deaths as f32) / divisor,
+                    avg_assists: (assists as f32) / divisor,
+                    avg_cs: (cs as f32) / divisor,
+                    avg_gold: (gold as f32) / divisor,
+                    avg_damage: (damage as f32) / divisor,
+                }
+            },
+        )
+        .collect();
+    pool.sort_by(|left, right| {
+        right
+            .games
+            .cmp(&left.games)
+            .then(left.champion_id.cmp(&right.champion_id))
+    });
+    pool
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lol_match_league_entry_and_spectator() {
+        let catalog = ChampionCatalog::default();
+        let body = serde_json::json!({
+            "metadata": { "matchId": "KR_8421752997" },
+            "info": {
+                "queueId": 420,
+                "gameDuration": 1011,
+                "gameCreation": 1792168583474i64,
+                "gameEndedInEarlySurrender": false,
+                "participants": [
+                    {
+                        "puuid": "abc",
+                        "riotIdGameName": "Hide on bush",
+                        "riotIdTagline": "KR1",
+                        "championId": 3,
+                        "championName": "Galio",
+                        "teamId": 200,
+                        "individualPosition": "MIDDLE",
+                        "win": true,
+                        "kills": 7,
+                        "deaths": 4,
+                        "assists": 6,
+                        "totalMinionsKilled": 123,
+                        "neutralMinionsKilled": 4,
+                        "goldEarned": 8205,
+                        "totalDamageDealtToChampions": 13660,
+                        "visionScore": 11,
+                        "champLevel": 12,
+                        "item0": 3152,
+                        "item1": 0,
+                        "item2": 2055,
+                        "challenges": { "killParticipation": 0.45 }
+                    },
+                    {
+                        "puuid": "ally",
+                        "riotIdGameName": "Kingen",
+                        "riotIdTagline": "KR1",
+                        "championId": 58,
+                        "championName": "Renekton",
+                        "teamId": 200,
+                        "teamPosition": "TOP",
+                        "kills": 1,
+                        "win": true
+                    }
+                ]
+            }
+        });
+        let summary = parse_lol_match(&body, "abc", Region::Kr, &catalog).unwrap();
+        assert_eq!(summary.match_id, "KR_8421752997");
+        assert_eq!(summary.queue, QueueType::RankedSolo);
+        assert_eq!(summary.role, Role::Mid);
+        assert_eq!(summary.champion_name, "Galio");
+        assert!(summary.win);
+        assert!(!summary.is_remake);
+        assert_eq!(summary.cs, 123);
+        assert_eq!(summary.jungle_cs, 4);
+        assert_eq!(summary.items, vec![3152, 2055]);
+        assert!((summary.kill_participation - 45.0).abs() < 0.01);
+        assert_eq!(summary.participants.len(), 2);
+        assert_eq!(summary.creation_epoch_ms, 1792168583474);
+
+        let ranks = parse_league_entries(&serde_json::json!([
+            { "queueType": "RANKED_SOLO_5x5", "tier": "DIAMOND", "rank": "I", "leaguePoints": 75, "wins": 10, "losses": 4 },
+            { "queueType": "RANKED_FLEX_SR", "tier": "GOLD", "rank": "II", "leaguePoints": 20, "wins": 3, "losses": 3 },
+            { "queueType": "CHERRY", "tier": "SILVER", "rank": "I", "leaguePoints": 1, "wins": 1, "losses": 1 }
+        ]));
+        assert_eq!(ranks.len(), 2);
+        assert_eq!(ranks[0].queue, QueueType::RankedSolo);
+        assert_eq!(ranks[0].lp, 75);
+        assert_eq!(ranks[1].queue, QueueType::RankedFlex);
+
+        let live = parse_spectator(
+            &serde_json::json!({
+                "gameQueueConfigId": 420,
+                "gameLength": 84,
+                "participants": [
+                    { "teamId": 100, "championId": 103, "riotId": "Faker#KR1" },
+                    { "teamId": 200, "championId": 84, "riotIdGameName": "Chovy", "riotIdTagline": "KR1" }
+                ]
+            }),
+            Region::Kr,
+            &catalog,
+        );
+        assert_eq!(live.queue, QueueType::RankedSolo);
+        assert_eq!(live.game_length_secs, 84);
+        assert_eq!(live.team_order.len(), 1);
+        assert_eq!(live.team_order[0].riot_id.display(), "Faker#KR1");
+        assert_eq!(live.team_chaos[0].riot_id.game_name, "Chovy");
+    }
+
+    #[test]
+    fn parses_tft_match_as_placement() {
+        let summary = parse_tft_match(
+            &serde_json::json!({
+                "metadata": { "match_id": "KR_1" },
+                "info": {
+                    "queue_id": 1100,
+                    "game_datetime": 1_700_000_000_000i64,
+                    "game_length": 1810.4,
+                    "participants": [{
+                        "puuid": "tft",
+                        "placement": 3,
+                        "level": 8,
+                        "gold_left": 12,
+                        "players_eliminated": 2,
+                        "total_damage_to_players": 90
+                    }]
+                }
+            }),
+            "tft",
+            Region::Kr,
+        )
+        .unwrap();
+        assert_eq!(summary.game_id, GameId::Tft);
+        assert_eq!(summary.queue, QueueType::TftRanked);
+        assert!(summary.win);
+        assert_eq!(summary.champion_name, "#3");
+        assert_eq!(summary.kills, 2);
+        assert_eq!(summary.level, 8);
+        assert_eq!(summary.duration_secs, 1810);
+    }
+}

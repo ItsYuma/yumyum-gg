@@ -1,0 +1,452 @@
+//! Global hotkeys and Tab-hold sampling on a dedicated thread.
+//!
+//! `RegisterHotKey` covers the toggle chords. Tab is observed with
+//! `GetAsyncKeyState` so the game still receives the scoreboard key.
+//! The thread blocks in `MsgWaitForMultipleObjects` (no spin). It wakes every
+//! 35ms only while League is focused and hold-tab is enabled.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
+
+use yumyum_core::AppHotkey;
+
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{FALSE, GetLastError, POINT, WAIT_FAILED, WAIT_TIMEOUT},
+    System::Threading::{GetCurrentThreadId, INFINITE},
+    UI::{
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+            UnregisterHotKey, VK_TAB,
+        },
+        WindowsAndMessaging::{
+            MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+            PostThreadMessageW, QS_ALLINPUT, WM_HOTKEY, WM_NULL, WM_QUIT, WM_USER,
+        },
+    },
+};
+
+#[cfg(windows)]
+const HOTKEY_GOLD: i32 = 1;
+#[cfg(windows)]
+const HOTKEY_BUILD: i32 = 2;
+#[cfg(windows)]
+const HOTKEY_MAIN: i32 = 3;
+#[cfg(windows)]
+const TAB_POLL_MS: u32 = 16;
+
+struct ListenerState {
+    stop: AtomicBool,
+    thread_id: AtomicU32,
+}
+
+/// Stops the hotkey thread on [`stop`](HotkeyHandle::stop) or drop.
+///
+/// The handle is `Sync`, so [`notify`](HotkeyHandle::notify) can run from the
+/// thread that flips `is_league_focused` or `hold_enabled`.
+#[must_use = "dropping the handle unregisters hotkeys and joins the listener"]
+pub struct HotkeyHandle {
+    state: Arc<ListenerState>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl HotkeyHandle {
+    /// Wakes an idle listener so it re-reads the focus and hold flags.
+    ///
+    /// While tab sampling is off the thread waits with `INFINITE` (~0% CPU).
+    /// Call this after storing either flag. A registered hotkey also wakes it.
+    pub fn notify(&self) {
+        if self.state.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let tid = self.state.thread_id.load(Ordering::Acquire);
+        // Only the live listener may be poked. A quit thread id can be reused.
+        #[cfg(windows)]
+        if tid != 0 && !self.state.stop.load(Ordering::Acquire) {
+            unsafe {
+                PostThreadMessageW(tid, WM_NULL, 0, 0);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = tid;
+        if let Some(handle) = self.thread.lock().unwrap().as_ref() {
+            handle.thread().unpark();
+        }
+    }
+
+    /// Unregisters hotkeys, posts `WM_QUIT`, and joins the listener.
+    ///
+    /// Safe to call more than once. Do not call it from `on_hotkey`; that
+    /// callback runs on this thread.
+    pub fn stop(&self) {
+        self.state.stop.store(true, Ordering::Release);
+        if self.thread.lock().unwrap().is_none() {
+            return;
+        }
+        #[cfg(windows)]
+        self.signal_quit();
+        let handle = self.thread.lock().unwrap().take();
+        if let Some(handle) = handle {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+        self.state.thread_id.store(0, Ordering::Release);
+    }
+
+    #[cfg(windows)]
+    fn signal_quit(&self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let tid = self.state.thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                unsafe {
+                    PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                }
+                return;
+            }
+            let finished = self
+                .thread
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|handle| handle.is_finished());
+            if finished || Instant::now() >= deadline {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for HotkeyHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Registers `Ctrl+G`, `Ctrl+K`, and `Ctrl+Shift+Y`, and samples Tab while
+/// both `is_league_focused` and `hold_enabled` are true.
+///
+/// After storing either flag, call [`HotkeyHandle::notify`] so an idle listener
+/// (blocked with `INFINITE`) wakes and starts the 35ms Tab cadence.
+pub fn spawn_hotkey_listener(
+    is_league_focused: Arc<AtomicBool>,
+    hold_enabled: Arc<AtomicBool>,
+    on_hotkey: impl Fn(AppHotkey) + Send + 'static,
+) -> HotkeyHandle {
+    let state = Arc::new(ListenerState {
+        stop: AtomicBool::new(false),
+        thread_id: AtomicU32::new(0),
+    });
+    let state_thread = Arc::clone(&state);
+    let thread = thread::Builder::new()
+        .name("yumyum-hotkeys".to_owned())
+        .spawn(move || run_listener(state_thread, is_league_focused, hold_enabled, on_hotkey))
+        .expect("spawn hotkey listener");
+    HotkeyHandle {
+        state,
+        thread: Mutex::new(Some(thread)),
+    }
+}
+
+#[cfg(windows)]
+fn run_listener<F>(
+    state: Arc<ListenerState>,
+    is_league_focused: Arc<AtomicBool>,
+    hold_enabled: Arc<AtomicBool>,
+    on_hotkey: F,
+) where
+    F: Fn(AppHotkey) + Send + 'static,
+{
+    publish_thread_queue(&state);
+    if state.stop.load(Ordering::Acquire) {
+        return;
+    }
+    let _registered = RegisteredHotkeys::install();
+    if state.stop.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut tab_down = false;
+    loop {
+        if state.stop.load(Ordering::Acquire) {
+            break;
+        }
+        let sample_tab =
+            is_league_focused.load(Ordering::Relaxed) && hold_enabled.load(Ordering::Relaxed);
+        // Idle: block until a hotkey, notify, or WM_QUIT. No timer, no spin.
+        // Tab sampling: 35ms kernel timeout, and only while both flags are set.
+        let timeout = if sample_tab { TAB_POLL_MS } else { INFINITE };
+        let wake =
+            unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), FALSE, timeout, QS_ALLINPUT) };
+        if state.stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let mut quit = false;
+        let mut drained = false;
+        if wake != WAIT_TIMEOUT && wake != WAIT_FAILED {
+            let outcome = drain_messages(&on_hotkey);
+            quit = outcome.quit;
+            drained = outcome.drained;
+        }
+        if quit || state.stop.load(Ordering::Acquire) {
+            break;
+        }
+        // A wake mask with no queued message must not tight-loop.
+        if wake == WAIT_FAILED || (wake != WAIT_TIMEOUT && !drained) {
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        sample_tab_edge(&is_league_focused, &hold_enabled, &mut tab_down, &on_hotkey);
+    }
+}
+
+#[cfg(not(windows))]
+fn run_listener<F>(
+    state: Arc<ListenerState>,
+    _is_league_focused: Arc<AtomicBool>,
+    _hold_enabled: Arc<AtomicBool>,
+    _on_hotkey: F,
+) where
+    F: Fn(AppHotkey) + Send + 'static,
+{
+    while !state.stop.load(Ordering::Acquire) {
+        thread::park_timeout(Duration::from_millis(500));
+    }
+}
+
+#[cfg(windows)]
+fn publish_thread_queue(state: &ListenerState) {
+    unsafe {
+        // PeekMessage creates this thread's queue before any other thread posts.
+        let mut msg = empty_msg();
+        PeekMessageW(
+            &mut msg,
+            std::ptr::null_mut(),
+            WM_USER,
+            WM_USER,
+            PM_NOREMOVE,
+        );
+        state
+            .thread_id
+            .store(GetCurrentThreadId(), Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+struct Drain {
+    quit: bool,
+    drained: bool,
+}
+
+#[cfg(windows)]
+fn drain_messages(on_hotkey: &impl Fn(AppHotkey)) -> Drain {
+    let mut quit = false;
+    let mut drained = false;
+    loop {
+        let mut msg = empty_msg();
+        if unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } == 0 {
+            break;
+        }
+        drained = true;
+        match msg.message {
+            WM_QUIT => quit = true,
+            WM_HOTKEY => dispatch_hotkey(msg.wParam, on_hotkey),
+            _ => {}
+        }
+    }
+    Drain { quit, drained }
+}
+
+#[cfg(windows)]
+fn dispatch_hotkey(id: usize, on_hotkey: &impl Fn(AppHotkey)) {
+    let hotkey = match id as i32 {
+        HOTKEY_GOLD => AppHotkey::ToggleGoldDiff,
+        HOTKEY_BUILD => AppHotkey::ToggleBuildOverlay,
+        HOTKEY_MAIN => AppHotkey::ToggleMainWindow,
+        _ => return,
+    };
+    on_hotkey(hotkey);
+}
+
+#[cfg(windows)]
+fn sample_tab_edge(
+    is_league_focused: &AtomicBool,
+    hold_enabled: &AtomicBool,
+    tab_down: &mut bool,
+    on_hotkey: &impl Fn(AppHotkey),
+) {
+    let sample = is_league_focused.load(Ordering::Relaxed) && hold_enabled.load(Ordering::Relaxed);
+    if !sample {
+        if *tab_down {
+            *tab_down = false;
+            on_hotkey(AppHotkey::HoldTabUp);
+        }
+        return;
+    }
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_TAB)) } < 0;
+    if let Some(edge) = tab_transition(*tab_down, down) {
+        *tab_down = down;
+        on_hotkey(edge);
+    }
+}
+
+#[cfg(windows)]
+fn empty_msg() -> MSG {
+    MSG {
+        hwnd: std::ptr::null_mut(),
+        message: 0,
+        wParam: 0,
+        lParam: 0,
+        time: 0,
+        pt: POINT { x: 0, y: 0 },
+    }
+}
+
+#[cfg(windows)]
+struct RegisteredHotkeys;
+
+#[cfg(windows)]
+impl RegisteredHotkeys {
+    fn install() -> Self {
+        // MOD_NOREPEAT: holding the chord must not toggle every repeat.
+        // Tab is not registered; GetAsyncKeyState leaves it for the game.
+        register(
+            HOTKEY_GOLD,
+            MOD_CONTROL | MOD_NOREPEAT,
+            u32::from(b'G'),
+            "Ctrl+G",
+        );
+        register(
+            HOTKEY_BUILD,
+            MOD_CONTROL | MOD_NOREPEAT,
+            u32::from(b'K'),
+            "Ctrl+K",
+        );
+        register(
+            HOTKEY_MAIN,
+            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+            u32::from(b'Y'),
+            "Ctrl+Shift+Y",
+        );
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RegisteredHotkeys {
+    fn drop(&mut self) {
+        unsafe {
+            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_GOLD);
+            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_BUILD);
+            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_MAIN);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn register(id: i32, modifiers: u32, vk: u32, chord: &str) {
+    unsafe {
+        if RegisterHotKey(std::ptr::null_mut(), id, modifiers, vk) == 0 {
+            let error = GetLastError();
+            tracing::warn!(id, error, chord, "RegisterHotKey failed");
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn tab_transition(was_down: bool, is_down: bool) -> Option<AppHotkey> {
+    match (was_down, is_down) {
+        (false, true) => Some(AppHotkey::HoldTabDown),
+        (true, false) => Some(AppHotkey::HoldTabUp),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    use yumyum_core::AppHotkey;
+
+    use super::{spawn_hotkey_listener, tab_transition};
+
+    struct ThreadExit(Arc<AtomicBool>);
+
+    impl Drop for ThreadExit {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn hotkey_test_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn tab_transitions_are_edges_only() {
+        assert_eq!(tab_transition(false, false), None);
+        assert_eq!(tab_transition(true, true), None);
+        assert_eq!(tab_transition(false, true), Some(AppHotkey::HoldTabDown));
+        assert_eq!(tab_transition(true, false), Some(AppHotkey::HoldTabUp));
+    }
+
+    #[test]
+    fn hotkey_listener_samples_tab_poll_then_joins() {
+        let _lock = hotkey_test_lock();
+        let exited = Arc::new(AtomicBool::new(false));
+        let flag = ThreadExit(Arc::clone(&exited));
+        let focused = Arc::new(AtomicBool::new(true));
+        let hold = Arc::new(AtomicBool::new(true));
+        let handle =
+            spawn_hotkey_listener(Arc::clone(&focused), Arc::clone(&hold), move |_hotkey| {
+                let _hold_flag = &flag;
+            });
+
+        // Both flags start true, so the listener is on the 35ms tab cadence.
+        thread_sleep_ms(90);
+        focused.store(false, Ordering::Relaxed);
+        hold.store(false, Ordering::Relaxed);
+        handle.notify();
+
+        let started = Instant::now();
+        handle.stop();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            exited.load(Ordering::Acquire),
+            "hotkey thread still running after stop"
+        );
+        handle.stop();
+    }
+
+    #[test]
+    fn hotkey_listener_drop_during_startup_joins_the_thread() {
+        let _lock = hotkey_test_lock();
+        let exited = Arc::new(AtomicBool::new(false));
+        let flag = ThreadExit(Arc::clone(&exited));
+        let handle = spawn_hotkey_listener(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            move |_hotkey| {
+                let _hold_flag = &flag;
+            },
+        );
+        drop(handle);
+        assert!(
+            exited.load(Ordering::Acquire),
+            "hotkey thread leaked after drop"
+        );
+    }
+
+    fn thread_sleep_ms(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
