@@ -343,29 +343,17 @@ impl ProfileModel {
 fn theme_bar(active: ThemeId, cx: &mut Context<MainWindowView>) -> AnyElement {
     shadcn::card()
         .px(px(14.))
-        .py(px(10.))
+        .py(px(8.))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(12.))
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::foreground())
-                        .child(t("Theme")),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::muted_fg())
-                        .child(t("shadcn/ui semantic tokens · 5 palettes")),
-                ),
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .child(t("Appearance")),
         )
         .child(shadcn::theme_switcher("profile-theme", active, cx))
         .into_any_element()
@@ -377,7 +365,7 @@ fn empty_profile(model: &ProfileModel, cx: &mut Context<MainWindowView>) -> AnyE
             shadcn::card_header()
                 .child(shadcn::card_title("Summoner Profile"))
                 .child(shadcn::card_description(
-                    "Click Profile to open the connected League client. Click a player in Live Game to open that summoner's dashboard. Search Name#TAG for anyone else.",
+                    "Open the summoner connected to the League client, or search any Name#TAG.",
                 )),
         )
         .child(
@@ -409,7 +397,7 @@ fn empty_profile(model: &ProfileModel, cx: &mut Context<MainWindowView>) -> AnyE
                         .child(shadcn::button(
                             "demo-profile",
                             "Load Demo Profile",
-                            ButtonVariant::Outline,
+                            ButtonVariant::Secondary,
                             cx.listener(|this, _, _, cx| {
                                 this.state
                                     .update(cx, |state, cx| state.load_sample_profile(cx));
@@ -418,7 +406,7 @@ fn empty_profile(model: &ProfileModel, cx: &mut Context<MainWindowView>) -> AnyE
                         .child(shadcn::button(
                             "refresh-empty",
                             "Refresh",
-                            ButtonVariant::Outline,
+                            ButtonVariant::Ghost,
                             cx.listener(|this, _, _, cx| {
                                 this.state.update(cx, |state, cx| {
                                     state.set_tab(AppTab::Profile, cx);
@@ -768,7 +756,7 @@ fn hero(
                         div()
                             .px(px(6.))
                             .py(px(1.))
-                            .rounded(px(999.))
+                            .rounded(px(6.))
                             .bg(theme::primary())
                             .border_1()
                             .border_color(theme::card_bg())
@@ -1369,7 +1357,7 @@ fn pool_row(
         .rounded(px(8.))
         .border_1()
         .border_color(if selected {
-            theme::primary()
+            theme::with_alpha(0xFFFFFF, 0.28)
         } else {
             theme::with_alpha(palette.border, 0.0)
         })
@@ -2100,7 +2088,7 @@ fn match_card(
                     .left(px(-2.))
                     .px(px(5.))
                     .py(px(1.))
-                    .rounded(px(999.))
+                    .rounded(px(6.))
                     .bg(theme::card_bg())
                     .border_1()
                     .border_color(theme::border())
@@ -2202,7 +2190,7 @@ fn match_card(
                 div()
                     .px(px(6.))
                     .py(px(1.))
-                    .rounded(px(999.))
+                    .rounded(px(6.))
                     .bg(theme::with_alpha(p.warning, 0.18))
                     .border_1()
                     .border_color(theme::with_alpha(p.warning, 0.45))
@@ -2947,13 +2935,55 @@ fn scoreboard_team_table(
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::muted_fg())
                     .child(div().w(px(164.)).flex_shrink_0().child(t("Player")))
-                    .child(div().w(px(44.)).flex_shrink_0().text_center().child(t("Carry")))
-                    .child(div().w(px(104.)).flex_shrink_0().text_center().child(t("KDA")))
-                    .child(div().w(px(76.)).flex_shrink_0().text_center().child(t("Damage")))
-                    .child(div().w(px(44.)).flex_shrink_0().text_center().child(t("Gold")))
-                    .child(div().w(px(46.)).flex_shrink_0().text_center().child(t("CS")))
-                    .child(div().w(px(40.)).flex_shrink_0().text_center().child(t("Wards")))
-                    .child(div().w(px(82.)).flex_shrink_0().text_center().child(t("Items"))),
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .flex_shrink_0()
+                            .text_center()
+                            .child(t("Carry")),
+                    )
+                    .child(
+                        div()
+                            .w(px(104.))
+                            .flex_shrink_0()
+                            .text_center()
+                            .child(t("KDA")),
+                    )
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .flex_shrink_0()
+                            .text_center()
+                            .child(t("Damage")),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .flex_shrink_0()
+                            .text_center()
+                            .child(t("Gold")),
+                    )
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .flex_shrink_0()
+                            .text_center()
+                            .child(t("CS")),
+                    )
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .flex_shrink_0()
+                            .text_center()
+                            .child(t("Wards")),
+                    )
+                    .child(
+                        div()
+                            .w(px(82.))
+                            .flex_shrink_0()
+                            .text_center()
+                            .child(t("Items")),
+                    ),
             )
         })
         .children(players.iter().enumerate().map(|(i, pl)| {
@@ -3142,7 +3172,7 @@ fn scoreboard_player_row(
                             .bottom(px(-2.))
                             .left(px(-2.))
                             .px(px(3.))
-                            .rounded(px(999.))
+                            .rounded(px(6.))
                             .bg(theme::card_bg())
                             .border_1()
                             .border_color(theme::border())
@@ -3608,16 +3638,10 @@ fn expanded_graphs_tab(
         .flex_col()
         .gap(px(12.))
         .when_some(detail.average_tier.clone(), |col, tier_label| {
-            col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(shadcn::badge(
-                        format!("Avg Tier: {tier_label}"),
-                        BadgeVariant::Outline,
-                    )),
-            )
+            col.child(div().flex().items_center().gap(px(6.)).child(shadcn::badge(
+                format!("Avg Tier: {tier_label}"),
+                BadgeVariant::Outline,
+            )))
         })
         .when(op_points.len() >= 2, |col| {
             let final_score = op_points.last().map(|pt| pt.0).unwrap_or(0.0);
@@ -3673,43 +3697,28 @@ fn expanded_graphs_tab(
                 .flex()
                 .flex_wrap()
                 .gap(px(14.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(200.))
-                        .child(charts::stat_bar_row(
-                            "Team Kills (Blue vs Red)",
-                            format!("{} vs {}", detail.team_blue.kills, detail.team_red.kills),
-                            detail.team_blue.kills as f32 / total_kills,
-                            theme::blue_order(),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(200.))
-                        .child(charts::stat_bar_row(
-                            "Team Gold (Blue vs Red)",
-                            format!(
-                                "{} vs {}",
-                                format_gold(detail.team_blue.gold),
-                                format_gold(detail.team_red.gold)
-                            ),
-                            detail.team_blue.gold as f32 / total_gold,
-                            theme::amber_warn(),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(200.))
-                        .child(charts::stat_bar_row(
-                            "Team Damage (Blue vs Red)",
-                            format!("{} vs {}", format_gold(blue_dmg), format_gold(red_dmg)),
-                            blue_dmg as f32 / total_dmg,
-                            theme::red_chaos(),
-                        )),
-                ),
+                .child(div().flex_1().min_w(px(200.)).child(charts::stat_bar_row(
+                    "Team Kills (Blue vs Red)",
+                    format!("{} vs {}", detail.team_blue.kills, detail.team_red.kills),
+                    detail.team_blue.kills as f32 / total_kills,
+                    theme::blue_order(),
+                )))
+                .child(div().flex_1().min_w(px(200.)).child(charts::stat_bar_row(
+                    "Team Gold (Blue vs Red)",
+                    format!(
+                        "{} vs {}",
+                        format_gold(detail.team_blue.gold),
+                        format_gold(detail.team_red.gold)
+                    ),
+                    detail.team_blue.gold as f32 / total_gold,
+                    theme::amber_warn(),
+                )))
+                .child(div().flex_1().min_w(px(200.)).child(charts::stat_bar_row(
+                    "Team Damage (Blue vs Red)",
+                    format!("{} vs {}", format_gold(blue_dmg), format_gold(red_dmg)),
+                    blue_dmg as f32 / total_dmg,
+                    theme::red_chaos(),
+                ))),
         )
         .child(expanded_quick_stats(summary, model))
         .into_any_element()
@@ -3847,7 +3856,7 @@ fn framed_icon(
     path: Option<PathBuf>,
     size: f32,
     radius: f32,
-    border_col: Rgba,
+    _border_col: Rgba,
     bg_col: Rgba,
     fallback: impl IntoElement,
 ) -> AnyElement {
@@ -3857,7 +3866,7 @@ fn framed_icon(
         .rounded(px(radius))
         .overflow_hidden()
         .border_1()
-        .border_color(border_col)
+        .border_color(theme::with_alpha(0xFFFFFF, 0.10))
         .bg(bg_col)
         .flex_shrink_0()
         .flex()

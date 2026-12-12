@@ -225,7 +225,7 @@ fn champ_select_banner(model: &BuildModel) -> AnyElement {
     match &model.banner {
         Some(text) => card()
             .bg(theme::elevated())
-            .border_color(theme::gold_accent())
+            .border_color(theme::border())
             .child(section_label("CHAMP SELECT"))
             .child(t(text.clone()))
             .into_any_element(),
@@ -428,7 +428,7 @@ fn build_detail(
             Some(text) if detail.affordable => div()
                 .px(px(10.))
                 .py(px(4.))
-                .rounded(px(999.))
+                .rounded(px(6.))
                 .bg(theme::green_win())
                 .text_color(theme::canvas())
                 .text_sm()

@@ -81,7 +81,7 @@ fn header(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement {
             } else {
                 "Fetch Live Scouting"
             },
-            false,
+            true,
             cx.listener(|this, _, _, cx| {
                 this.state
                     .update(cx, |state, cx| state.fetch_live_scouting(cx));
@@ -148,7 +148,7 @@ fn gold_panel(
                 })
                 .border_1()
                 .border_color(if local {
-                    theme::gold_accent()
+                    theme::with_alpha(0xFFFFFF, 0.28)
                 } else {
                     theme::border()
                 })

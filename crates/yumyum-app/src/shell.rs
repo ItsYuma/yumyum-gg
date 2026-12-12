@@ -530,7 +530,8 @@ fn main_window_options(cx: &App) -> WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("YumYum.gg".into()),
-            ..gpui::TitlebarOptions::default()
+            appears_transparent: true,
+            traffic_light_position: None,
         }),
         focus: true,
         show: true,

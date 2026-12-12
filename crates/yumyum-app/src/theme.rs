@@ -1,7 +1,11 @@
-//! shadcn/ui semantic color token system with 5 switchable dark themes.
+//! shadcn/ui semantic color tokens with five material themes.
 //!
-//! Includes Neon Pink (default), Emerald Green, Obsidian Gold, Hextech Blue, and Crimson Ember.
-//! KDA and win-rate colors keep U.GG's readability bands alongside shadcn semantic status tokens.
+//! Graphite (default) is a neutral architectural dark. Atelier is warm espresso
+//! and terracotta. Nordic is foggy slate and glacier blue. Matcha is deep moss
+//! and sage. Paper is a warm alabaster light theme. Chroma stays in the primary
+//! accent, status colors, and focus ring. KDA and win-rate colors keep U.GG's
+//! readability bands. Order and Chaos inks darken on Paper so they stay legible
+//! on light surfaces.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -14,6 +18,10 @@ static PROFILE_LOSS_COLOR: AtomicU8 = AtomicU8::new(0);
 
 pub const BLUE_ORDER: u32 = 0x4C9DFF;
 pub const RED_CHAOS: u32 = 0xFF5D6C;
+/// Same azure as [`BLUE_ORDER`], darkened so it clears body text on Paper.
+const BLUE_ORDER_INK: u32 = 0x29568C;
+/// Same coral as [`RED_CHAOS`], darkened so it clears body text on Paper.
+const RED_CHAOS_INK: u32 = 0x993740;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
@@ -42,115 +50,115 @@ pub struct ThemePalette {
 impl ThemePalette {
     pub const fn for_theme(id: ThemeId) -> Self {
         match id {
-            ThemeId::NeonPink => Self {
+            ThemeId::Graphite => Self {
                 id,
-                background: 0x0A070D,
-                foreground: 0xFAF5FF,
-                card: 0x130D1A,
-                card_foreground: 0xFAF5FF,
-                secondary: 0x1D1426,
-                secondary_foreground: 0xF3E8FF,
-                muted: 0x1A1224,
-                muted_foreground: 0xA98EC2,
-                accent: 0x2A1838,
-                accent_foreground: 0xFAF5FF,
-                primary: 0xFF2E93,
-                primary_foreground: 0xFFFFFF,
-                destructive: 0xFF4D6D,
-                destructive_foreground: 0xFFFFFF,
-                positive: 0x34D399,
-                warning: 0xFBBF24,
-                border: 0x342147,
-                input: 0x2A1B3A,
-                ring: 0xFF2E93,
-            },
-            ThemeId::Emerald => Self {
-                id,
-                background: 0x060D0A,
-                foreground: 0xECFDF5,
-                card: 0x0B1611,
-                card_foreground: 0xECFDF5,
-                secondary: 0x12241C,
-                secondary_foreground: 0xD1FAE5,
-                muted: 0x102019,
-                muted_foreground: 0x81A896,
-                accent: 0x163024,
-                accent_foreground: 0xECFDF5,
-                primary: 0x10B981,
-                primary_foreground: 0x04120C,
-                destructive: 0xF87171,
-                destructive_foreground: 0xFFFFFF,
-                positive: 0x34D399,
-                warning: 0xFBBF24,
-                border: 0x1E3D2F,
-                input: 0x183226,
-                ring: 0x34D399,
-            },
-            ThemeId::ObsidianGold => Self {
-                id,
-                background: 0x09090B,
-                foreground: 0xFAFAFA,
-                card: 0x111114,
-                card_foreground: 0xFAFAFA,
-                secondary: 0x1B1B20,
-                secondary_foreground: 0xF4F4F5,
-                muted: 0x18181B,
-                muted_foreground: 0xA1A1AA,
-                accent: 0x242429,
-                accent_foreground: 0xFAFAFA,
-                primary: 0xE8B84A,
+                background: 0x0C0C0E,
+                foreground: 0xF4F4F5,
+                card: 0x131316,
+                card_foreground: 0xF4F4F5,
+                secondary: 0x1B1B1F,
+                secondary_foreground: 0xE4E4E7,
+                muted: 0x161619,
+                muted_foreground: 0x8E8E98,
+                accent: 0x232329,
+                accent_foreground: 0xF4F4F5,
+                primary: 0xFAFAFA,
                 primary_foreground: 0x09090B,
-                destructive: 0xEF4444,
-                destructive_foreground: 0xFFFFFF,
-                positive: 0x3DDC97,
-                warning: 0xF5A524,
-                border: 0x27272A,
-                input: 0x27272A,
-                ring: 0xE8B84A,
-            },
-            ThemeId::HextechBlue => Self {
-                id,
-                background: 0x070B14,
-                foreground: 0xF0F7FF,
-                card: 0x0E1525,
-                card_foreground: 0xF0F7FF,
-                secondary: 0x162138,
-                secondary_foreground: 0xE0F2FE,
-                muted: 0x131D31,
-                muted_foreground: 0x8DA4C9,
-                accent: 0x1C2B4A,
-                accent_foreground: 0xF0F7FF,
-                primary: 0x3B82F6,
-                primary_foreground: 0xFFFFFF,
-                destructive: 0xF43F5E,
-                destructive_foreground: 0xFFFFFF,
+                destructive: 0xE5484D,
+                destructive_foreground: 0x09090B,
                 positive: 0x34D399,
-                warning: 0xFBBF24,
-                border: 0x243659,
-                input: 0x1D2D4D,
-                ring: 0x38BDF8,
+                warning: 0xEAB308,
+                border: 0x26262C,
+                input: 0x26262C,
+                ring: 0xA1A1AA,
             },
-            ThemeId::CrimsonEmber => Self {
+            ThemeId::Atelier => Self {
                 id,
-                background: 0x0D0809,
-                foreground: 0xFFF1F2,
-                card: 0x170E10,
-                card_foreground: 0xFFF1F2,
-                secondary: 0x251619,
-                secondary_foreground: 0xFFE4E6,
-                muted: 0x201316,
-                muted_foreground: 0xBA8E96,
-                accent: 0x331B20,
-                accent_foreground: 0xFFF1F2,
-                primary: 0xF43F5E,
-                primary_foreground: 0xFFFFFF,
-                destructive: 0xFF4655,
+                background: 0x131110,
+                foreground: 0xF5F1EB,
+                card: 0x1A1715,
+                card_foreground: 0xF5F1EB,
+                secondary: 0x231F1C,
+                secondary_foreground: 0xE6DDD2,
+                muted: 0x1E1A18,
+                muted_foreground: 0x9C9288,
+                accent: 0x2D2723,
+                accent_foreground: 0xF5F1EB,
+                primary: 0xD97742,
+                primary_foreground: 0x140E0A,
+                destructive: 0xDC5A5A,
+                destructive_foreground: 0x140E0A,
+                positive: 0x52B788,
+                warning: 0xE0A458,
+                border: 0x302A25,
+                input: 0x302A25,
+                ring: 0xD97742,
+            },
+            ThemeId::Nordic => Self {
+                id,
+                background: 0x0E1217,
+                foreground: 0xECF1F7,
+                card: 0x141A21,
+                card_foreground: 0xECF1F7,
+                secondary: 0x1C242E,
+                secondary_foreground: 0xD5DEE9,
+                muted: 0x171E27,
+                muted_foreground: 0x8998AB,
+                accent: 0x232E3B,
+                accent_foreground: 0xECF1F7,
+                primary: 0x6CB2EB,
+                primary_foreground: 0x0A131C,
+                destructive: 0xE06C75,
+                destructive_foreground: 0x0A131C,
+                positive: 0x4EC99B,
+                warning: 0xE5B567,
+                border: 0x25303D,
+                input: 0x25303D,
+                ring: 0x6CB2EB,
+            },
+            ThemeId::Matcha => Self {
+                id,
+                background: 0x0D110F,
+                foreground: 0xEEF3EF,
+                card: 0x131916,
+                card_foreground: 0xEEF3EF,
+                secondary: 0x1B231F,
+                secondary_foreground: 0xD7E3DB,
+                muted: 0x161D19,
+                muted_foreground: 0x8A9B90,
+                accent: 0x232D28,
+                accent_foreground: 0xEEF3EF,
+                primary: 0x7FB08C,
+                primary_foreground: 0x0A120D,
+                destructive: 0xDF6368,
+                destructive_foreground: 0x0A120D,
+                positive: 0x57C48B,
+                warning: 0xDFB15B,
+                border: 0x25312A,
+                input: 0x25312A,
+                ring: 0x7FB08C,
+            },
+            ThemeId::Paper => Self {
+                id,
+                background: 0xF4F3EF,
+                foreground: 0x18181B,
+                card: 0xFFFFFF,
+                card_foreground: 0x18181B,
+                secondary: 0xEBE9E3,
+                secondary_foreground: 0x27272A,
+                muted: 0xEFECE6,
+                muted_foreground: 0x68665E,
+                accent: 0xE2DFD7,
+                accent_foreground: 0x18181B,
+                primary: 0x18181B,
+                primary_foreground: 0xFAFAFA,
+                destructive: 0xDC2626,
                 destructive_foreground: 0xFFFFFF,
-                positive: 0x34D399,
-                warning: 0xF59E0B,
-                border: 0x42232A,
-                input: 0x351B21,
-                ring: 0xFB7185,
+                positive: 0x15803D,
+                warning: 0xB45309,
+                border: 0xDDDAD2,
+                input: 0xD4D0C7,
+                ring: 0x52525B,
             },
         }
     }
@@ -272,7 +280,6 @@ pub fn input_border() -> Rgba {
     rgb(palette().input)
 }
 
-#[allow(dead_code)]
 pub fn ring() -> Rgba {
     rgb(palette().ring)
 }
@@ -300,6 +307,36 @@ pub fn border() -> Rgba {
     rgb(palette().border)
 }
 
+fn light_surface(id: ThemeId) -> bool {
+    matches!(id, ThemeId::Paper)
+}
+
+/// Quiet hairline for separators. Paper uses black at 8%; dark themes use white at 8%.
+pub fn border_subtle() -> Rgba {
+    border_subtle_for(active_theme())
+}
+
+fn border_subtle_for(id: ThemeId) -> Rgba {
+    if light_surface(id) {
+        with_alpha(0x000000, 0.08)
+    } else {
+        with_alpha(0xFFFFFF, 0.08)
+    }
+}
+
+/// Neutral 1px edge for avatars and images. Paper uses black at 10%; dark themes use white at 12%.
+pub fn image_outline() -> Rgba {
+    image_outline_for(active_theme())
+}
+
+fn image_outline_for(id: ThemeId) -> Rgba {
+    if light_surface(id) {
+        with_alpha(0x000000, 0.10)
+    } else {
+        with_alpha(0xFFFFFF, 0.12)
+    }
+}
+
 pub fn text_primary() -> Rgba {
     foreground()
 }
@@ -308,12 +345,36 @@ pub fn text_muted() -> Rgba {
     muted_fg()
 }
 
+pub fn blue_order_hex() -> u32 {
+    blue_order_hex_for(active_theme())
+}
+
+fn blue_order_hex_for(id: ThemeId) -> u32 {
+    if light_surface(id) {
+        BLUE_ORDER_INK
+    } else {
+        BLUE_ORDER
+    }
+}
+
+pub fn red_chaos_hex() -> u32 {
+    red_chaos_hex_for(active_theme())
+}
+
+fn red_chaos_hex_for(id: ThemeId) -> u32 {
+    if light_surface(id) {
+        RED_CHAOS_INK
+    } else {
+        RED_CHAOS
+    }
+}
+
 pub fn blue_order() -> Rgba {
-    rgb(BLUE_ORDER)
+    rgb(blue_order_hex())
 }
 
 pub fn red_chaos() -> Rgba {
-    rgb(RED_CHAOS)
+    rgb(red_chaos_hex())
 }
 
 pub fn gold_accent() -> Rgba {
@@ -397,14 +458,86 @@ mod tests {
     fn all_five_themes_have_distinct_palettes() {
         let palettes: Vec<ThemePalette> = ThemeId::ALL.iter().copied().map(palette_for).collect();
         assert_eq!(palettes.len(), 5);
-        assert_eq!(palette_for(ThemeId::NeonPink).primary, 0xFF2E93);
-        assert_eq!(palette_for(ThemeId::Emerald).primary, 0x10B981);
+        assert_eq!(palette_for(ThemeId::Graphite).primary, 0xFAFAFA);
+        assert_eq!(palette_for(ThemeId::Atelier).primary, 0xD97742);
+        assert_eq!(palette_for(ThemeId::Nordic).primary, 0x6CB2EB);
+        assert_eq!(palette_for(ThemeId::Matcha).primary, 0x7FB08C);
+        assert_eq!(palette_for(ThemeId::Paper).primary, 0x18181B);
+        assert_eq!(palette_for(ThemeId::Paper).background, 0xF4F3EF);
+        assert!(palette_for(ThemeId::Paper).background > 0xC0C0C0);
         for (i, left) in palettes.iter().enumerate() {
             assert_ne!(left.background, left.primary);
+            assert_ne!(left.background, left.card);
             assert_ne!(left.card, left.foreground);
+            assert_ne!(left.border, left.primary);
+            assert_ne!(left.border, left.background);
+            let light = light_surface(left.id);
+            assert_eq!(light, left.id == ThemeId::Paper);
+            assert_eq!(border_subtle_for(left.id).a, 0.08);
+            assert_eq!(image_outline_for(left.id).a, if light { 0.10 } else { 0.12 });
+            let hairline = if light { 0.0 } else { 1.0 };
+            assert_eq!(border_subtle_for(left.id).r, hairline);
+            assert_eq!(image_outline_for(left.id).r, hairline);
             for right in palettes.iter().skip(i + 1) {
                 assert_ne!(left.primary, right.primary);
+                assert_ne!(left.background, right.background);
+                assert_ne!(left.card, right.card);
             }
         }
+    }
+
+    #[test]
+    fn team_colors_stay_readable_on_dark_and_paper() {
+        for id in ThemeId::ALL {
+            let palette = palette_for(*id);
+            for ink in [blue_order_hex_for(*id), red_chaos_hex_for(*id)] {
+                assert!(
+                    contrast(ink, palette.background) >= 4.5,
+                    "{id:?} team ink {ink:#08X} on background is below 4.5:1"
+                );
+                assert!(
+                    contrast(ink, palette.card) >= 4.5,
+                    "{id:?} team ink {ink:#08X} on card is below 4.5:1"
+                );
+            }
+            assert!(
+                contrast(palette.primary_foreground, palette.primary) >= 4.5,
+                "{id:?} primary label is below 4.5:1"
+            );
+            assert!(
+                contrast(palette.foreground, palette.background) >= 4.5,
+                "{id:?} body text is below 4.5:1"
+            );
+            assert!(
+                contrast(palette.muted_foreground, palette.background) >= 4.5,
+                "{id:?} muted text is below 4.5:1"
+            );
+        }
+        assert_eq!(blue_order_hex_for(ThemeId::Graphite), BLUE_ORDER);
+        assert_eq!(red_chaos_hex_for(ThemeId::Atelier), RED_CHAOS);
+        assert_eq!(blue_order_hex_for(ThemeId::Paper), BLUE_ORDER_INK);
+        assert_eq!(red_chaos_hex_for(ThemeId::Paper), RED_CHAOS_INK);
+        assert_ne!(BLUE_ORDER_INK, BLUE_ORDER);
+        assert_ne!(RED_CHAOS_INK, RED_CHAOS);
+    }
+
+    fn contrast(a: u32, b: u32) -> f32 {
+        fn channel(c: f32) -> f32 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(hex: u32) -> f32 {
+            let r = channel(((hex >> 16) & 0xFF) as f32 / 255.0);
+            let g = channel(((hex >> 8) & 0xFF) as f32 / 255.0);
+            let b = channel((hex & 0xFF) as f32 / 255.0);
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        let l1 = luminance(a);
+        let l2 = luminance(b);
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
     }
 }

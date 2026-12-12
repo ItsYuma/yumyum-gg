@@ -1,5 +1,8 @@
+use std::sync::{Arc, OnceLock};
+
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, Render, Subscription, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, Image, ImageFormat, IntoElement, MouseButton, ObjectFit, Render,
+    Subscription, Window, WindowControlArea, div, img, prelude::*, px, rgb,
 };
 use yumyum_core::{GameId, GameflowPhase, TftDataProvider};
 use yumyum_providers::{ProfileRoute, StubTftProvider, route_profile};
@@ -13,7 +16,7 @@ use crate::ui::live_view::live_view;
 use crate::ui::profile_view::profile_view;
 use crate::ui::settings_view::settings_view;
 use crate::ui::text_input::TextInput;
-use crate::ui::widgets::{card, muted, pill_button, section_label, t};
+use crate::ui::widgets::{card, muted, section_label, t};
 use crate::update;
 
 pub struct MainWindowView {
@@ -159,7 +162,6 @@ impl Render for MainWindowView {
                 } else {
                     state.ddragon_patch.clone()
                 },
-                client_game: state.client_game.display_name().to_string(),
                 preview: state.preview_overlay_mode,
                 lp_delta: state.last_lp_delta,
                 loading: state.profile_loading,
@@ -183,7 +185,7 @@ impl Render for MainWindowView {
                     .bg(theme::canvas())
                     .text_color(theme::text_primary())
                     .font_family(".SystemUIFont")
-                    .child(top_bar(self, &snapshot, cx))
+                    .child(top_bar(self, &snapshot, window, cx))
                     .child(
                         div()
                             .flex()
@@ -210,7 +212,6 @@ struct TopSnapshot {
     connected: bool,
     phase: String,
     patch: String,
-    client_game: String,
     preview: bool,
     lp_delta: Option<i32>,
     loading: bool,
@@ -222,17 +223,51 @@ struct TopSnapshot {
 fn top_bar(
     view: &MainWindowView,
     snapshot: &TopSnapshot,
+    window: &Window,
     cx: &mut Context<MainWindowView>,
 ) -> impl IntoElement {
+    let maximized = window.is_maximized();
     div()
-        .h(px(64.))
-        .px(px(16.))
+        .h(px(48.))
+        .w_full()
+        .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(12.))
         .bg(theme::surface())
         .border_b_1()
         .border_color(theme::border())
+        .window_control_area(WindowControlArea::Drag)
+        .child(brand_cluster(snapshot, cx))
+        .child(search_cluster(view, snapshot, cx))
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .self_stretch()
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .child(utility_cluster(snapshot, cx))
+        .child(window_controls(maximized))
+}
+
+fn brand_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../../assets/yum-bao-icon.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
+fn brand_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(12.))
+        .pl(px(14.))
         .child(
             div()
                 .flex()
@@ -242,19 +277,47 @@ fn top_bar(
                     div()
                         .w(px(22.))
                         .h(px(22.))
-                        .rounded(px(6.))
-                        .bg(theme::gold_accent()),
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(brand_icon())
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
                 )
                 .child(
                     div()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child(t("YumYum.gg")),
+                        .flex()
+                        .items_baseline()
+                        .gap(px(0.))
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground())
+                                .child(t("YumYum")),
+                        )
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(theme::text_muted())
+                                .child(t(".gg")),
+                        ),
                 ),
         )
         .child(
             div()
+                .occlude()
                 .flex()
-                .gap(px(4.))
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(7.))
+                .bg(theme::canvas())
+                .border_1()
+                .border_color(theme::border())
                 .child(game_button(
                     "game-lol",
                     GameId::Lol,
@@ -270,84 +333,336 @@ fn top_bar(
                     cx,
                 )),
         )
+}
+
+fn search_cluster(
+    view: &MainWindowView,
+    snapshot: &TopSnapshot,
+    cx: &mut Context<MainWindowView>,
+) -> impl IntoElement {
+    div()
+        .occlude()
+        .flex_1()
+        .max_w(px(440.))
+        .min_w(px(0.))
+        .ml(px(12.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
         .child(
             div()
                 .flex_1()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(view.search_input.clone())
-                .child(pill_button(
-                    "cycle-region",
-                    snapshot.region.clone(),
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.state
-                            .update(cx, |state, cx| state.cycle_search_region(cx));
-                    }),
-                ))
-                .child(pill_button(
-                    "search-profile",
-                    if snapshot.loading {
-                        "Searching"
-                    } else {
-                        "Search"
-                    },
-                    true,
-                    cx.listener(|this, _, _, cx| {
-                        this.state.update(cx, |state, cx| {
-                            state.set_tab(AppTab::Profile, cx);
-                            state.search_profile(cx);
-                        });
-                    }),
-                )),
+                .min_w(px(0.))
+                .child(view.search_input.clone()),
         )
-        .child(pill_button(
-            "preview-overlays",
-            "Preview Overlays",
-            snapshot.preview,
-            cx.listener(|this, _, _, cx| {
-                this.state.update(cx, |state, cx| state.toggle_preview(cx));
-            }),
-        ))
+        .child(region_button(snapshot, cx))
+        .child(search_button(snapshot, cx))
+}
+
+fn region_button(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
+    div()
+        .id("cycle-region")
+        .h(px(32.))
+        .px(px(10.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .bg(theme::canvas())
+        .border_1()
+        .border_color(theme::border())
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme::text_primary())
+        .hover(|style| style.bg(theme::elevated()))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.state
+                .update(cx, |state, cx| state.cycle_search_region(cx));
+        }))
+        .child(t(snapshot.region.clone()))
+}
+
+fn search_button(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
+    div()
+        .id("search-profile")
+        .h(px(32.))
+        .px(px(14.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .bg(theme::primary())
+        .text_color(rgb(theme::palette().primary_foreground))
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .hover(|style| style.bg(theme::with_alpha(theme::palette().primary, 0.88)))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.state.update(cx, |state, cx| {
+                state.set_tab(AppTab::Profile, cx);
+                state.search_profile(cx);
+            });
+        }))
+        .child(t(if snapshot.loading {
+            "Searching"
+        } else {
+            "Search"
+        }))
+}
+
+fn utility_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
+    let preview_label = if snapshot.preview {
+        "Preview"
+    } else {
+        "Overlays"
+    };
+    div()
+        .occlude()
+        .ml(px(12.))
+        .flex()
+        .items_center()
+        .min_w(px(0.))
+        .gap(px(8.))
+        .child(preview_button(snapshot, preview_label, cx))
         .child(lcu_pill(snapshot, cx))
+        .child(
+            div()
+                .w(px(1.))
+                .h(px(18.))
+                .mx(px(4.))
+                .flex_shrink_0()
+                .bg(theme::border()),
+        )
+}
+
+fn preview_button(
+    snapshot: &TopSnapshot,
+    label: &'static str,
+    cx: &mut Context<MainWindowView>,
+) -> impl IntoElement {
+    div()
+        .id("preview-overlays")
+        .h(px(28.))
+        .px(px(10.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(6.))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .border_1()
+        .border_color(theme::border())
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if snapshot.preview {
+            theme::text_primary()
+        } else {
+            theme::text_muted()
+        })
+        .hover(|style| {
+            style
+                .bg(theme::elevated())
+                .text_color(theme::text_primary())
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.state.update(cx, |state, cx| state.toggle_preview(cx));
+        }))
+        .child(
+            div()
+                .w(px(6.))
+                .h(px(6.))
+                .rounded(px(999.))
+                .flex_shrink_0()
+                .bg(if snapshot.preview {
+                    theme::primary()
+                } else {
+                    theme::text_muted()
+                }),
+        )
+        .child(t(label))
 }
 
 fn lcu_pill(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
     let status = if snapshot.connected {
-        format!(
-            "LCU: Connected · {} · {} · {}",
-            snapshot.phase, snapshot.client_game, snapshot.patch
-        )
+        format!("Connected · {}", snapshot.phase)
     } else {
-        format!("LCU: Waiting · {}", snapshot.patch)
+        "Waiting".to_string()
     };
-    let lp = snapshot
-        .lp_delta
-        .map(|delta| format!("  LP {delta:+}"))
-        .unwrap_or_default();
+    let dot = if snapshot.connected {
+        theme::green_win()
+    } else {
+        theme::amber_warn()
+    };
     div()
         .id("lcu-open-profile")
-        .px(px(10.))
         .h(px(28.))
+        .px(px(10.))
+        .min_w(px(0.))
         .flex()
         .items_center()
-        .rounded(px(999.))
+        .gap(px(6.))
+        .overflow_hidden()
+        .rounded(px(6.))
         .cursor(gpui::CursorStyle::PointingHand)
-        .bg(theme::elevated())
+        .bg(theme::canvas())
         .border_1()
-        .border_color(if snapshot.connected {
-            theme::green_win()
-        } else {
-            theme::border()
-        })
-        .hover(|style| style.bg(theme::canvas()))
+        .border_color(theme::border())
+        .hover(|style| style.bg(theme::elevated()))
         .on_click(cx.listener(|this, _, _, cx| {
             this.state
                 .update(cx, |state, cx| state.open_client_profile(cx));
         }))
-        .text_xs()
-        .child(t(format!("{status}{lp}")))
+        .child(
+            div()
+                .w(px(6.))
+                .h(px(6.))
+                .rounded(px(999.))
+                .flex_shrink_0()
+                .bg(dot),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(theme::text_primary())
+                .child(t(status)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(t(snapshot.patch.clone())),
+        )
+        .when_some(snapshot.lp_delta, |row, delta| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme::signed_delta_color(delta))
+                    .child(t(format!("{delta:+} LP"))),
+            )
+        })
+}
+
+fn window_controls(maximized: bool) -> impl IntoElement {
+    div()
+        .h_full()
+        .self_stretch()
+        .flex()
+        .flex_shrink_0()
+        .items_stretch()
+        .child(caption_button(
+            "win-min",
+            WindowControlArea::Min,
+            false,
+            |window, _| window.minimize_window(),
+            div().w(px(10.)).h(px(1.)).bg(theme::text_primary()),
+        ))
+        .child(caption_button(
+            "win-max",
+            WindowControlArea::Max,
+            false,
+            |window, _| window.zoom_window(),
+            if maximized {
+                restore_glyph()
+            } else {
+                div()
+                    .w(px(10.))
+                    .h(px(10.))
+                    .rounded(px(1.))
+                    .border_1()
+                    .border_color(theme::text_primary())
+                    .into_any_element()
+            },
+        ))
+        .child(caption_button(
+            "win-close",
+            WindowControlArea::Close,
+            true,
+            |window, cx| {
+                window.remove_window();
+                cx.quit();
+            },
+            div()
+                .text_size(px(11.))
+                .line_height(px(12.))
+                .child(t("✕"))
+                .into_any_element(),
+        ))
+}
+
+fn caption_button(
+    id: &'static str,
+    area: WindowControlArea,
+    close: bool,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+    glyph: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .occlude()
+        .w(px(44.))
+        .h_full()
+        .self_stretch()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .window_control_area(area)
+        .text_color(theme::text_primary())
+        .hover(move |style| {
+            if close {
+                style.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF))
+            } else {
+                style.bg(theme::elevated())
+            }
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(glyph)
+}
+
+fn restore_glyph() -> AnyElement {
+    div()
+        .relative()
+        .w(px(10.))
+        .h(px(10.))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .right(px(0.))
+                .w(px(8.))
+                .h(px(8.))
+                .rounded(px(1.))
+                .border_1()
+                .border_color(theme::text_primary()),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .bottom(px(0.))
+                .w(px(8.))
+                .h(px(8.))
+                .rounded(px(1.))
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::text_primary()),
+        )
+        .into_any_element()
 }
 
 fn game_button(
@@ -357,38 +672,93 @@ fn game_button(
     current: GameId,
     cx: &mut Context<MainWindowView>,
 ) -> impl IntoElement {
-    pill_button(
-        id,
-        label,
-        game == current,
-        cx.listener(move |this, _, _, cx| {
+    let active = game == current;
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .text_xs()
+        .font_weight(if active {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
+        .text_color(if active {
+            theme::text_primary()
+        } else {
+            theme::text_muted()
+        })
+        .when(active, |segment| segment.bg(theme::elevated()))
+        .when(!active, |segment| {
+            segment.hover(|style| {
+                style
+                    .bg(theme::elevated())
+                    .text_color(theme::text_primary())
+            })
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |state, cx| state.set_game(game, cx));
-        }),
-    )
+        }))
+        .child(t(label))
 }
 
 fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
     let mut recent = Vec::new();
     for (index, riot) in snapshot.recent.iter().enumerate() {
         let riot = riot.clone();
-        let label = riot.display();
-        recent.push(div().w_full().overflow_hidden().child(pill_button(
-            ("recent-search", index),
-            label,
-            false,
-            cx.listener(move |this, _, _, cx| {
-                let riot = riot.clone();
-                this.state
-                    .update(cx, |state, cx| state.open_recent(riot, cx));
-            }),
-        )));
+        let name = riot.game_name.clone();
+        let tag = format!("#{}", riot.tag_line);
+        recent.push(
+            div()
+                .id(("recent-search", index))
+                .w_full()
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_start()
+                .gap(px(4.))
+                .overflow_hidden()
+                .cursor(gpui::CursorStyle::PointingHand)
+                .hover(|style| style.bg(theme::elevated()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let riot = riot.clone();
+                    this.state
+                        .update(cx, |state, cx| state.open_recent(riot, cx));
+                }))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .child(t(name)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(t(tag)),
+                ),
+        );
     }
     div()
         .w(px(200.))
         .flex_shrink_0()
         .overflow_hidden()
         .h_full()
-        .p(px(12.))
+        .pt(px(10.))
+        .px(px(10.))
+        .pb(px(12.))
         .flex()
         .flex_col()
         .gap(px(6.))
@@ -437,11 +807,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         ))
         .child(nav_button(
             "nav-settings",
-            if snapshot.update_ready {
-                "Settings · New"
-            } else {
-                "Settings"
-            },
+            "Settings",
             AppTab::Settings,
             snapshot.tab,
             snapshot.update_ready,
@@ -450,8 +816,15 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             cx,
         ))
         .child(div().flex_1())
-        .child(section_label("RECENT"))
-        .children(recent)
+        .child(div().px(px(8.)).pt(px(6.)).child(section_label("RECENT")))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(recent),
+        )
         .when(snapshot.recent.is_empty(), |this| {
             this.child(muted("Searches land here."))
         })
@@ -470,22 +843,30 @@ fn nav_button(
     let active = tab == current;
     div()
         .id(id)
-        .h(px(36.))
+        .relative()
+        .w_full()
+        .h(px(34.))
         .px(px(10.))
         .flex()
         .items_center()
         .gap(px(8.))
-        .rounded(px(8.))
+        .rounded(px(6.))
         .cursor(gpui::CursorStyle::PointingHand)
-        .bg(if active {
-            theme::elevated()
-        } else {
-            theme::surface()
-        })
-        .text_color(if active || highlight {
-            theme::gold_accent()
-        } else {
+        .when(active, |row| row.bg(theme::elevated()))
+        .text_color(if active {
             theme::text_primary()
+        } else {
+            theme::text_muted()
+        })
+        .font_weight(if active {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .hover(|style| {
+            style
+                .bg(theme::elevated())
+                .text_color(theme::text_primary())
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |state, cx| {
@@ -496,6 +877,18 @@ fn nav_button(
                 }
             });
         }))
+        .when(active, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(9.))
+                    .w(px(2.5))
+                    .h(px(16.))
+                    .rounded(px(999.))
+                    .bg(theme::primary()),
+            )
+        })
         .when(live, |row| {
             row.child(
                 div()
@@ -506,7 +899,29 @@ fn nav_button(
                     .flex_shrink_0(),
             )
         })
-        .child(t(label))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(t(label)),
+        )
+        .when(highlight, |row| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(theme::with_alpha(theme::palette().primary, 0.16))
+                    .text_color(theme::primary())
+                    .text_size(px(10.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(t("New")),
+            )
+        })
 }
 
 fn body(

@@ -356,70 +356,64 @@ pub fn score_ring_badge(score: u32, is_win: bool) -> AnyElement {
                 ),
         )
         .child(
-            div()
-                .w(px(24.))
-                .h(px(24.))
-                .flex_shrink_0()
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            let w = f32::from(bounds.size.width);
-                            let h = f32::from(bounds.size.height);
-                            if w <= 2.0 || h <= 2.0 {
-                                return;
-                            }
-                            let cx = f32::from(bounds.origin.x) + w * 0.5;
-                            let cy = f32::from(bounds.origin.y) + h * 0.5;
-                            let stroke_w = 3.4;
-                            let radius = (w.min(h) * 0.5 - stroke_w * 0.5 - 0.5).max(2.0);
-                            let segs = 40usize;
+            div().w(px(24.)).h(px(24.)).flex_shrink_0().child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        if w <= 2.0 || h <= 2.0 {
+                            return;
+                        }
+                        let cx = f32::from(bounds.origin.x) + w * 0.5;
+                        let cy = f32::from(bounds.origin.y) + h * 0.5;
+                        let stroke_w = 3.4;
+                        let radius = (w.min(h) * 0.5 - stroke_w * 0.5 - 0.5).max(2.0);
+                        let segs = 40usize;
 
-                            let mut bg = PathBuilder::stroke(px(stroke_w));
-                            for i in 0..=segs {
-                                let angle = -PI * 0.5 + TAU * (i as f32 / segs as f32);
+                        let mut bg = PathBuilder::stroke(px(stroke_w));
+                        for i in 0..=segs {
+                            let angle = -PI * 0.5 + TAU * (i as f32 / segs as f32);
+                            let pt =
+                                point(px(cx + radius * angle.cos()), px(cy + radius * angle.sin()));
+                            if i == 0 {
+                                bg.move_to(pt);
+                            } else {
+                                bg.line_to(pt);
+                            }
+                        }
+                        bg.close();
+                        if let Ok(path) = bg.build() {
+                            window.paint_path(path, track_col);
+                        }
+
+                        if ratio > 0.01 {
+                            let arc_segs = ((segs as f32 * ratio).ceil() as usize).max(2);
+                            let mut fg = PathBuilder::stroke(px(stroke_w));
+                            for i in 0..=arc_segs {
+                                let frac = (i as f32 / arc_segs as f32) * ratio;
+                                let angle = -PI * 0.5 + TAU * frac;
                                 let pt = point(
                                     px(cx + radius * angle.cos()),
                                     px(cy + radius * angle.sin()),
                                 );
                                 if i == 0 {
-                                    bg.move_to(pt);
+                                    fg.move_to(pt);
                                 } else {
-                                    bg.line_to(pt);
+                                    fg.line_to(pt);
                                 }
                             }
-                            bg.close();
-                            if let Ok(path) = bg.build() {
-                                window.paint_path(path, track_col);
+                            if ratio >= 0.999 {
+                                fg.close();
                             }
-
-                            if ratio > 0.01 {
-                                let arc_segs = ((segs as f32 * ratio).ceil() as usize).max(2);
-                                let mut fg = PathBuilder::stroke(px(stroke_w));
-                                for i in 0..=arc_segs {
-                                    let frac = (i as f32 / arc_segs as f32) * ratio;
-                                    let angle = -PI * 0.5 + TAU * frac;
-                                    let pt = point(
-                                        px(cx + radius * angle.cos()),
-                                        px(cy + radius * angle.sin()),
-                                    );
-                                    if i == 0 {
-                                        fg.move_to(pt);
-                                    } else {
-                                        fg.line_to(pt);
-                                    }
-                                }
-                                if ratio >= 0.999 {
-                                    fg.close();
-                                }
-                                if let Ok(path) = fg.build() {
-                                    window.paint_path(path, ring_col);
-                                }
+                            if let Ok(path) = fg.build() {
+                                window.paint_path(path, ring_col);
                             }
-                        },
-                    )
-                    .size_full(),
-                ),
+                        }
+                    },
+                )
+                .size_full(),
+            ),
         )
         .into_any_element()
 }
@@ -801,10 +795,7 @@ pub fn compute_rank_progression(
         if !ranked_deltas.is_empty() {
             let mut running = curr_abs;
             let mut rev_pts = Vec::with_capacity(ranked_deltas.len() + 1);
-            let latest_epoch = ranked_deltas
-                .first()
-                .map(|(_, ts)| *ts)
-                .unwrap_or(0);
+            let latest_epoch = ranked_deltas.first().map(|(_, ts)| *ts).unwrap_or(0);
             rev_pts.push(RankLpPoint {
                 abs_lp: running as f32,
                 epoch_secs: latest_epoch,
@@ -919,11 +910,7 @@ pub fn rank_progression_chart(
                 .items_center()
                 .justify_center();
             if let Some(path) = icon_path {
-                slot = slot.child(
-                    img(path)
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                );
+                slot = slot.child(img(path).size_full().object_fit(ObjectFit::Contain));
             } else {
                 slot = slot
                     .rounded(px(999.))
@@ -958,122 +945,134 @@ pub fn rank_progression_chart(
                 .children(y_axis_icons),
         )
         .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .h(px(height))
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            let w = f32::from(bounds.size.width);
-                            let h = f32::from(bounds.size.height);
-                            if w <= 8.0 || h <= 8.0 {
-                                return;
+            div().flex_1().min_w(px(0.)).h(px(height)).child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        if w <= 8.0 || h <= 8.0 {
+                            return;
+                        }
+                        let ox = f32::from(bounds.origin.x);
+                        let oy = f32::from(bounds.origin.y);
+                        let pad_x = 4.0_f32;
+                        let inner_w = (w - pad_x * 2.0).max(4.0);
+                        let chart_inner_h = (h - pad_y * 2.0).max(10.0);
+                        let to_y = |lp: f32| -> f32 {
+                            let norm = ((lp - min_lp) / span).clamp(0.0, 1.0);
+                            oy + pad_y + chart_inner_h * (1.0 - norm)
+                        };
+
+                        // Horizontal dashed tier guide lines + subtle midpoint guides
+                        for (i, &boundary) in tier_boundaries.iter().enumerate() {
+                            let y = to_y(boundary);
+                            paint_dashed_hline(
+                                window,
+                                ox + pad_x,
+                                ox + w - pad_x,
+                                y,
+                                5.0,
+                                5.0,
+                                dash_color,
+                            );
+                            if i + 1 < tier_boundaries.len() {
+                                let mid_y = to_y((boundary + tier_boundaries[i + 1]) * 0.5);
+                                paint_dashed_hline(
+                                    window,
+                                    ox + pad_x,
+                                    ox + w - pad_x,
+                                    mid_y,
+                                    2.0,
+                                    6.0,
+                                    mid_dash_color,
+                                );
                             }
-                            let ox = f32::from(bounds.origin.x);
-                            let oy = f32::from(bounds.origin.y);
-                            let pad_x = 4.0_f32;
-                            let inner_w = (w - pad_x * 2.0).max(4.0);
-                            let chart_inner_h = (h - pad_y * 2.0).max(10.0);
-                            let to_y = |lp: f32| -> f32 {
-                                let norm = ((lp - min_lp) / span).clamp(0.0, 1.0);
-                                oy + pad_y + chart_inner_h * (1.0 - norm)
+                        }
+
+                        if points.is_empty() {
+                            return;
+                        }
+
+                        if points.len() == 1 {
+                            let cx = ox + pad_x + inner_w * 0.5;
+                            let cy = to_y(points[0].abs_lp);
+                            let col = abs_lp_stroke_color(points[0].abs_lp);
+                            paint_circle(window, cx, cy, 4.0, col);
+                            return;
+                        }
+
+                        // Map points to screen coordinates and build a smooth Catmull-Rom curve.
+                        let count = points.len();
+                        let raw: Vec<(f32, f32, f32)> = points
+                            .iter()
+                            .enumerate()
+                            .map(|(i, pt)| {
+                                let x = ox + pad_x + inner_w * (i as f32 / (count - 1) as f32);
+                                let y = to_y(pt.abs_lp);
+                                (x, y, pt.abs_lp)
+                            })
+                            .collect();
+
+                        let steps = 6usize;
+                        let mut smooth: Vec<(f32, f32, f32)> =
+                            Vec::with_capacity((count - 1) * steps + 1);
+                        for i in 0..count - 1 {
+                            let p0 = if i == 0 { raw[0] } else { raw[i - 1] };
+                            let p1 = raw[i];
+                            let p2 = raw[i + 1];
+                            let p3 = if i + 2 < count {
+                                raw[i + 2]
+                            } else {
+                                raw[count - 1]
                             };
+                            let y_lo = p1.1.min(p2.1);
+                            let y_hi = p1.1.max(p2.1);
+                            for s in 0..steps {
+                                let t = s as f32 / steps as f32;
+                                let x = p1.0 + (p2.0 - p1.0) * t;
+                                let y = catmull_rom(p0.1, p1.1, p2.1, p3.1, t)
+                                    .clamp(y_lo - 4.0, y_hi + 4.0);
+                                let lp = p1.2 + (p2.2 - p1.2) * t;
+                                smooth.push((x, y, lp));
+                            }
+                        }
+                        if let Some(&last) = raw.last() {
+                            smooth.push(last);
+                        }
 
-                            // Horizontal dashed tier guide lines + subtle midpoint guides
-                            for (i, &boundary) in tier_boundaries.iter().enumerate() {
-                                let y = to_y(boundary);
-                                paint_dashed_hline(window, ox + pad_x, ox + w - pad_x, y, 5.0, 5.0, dash_color);
-                                if i + 1 < tier_boundaries.len() {
-                                    let mid_y = to_y((boundary + tier_boundaries[i + 1]) * 0.5);
-                                    paint_dashed_hline(window, ox + pad_x, ox + w - pad_x, mid_y, 2.0, 6.0, mid_dash_color);
-                                }
-                            }
+                        // Subtle translucent fill underneath the curve
+                        let bottom_y = oy + h - pad_y * 0.5;
+                        let fill_col = theme::with_alpha(p.foreground, 0.08);
+                        let mut area = PathBuilder::fill();
+                        area.move_to(point(px(smooth[0].0), px(bottom_y)));
+                        for &(x, y, _) in &smooth {
+                            area.line_to(point(px(x), px(y)));
+                        }
+                        if let Some(&(last_x, _, _)) = smooth.last() {
+                            area.line_to(point(px(last_x), px(bottom_y)));
+                        }
+                        area.close();
+                        if let Ok(path) = area.build() {
+                            window.paint_path(path, fill_col);
+                        }
 
-                            if points.is_empty() {
-                                return;
+                        // Multi-colored tier-gradient stroke
+                        for seg in smooth.windows(2) {
+                            let (x0, y0, lp0) = seg[0];
+                            let (x1, y1, lp1) = seg[1];
+                            let col = abs_lp_stroke_color((lp0 + lp1) * 0.5);
+                            let mut stroke = PathBuilder::stroke(px(2.4));
+                            stroke.move_to(point(px(x0), px(y0)));
+                            stroke.line_to(point(px(x1), px(y1)));
+                            if let Ok(path) = stroke.build() {
+                                window.paint_path(path, col);
                             }
-
-                            if points.len() == 1 {
-                                let cx = ox + pad_x + inner_w * 0.5;
-                                let cy = to_y(points[0].abs_lp);
-                                let col = abs_lp_stroke_color(points[0].abs_lp);
-                                paint_circle(window, cx, cy, 4.0, col);
-                                return;
-                            }
-
-                            // Map points to screen coordinates and build a smooth Catmull-Rom curve.
-                            let count = points.len();
-                            let raw: Vec<(f32, f32, f32)> = points
-                                .iter()
-                                .enumerate()
-                                .map(|(i, pt)| {
-                                    let x = ox + pad_x + inner_w * (i as f32 / (count - 1) as f32);
-                                    let y = to_y(pt.abs_lp);
-                                    (x, y, pt.abs_lp)
-                                })
-                                .collect();
-
-                            let steps = 6usize;
-                            let mut smooth: Vec<(f32, f32, f32)> =
-                                Vec::with_capacity((count - 1) * steps + 1);
-                            for i in 0..count - 1 {
-                                let p0 = if i == 0 { raw[0] } else { raw[i - 1] };
-                                let p1 = raw[i];
-                                let p2 = raw[i + 1];
-                                let p3 = if i + 2 < count {
-                                    raw[i + 2]
-                                } else {
-                                    raw[count - 1]
-                                };
-                                let y_lo = p1.1.min(p2.1);
-                                let y_hi = p1.1.max(p2.1);
-                                for s in 0..steps {
-                                    let t = s as f32 / steps as f32;
-                                    let x = p1.0 + (p2.0 - p1.0) * t;
-                                    let y = catmull_rom(p0.1, p1.1, p2.1, p3.1, t)
-                                        .clamp(y_lo - 4.0, y_hi + 4.0);
-                                    let lp = p1.2 + (p2.2 - p1.2) * t;
-                                    smooth.push((x, y, lp));
-                                }
-                            }
-                            if let Some(&last) = raw.last() {
-                                smooth.push(last);
-                            }
-
-                            // Subtle translucent fill underneath the curve
-                            let bottom_y = oy + h - pad_y * 0.5;
-                            let fill_col = theme::with_alpha(p.foreground, 0.08);
-                            let mut area = PathBuilder::fill();
-                            area.move_to(point(px(smooth[0].0), px(bottom_y)));
-                            for &(x, y, _) in &smooth {
-                                area.line_to(point(px(x), px(y)));
-                            }
-                            if let Some(&(last_x, _, _)) = smooth.last() {
-                                area.line_to(point(px(last_x), px(bottom_y)));
-                            }
-                            area.close();
-                            if let Ok(path) = area.build() {
-                                window.paint_path(path, fill_col);
-                            }
-
-                            // Multi-colored tier-gradient stroke
-                            for seg in smooth.windows(2) {
-                                let (x0, y0, lp0) = seg[0];
-                                let (x1, y1, lp1) = seg[1];
-                                let col = abs_lp_stroke_color((lp0 + lp1) * 0.5);
-                                let mut stroke = PathBuilder::stroke(px(2.4));
-                                stroke.move_to(point(px(x0), px(y0)));
-                                stroke.line_to(point(px(x1), px(y1)));
-                                if let Ok(path) = stroke.build() {
-                                    window.paint_path(path, col);
-                                }
-                            }
-                        },
-                    )
-                    .size_full(),
-                ),
+                        }
+                    },
+                )
+                .size_full(),
+            ),
         )
         .into_any_element()
 }
@@ -1221,10 +1220,10 @@ pub fn draft_radar_chart(axes: Vec<(&'static str, f32)>, size: f32) -> AnyElemen
         .collect();
     let red: Vec<f32> = blue.iter().copied().map(|share| 1.0 - share).collect();
     let grid = theme::with_alpha(theme::palette().border, 0.9);
-    let blue_fill = theme::with_alpha(theme::BLUE_ORDER, 0.24);
-    let blue_stroke = theme::with_alpha(theme::BLUE_ORDER, 0.95);
-    let red_fill = theme::with_alpha(theme::RED_CHAOS, 0.18);
-    let red_stroke = theme::with_alpha(theme::RED_CHAOS, 0.92);
+    let blue_fill = theme::with_alpha(theme::blue_order_hex(), 0.24);
+    let blue_stroke = theme::with_alpha(theme::blue_order_hex(), 0.95);
+    let red_fill = theme::with_alpha(theme::red_chaos_hex(), 0.18);
+    let red_stroke = theme::with_alpha(theme::red_chaos_hex(), 0.92);
     let frame = radar_frame(size, count);
 
     div()

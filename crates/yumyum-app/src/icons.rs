@@ -1,4 +1,4 @@
-//! Persistent local disk cache for Data Dragon and CommunityDragon PNG icons.
+//! Persistent local disk cache for Data Dragon and CommunityDragon icons.
 //!
 //! Renders stay strictly synchronous: `IconStore::path` performs an in-memory map
 //! lookup for icons already present on disk, while missing icons are queued on
@@ -25,6 +25,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IconKey {
     Champion(String),
+    ChampionLoading(String),
     Item(u32),
     Profile(u32),
     Spell(u32),
@@ -66,7 +67,9 @@ impl IconStore {
 
     pub fn open_in_dir(root: PathBuf) -> Self {
         let mut index = IconIndex::default();
-        for sub in ["champ", "item", "profile", "spell", "rune", "rank"] {
+        for sub in [
+            "champ", "loading", "item", "profile", "spell", "rune", "rank",
+        ] {
             let dir = root.join(sub);
             if let Err(err) = std::fs::create_dir_all(&dir) {
                 tracing::warn!(dir = %dir.display(), error = %err, "failed to create icon cache dir");
@@ -325,6 +328,11 @@ pub fn icon_url(key: &IconKey, patch: &str) -> Option<String> {
                 "https://ddragon.leagueoflegends.com/cdn/{patch}/img/champion/{champ_key}.png"
             ))
         }
+        IconKey::ChampionLoading(champ_key) => is_safe_token(champ_key).then(|| {
+            format!(
+                "https://ddragon.leagueoflegends.com/cdn/img/champion/loading/{champ_key}_0.jpg"
+            )
+        }),
         IconKey::Item(id) => {
             if *id == 0 || !is_valid_patch(patch) {
                 return None;
@@ -377,6 +385,9 @@ fn icon_dest_path(root: &Path, key: &IconKey) -> Option<PathBuf> {
         IconKey::Champion(champ_key) => {
             is_safe_token(champ_key).then(|| root.join("champ").join(format!("{champ_key}.png")))
         }
+        IconKey::ChampionLoading(champ_key) => {
+            is_safe_token(champ_key).then(|| root.join("loading").join(format!("{champ_key}.jpg")))
+        }
         IconKey::Item(id) => (*id > 0).then(|| root.join("item").join(format!("{id}.png"))),
         IconKey::Profile(id) => Some(root.join("profile").join(format!("{id}.png"))),
         IconKey::Spell(id) => (*id > 0).then(|| root.join("spell").join(format!("{id}.png"))),
@@ -394,11 +405,17 @@ fn hydrate_subdir(sub: &str, dir: &Path, ready: &mut FxHashMap<IconKey, PathBuf>
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_png = path
+        let extension_ok = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
-        if !is_png {
+            .is_some_and(|ext| {
+                if sub == "loading" {
+                    ext.eq_ignore_ascii_case("jpg")
+                } else {
+                    ext.eq_ignore_ascii_case("png")
+                }
+            });
+        if !extension_ok {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -412,6 +429,7 @@ fn hydrate_subdir(sub: &str, dir: &Path, ready: &mut FxHashMap<IconKey, PathBuf>
         };
         let key = match sub {
             "champ" if is_safe_token(stem) => Some(IconKey::Champion(stem.to_string())),
+            "loading" if is_safe_token(stem) => Some(IconKey::ChampionLoading(stem.to_string())),
             "item" => stem
                 .parse::<u32>()
                 .ok()
@@ -646,6 +664,22 @@ mod tests {
                 "https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-shared-components/global/default/emerald.png"
             )
         );
+        assert_eq!(
+            icon_url(&IconKey::ChampionLoading("Ahri".into()), "syncing").as_deref(),
+            Some("https://ddragon.leagueoflegends.com/cdn/img/champion/loading/Ahri_0.jpg")
+        );
+        assert_eq!(
+            icon_url(&IconKey::ChampionLoading("MonkeyKing".into()), "16.24.1").as_deref(),
+            Some("https://ddragon.leagueoflegends.com/cdn/img/champion/loading/MonkeyKing_0.jpg")
+        );
+        assert_eq!(
+            icon_url(&IconKey::ChampionLoading("../Ahri".into()), "syncing"),
+            None
+        );
+        assert_eq!(
+            icon_url(&IconKey::ChampionLoading(String::new()), "preview"),
+            None
+        );
     }
 
     #[test]
@@ -683,9 +717,14 @@ mod tests {
             seq
         ));
         std::fs::create_dir_all(dir.join("champ")).unwrap();
+        std::fs::create_dir_all(dir.join("loading")).unwrap();
         std::fs::create_dir_all(dir.join("item")).unwrap();
         std::fs::create_dir_all(dir.join("rank")).unwrap();
         std::fs::write(dir.join("champ").join("Ahri.png"), b"pngdata").unwrap();
+        std::fs::write(dir.join("loading").join("Ahri.jpg"), b"jpgdata").unwrap();
+        std::fs::write(dir.join("loading").join("Yasuo.png"), b"pngdata").unwrap();
+        std::fs::write(dir.join("loading").join("empty.jpg"), b"").unwrap();
+        std::fs::write(dir.join("loading").join("not safe.jpg"), b"jpgdata").unwrap();
         std::fs::write(dir.join("item").join("3089.png"), b"pngdata").unwrap();
         std::fs::write(dir.join("item").join("0.png"), b"pngdata").unwrap();
         std::fs::write(dir.join("item").join("empty.png"), b"").unwrap();
@@ -695,6 +734,16 @@ mod tests {
         assert_eq!(
             store.path(&IconKey::Champion("Ahri".into())),
             Some(dir.join("champ").join("Ahri.png"))
+        );
+        assert_eq!(
+            store.path(&IconKey::ChampionLoading("Ahri".into())),
+            Some(dir.join("loading").join("Ahri.jpg"))
+        );
+        assert_eq!(store.path(&IconKey::ChampionLoading("Yasuo".into())), None);
+        assert_eq!(store.path(&IconKey::ChampionLoading("empty".into())), None);
+        assert_eq!(
+            store.path(&IconKey::ChampionLoading("not safe".into())),
+            None
         );
         assert_eq!(
             store.path(&IconKey::Item(3089)),

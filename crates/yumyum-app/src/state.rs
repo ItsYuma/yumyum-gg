@@ -16,10 +16,9 @@ use yumyum_core::{
     LiveItem, LivePlayer, LocalMasteryEntry, LocalSummoner, LpSnapshot, MatchDetail,
     MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode, PlayerProfile,
     PlayerTag, ProfileLossColor, ProfileProvider, ProfileWinColor, QueueType, RankedEntry, Region,
-    RiotId, Role, TagSentiment,
-    TeamObjectives, TeamSide, ThemeId, apply_sandbox_bench_swap, apply_sandbox_champion,
-    compute_build_progress, compute_cs_per_min, compute_gold_diff, draft_stage, next_lane,
-    sample_draft_state, strip_riot_tag,
+    RiotId, Role, TagSentiment, TeamObjectives, TeamSide, ThemeId, apply_sandbox_bench_swap,
+    apply_sandbox_champion, compute_build_progress, compute_cs_per_min, compute_gold_diff,
+    draft_stage, next_lane, sample_draft_state, strip_riot_tag,
 };
 use yumyum_providers::HybridProvider;
 use yumyum_riot::LcuClient;
@@ -1252,11 +1251,13 @@ impl AppState {
 
     pub fn set_draft_off_meta(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.draft_off_meta = enabled;
+        self.prefetch_draft_icons();
         self.finish(Change::Desktop, cx);
     }
 
     pub fn set_draft_pool_only(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.draft_pool_only = enabled;
+        self.prefetch_draft_icons();
         self.finish(Change::Desktop, cx);
     }
 
@@ -1266,6 +1267,7 @@ impl AppState {
             return;
         }
         self.draft_search = text;
+        self.prefetch_draft_icons();
         self.finish(Change::Desktop, cx);
     }
 
@@ -1283,6 +1285,7 @@ impl AppState {
             }
         }
         self.queue_relevant_matchups();
+        self.prefetch_draft_icons();
         self.finish(Change::Desktop, cx);
     }
 
@@ -1291,6 +1294,7 @@ impl AppState {
         if question == DraftQuestion::Build {
             self.ensure_draft_build();
         }
+        self.prefetch_draft_icons();
         self.finish(Change::Desktop, cx);
     }
 
@@ -2016,7 +2020,8 @@ impl AppState {
                         profile_updated = true;
                     }
                     if let Some(self_pl) = detail.players.iter().find(|pl| {
-                        pl.riot_name.eq_ignore_ascii_case(&profile.riot_id.game_name)
+                        pl.riot_name
+                            .eq_ignore_ascii_case(&profile.riot_id.game_name)
                             && (pl.tag_line.is_empty()
                                 || pl.tag_line.eq_ignore_ascii_case(&profile.riot_id.tag_line))
                     }) {
@@ -2476,12 +2481,17 @@ impl AppState {
             .read()
             .unwrap_or_else(|err| err.into_inner());
         let mut keys = Vec::new();
-        let mut push_champion = |id: u32| {
+        let mut push_champion = |id: u32, loading: bool| {
             if id == 0 {
                 return;
             }
             if let Some(key) = resolve_champion_key(&catalog, id, "") {
-                keys.push(IconKey::Champion(key));
+                if loading {
+                    keys.push(IconKey::Champion(key.clone()));
+                    keys.push(IconKey::ChampionLoading(key));
+                } else {
+                    keys.push(IconKey::Champion(key));
+                }
             }
         };
         for seat in analysis
@@ -2490,7 +2500,7 @@ impl AppState {
             .iter()
             .chain(analysis.enemies.seats.iter())
         {
-            push_champion(seat.champion_id);
+            push_champion(seat.champion_id, true);
         }
         for id in analysis
             .allies
@@ -2498,14 +2508,14 @@ impl AppState {
             .iter()
             .chain(analysis.enemies.bans.iter())
         {
-            push_champion(*id);
+            push_champion(*id, false);
         }
-        for suggestion in analysis.suggestions.iter().take(8) {
-            push_champion(suggestion.champion_id);
+        for suggestion in analysis.suggestions.iter().take(12) {
+            push_champion(suggestion.champion_id, true);
         }
         if let Some(board) = self.draft_board() {
             for id in &board.bench {
-                push_champion(*id);
+                push_champion(*id, true);
             }
         }
         if let Some(build) = self.available_builds.get(self.selected_build_idx) {

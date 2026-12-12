@@ -1,5 +1,6 @@
 use gpui::{
     AnyElement, ClickEvent, CursorStyle, IntoElement, SharedString, Window, div, prelude::*, px,
+    rgb,
 };
 
 use crate::theme;
@@ -10,7 +11,7 @@ pub fn t(text: impl Into<SharedString>) -> SharedString {
 
 pub fn section_label(text: impl Into<SharedString>) -> AnyElement {
     div()
-        .text_xs()
+        .text_size(px(11.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme::text_muted())
         .child(text.into())
@@ -23,6 +24,17 @@ pub fn pill_button(
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let p = theme::palette();
+    let (bg, border, hover_bg) = if active {
+        (
+            theme::with_alpha(p.primary, 0.16),
+            theme::with_alpha(p.primary, 0.38),
+            theme::with_alpha(p.primary, 0.22),
+        )
+    } else {
+        (rgb(p.secondary), rgb(p.border), rgb(p.accent))
+    };
+
     div()
         .id(id)
         .h(px(28.))
@@ -30,27 +42,15 @@ pub fn pill_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(999.))
+        .rounded(px(6.))
         .border_1()
         .cursor(CursorStyle::PointingHand)
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
-        .bg(if active {
-            theme::elevated()
-        } else {
-            theme::surface()
-        })
-        .border_color(if active {
-            theme::gold_accent()
-        } else {
-            theme::border()
-        })
-        .text_color(if active {
-            theme::gold_accent()
-        } else {
-            theme::text_primary()
-        })
-        .hover(|style| style.bg(theme::elevated()))
+        .bg(bg)
+        .border_color(border)
+        .text_color(rgb(p.foreground))
+        .hover(move |style| style.bg(hover_bg))
         .on_click(on_click)
         .child(label.into())
         .into_any_element()
@@ -61,7 +61,7 @@ pub fn card() -> gpui::Div {
         .bg(theme::surface())
         .border_1()
         .border_color(theme::border())
-        .rounded(px(12.))
+        .rounded(px(10.))
         .p(px(14.))
 }
 

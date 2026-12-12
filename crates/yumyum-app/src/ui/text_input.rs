@@ -227,19 +227,19 @@ impl Render for TextInput {
             .id(id)
             .track_focus(&self.focus_handle)
             .w_full()
-            .h(px(34.))
+            .h(px(32.))
             .px(px(10.))
             .flex()
             .items_center()
             .gap(px(0.))
-            .bg(theme::surface())
+            .bg(theme::canvas())
             .border_1()
             .border_color(if focused {
-                theme::blue_order()
+                theme::ring()
             } else {
                 theme::border()
             })
-            .rounded(px(8.))
+            .rounded(px(6.))
             .cursor(CursorStyle::IBeam)
             .text_sm()
             .on_mouse_down(
@@ -262,7 +262,13 @@ impl Render for TextInput {
                 t(left)
             })
             .when(focused, |this| {
-                this.child(div().text_color(theme::gold_accent()).child(t("|")))
+                this.child(
+                    div()
+                        .w(px(1.5))
+                        .h(px(15.))
+                        .flex_shrink_0()
+                        .bg(theme::primary()),
+                )
             })
             .when(!(placeholder && !focused), |this| this.child(t(right)))
     }

@@ -14,59 +14,64 @@ pub enum OverlayDisplayMode {
 #[serde(rename_all = "snake_case")]
 pub enum ThemeId {
     #[default]
-    NeonPink,
-    Emerald,
-    ObsidianGold,
-    HextechBlue,
-    CrimsonEmber,
+    #[serde(alias = "neon_pink")]
+    Graphite,
+    #[serde(alias = "obsidian_gold")]
+    Atelier,
+    #[serde(alias = "hextech_blue")]
+    Nordic,
+    #[serde(alias = "emerald")]
+    Matcha,
+    #[serde(alias = "crimson_ember")]
+    Paper,
 }
 
 impl ThemeId {
     pub const ALL: &'static [Self] = &[
-        Self::NeonPink,
-        Self::Emerald,
-        Self::ObsidianGold,
-        Self::HextechBlue,
-        Self::CrimsonEmber,
+        Self::Graphite,
+        Self::Atelier,
+        Self::Nordic,
+        Self::Matcha,
+        Self::Paper,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::NeonPink => "Neon Pink",
-            Self::Emerald => "Emerald",
-            Self::ObsidianGold => "Obsidian Gold",
-            Self::HextechBlue => "Hextech Blue",
-            Self::CrimsonEmber => "Crimson",
+            Self::Graphite => "Graphite",
+            Self::Atelier => "Atelier",
+            Self::Nordic => "Nordic",
+            Self::Matcha => "Matcha",
+            Self::Paper => "Paper",
         }
     }
 
     pub const fn swatch_hex(self) -> u32 {
         match self {
-            Self::NeonPink => 0xFF2E93,
-            Self::Emerald => 0x10B981,
-            Self::ObsidianGold => 0xE8B84A,
-            Self::HextechBlue => 0x3B82F6,
-            Self::CrimsonEmber => 0xF43F5E,
+            Self::Graphite => 0xE4E4E7,
+            Self::Atelier => 0xD97742,
+            Self::Nordic => 0x6CB2EB,
+            Self::Matcha => 0x7FB08C,
+            Self::Paper => 0xE7E5E0,
         }
     }
 
     pub const fn to_u8(self) -> u8 {
         match self {
-            Self::NeonPink => 0,
-            Self::Emerald => 1,
-            Self::ObsidianGold => 2,
-            Self::HextechBlue => 3,
-            Self::CrimsonEmber => 4,
+            Self::Graphite => 0,
+            Self::Atelier => 1,
+            Self::Nordic => 2,
+            Self::Matcha => 3,
+            Self::Paper => 4,
         }
     }
 
     pub const fn from_u8(v: u8) -> Self {
         match v {
-            1 => Self::Emerald,
-            2 => Self::ObsidianGold,
-            3 => Self::HextechBlue,
-            4 => Self::CrimsonEmber,
-            _ => Self::NeonPink,
+            1 => Self::Atelier,
+            2 => Self::Nordic,
+            3 => Self::Matcha,
+            4 => Self::Paper,
+            _ => Self::Graphite,
         }
     }
 }
@@ -238,7 +243,7 @@ impl Default for AppConfig {
         Self {
             active_game: GameId::Lol,
             default_region: Region::Euw1,
-            theme: ThemeId::NeonPink,
+            theme: ThemeId::Graphite,
             profile_win_color: ProfileWinColor::ElectricBlue,
             profile_loss_color: ProfileLossColor::Red,
             data_source_mode: DataSourceMode::Hybrid,
@@ -277,7 +282,7 @@ impl Default for AppConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, DataSourceMode};
+    use super::{AppConfig, DataSourceMode, ThemeId};
 
     #[test]
     fn opgg_mode_accepts_the_legacy_ugg_config_name() {
@@ -305,5 +310,47 @@ mod tests {
         for color in super::ProfileLossColor::ALL {
             assert_eq!(super::ProfileLossColor::from_u8(color.to_u8()), *color);
         }
+    }
+
+    #[test]
+    fn theme_ids_roundtrip_and_accept_legacy_names() {
+        assert_eq!(ThemeId::default(), ThemeId::Graphite);
+        assert_eq!(AppConfig::default().theme, ThemeId::Graphite);
+
+        let expected = [
+            (ThemeId::Graphite, "Graphite", 0xE4E4E7_u32, 0_u8),
+            (ThemeId::Atelier, "Atelier", 0xD97742, 1),
+            (ThemeId::Nordic, "Nordic", 0x6CB2EB, 2),
+            (ThemeId::Matcha, "Matcha", 0x7FB08C, 3),
+            (ThemeId::Paper, "Paper", 0xE7E5E0, 4),
+        ];
+        assert_eq!(ThemeId::ALL, &expected.map(|(id, ..)| id));
+        for (theme, label, swatch, byte) in expected {
+            assert_eq!(theme.label(), label);
+            assert_eq!(theme.swatch_hex(), swatch);
+            assert_eq!(theme.to_u8(), byte);
+            assert_eq!(ThemeId::from_u8(byte), theme);
+        }
+
+        let legacy = [
+            ("neon_pink", ThemeId::Graphite),
+            ("graphite", ThemeId::Graphite),
+            ("obsidian_gold", ThemeId::Atelier),
+            ("atelier", ThemeId::Atelier),
+            ("hextech_blue", ThemeId::Nordic),
+            ("nordic", ThemeId::Nordic),
+            ("emerald", ThemeId::Matcha),
+            ("matcha", ThemeId::Matcha),
+            ("crimson_ember", ThemeId::Paper),
+            ("paper", ThemeId::Paper),
+        ];
+        for (name, theme) in legacy {
+            let cfg: AppConfig =
+                serde_json::from_str(&format!(r#"{{"theme":"{name}"}}"#)).unwrap();
+            assert_eq!(cfg.theme, theme);
+        }
+
+        let json = serde_json::to_value(ThemeId::Graphite).unwrap();
+        assert_eq!(json, serde_json::json!("graphite"));
     }
 }

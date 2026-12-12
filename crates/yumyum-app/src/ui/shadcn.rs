@@ -25,7 +25,7 @@ pub fn card() -> gpui::Div {
         .text_color(theme::card_fg())
         .border_1()
         .border_color(theme::border())
-        .rounded(px(12.))
+        .rounded(px(10.))
 }
 
 pub fn card_header() -> gpui::Div {
@@ -67,6 +67,15 @@ pub enum ButtonVariant {
     Destructive,
 }
 
+fn brighten(hex: u32, amount: f32) -> Rgba {
+    let lift = |channel: u32| {
+        let channel = channel as f32;
+        let mixed = channel + (255.0 - channel) * amount;
+        mixed.round().clamp(0.0, 255.0) as u32
+    };
+    rgb((lift((hex >> 16) & 0xFF) << 16) | (lift((hex >> 8) & 0xFF) << 8) | lift(hex & 0xFF))
+}
+
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -74,32 +83,48 @@ pub fn button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let p = theme::palette();
-    let (bg, fg, border_col, hover_bg) = match variant {
-        ButtonVariant::Primary => (
-            rgb(p.primary),
-            rgb(p.primary_foreground),
-            rgb(p.primary),
-            theme::with_alpha(p.primary, 0.86),
-        ),
+    let (bg, fg, border_col, hover_bg, hover_border) = match variant {
+        ButtonVariant::Primary => {
+            let hover = brighten(p.primary, 0.10);
+            (
+                rgb(p.primary),
+                rgb(p.primary_foreground),
+                rgb(p.primary),
+                hover,
+                hover,
+            )
+        }
         ButtonVariant::Secondary => (
             rgb(p.secondary),
             rgb(p.secondary_foreground),
             rgb(p.border),
             rgb(p.accent),
+            rgb(p.border),
         ),
-        ButtonVariant::Outline => (rgb(p.card), rgb(p.foreground), rgb(p.border), rgb(p.accent)),
+        ButtonVariant::Outline => (
+            theme::with_alpha(p.background, 0.0),
+            rgb(p.foreground),
+            rgb(p.border),
+            rgb(p.accent),
+            rgb(p.border),
+        ),
         ButtonVariant::Ghost => (
-            theme::with_alpha(p.card, 0.0),
-            rgb(p.muted_foreground),
+            theme::with_alpha(p.background, 0.0),
+            rgb(p.foreground),
             theme::with_alpha(p.border, 0.0),
             rgb(p.accent),
+            theme::with_alpha(p.border, 0.0),
         ),
-        ButtonVariant::Destructive => (
-            rgb(p.destructive),
-            rgb(p.destructive_foreground),
-            rgb(p.destructive),
-            theme::with_alpha(p.destructive, 0.86),
-        ),
+        ButtonVariant::Destructive => {
+            let hover = brighten(p.destructive, 0.10);
+            (
+                rgb(p.destructive),
+                rgb(p.destructive_foreground),
+                rgb(p.destructive),
+                hover,
+                hover,
+            )
+        }
     };
 
     div()
@@ -109,7 +134,7 @@ pub fn button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.))
+        .rounded(px(6.))
         .border_1()
         .border_color(border_col)
         .bg(bg)
@@ -117,7 +142,7 @@ pub fn button(
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
         .cursor(CursorStyle::PointingHand)
-        .hover(move |style| style.bg(hover_bg))
+        .hover(move |style| style.bg(hover_bg).border_color(hover_border))
         .on_click(on_click)
         .child(label.into())
         .into_any_element()
@@ -141,9 +166,9 @@ pub fn badge(label: impl Into<SharedString>, variant: BadgeVariant) -> AnyElemen
     let p = theme::palette();
     let (bg, fg, border_col) = match variant {
         BadgeVariant::Default => (
-            theme::with_alpha(p.primary, 0.16),
+            theme::with_alpha(p.primary, 0.12),
             rgb(p.primary),
-            theme::with_alpha(p.primary, 0.45),
+            theme::with_alpha(p.primary, 0.22),
         ),
         BadgeVariant::Secondary => (rgb(p.secondary), rgb(p.secondary_foreground), rgb(p.border)),
         BadgeVariant::Outline => (
@@ -152,26 +177,26 @@ pub fn badge(label: impl Into<SharedString>, variant: BadgeVariant) -> AnyElemen
             rgb(p.border),
         ),
         BadgeVariant::Positive => (
-            theme::with_alpha(p.positive, 0.14),
+            theme::with_alpha(p.positive, 0.12),
             rgb(p.positive),
-            theme::with_alpha(p.positive, 0.42),
+            theme::with_alpha(p.positive, 0.22),
         ),
         BadgeVariant::Warning => (
-            theme::with_alpha(p.warning, 0.15),
+            theme::with_alpha(p.warning, 0.12),
             rgb(p.warning),
-            theme::with_alpha(p.warning, 0.42),
+            theme::with_alpha(p.warning, 0.22),
         ),
         BadgeVariant::Destructive => (
-            theme::with_alpha(p.destructive, 0.15),
+            theme::with_alpha(p.destructive, 0.12),
             rgb(p.destructive),
-            theme::with_alpha(p.destructive, 0.45),
+            theme::with_alpha(p.destructive, 0.22),
         ),
     };
 
     div()
-        .px(px(8.))
+        .px(px(7.))
         .py(px(2.))
-        .rounded(px(999.))
+        .rounded(px(5.))
         .border_1()
         .border_color(border_col)
         .bg(bg)
@@ -194,8 +219,8 @@ pub fn avatar(initials: impl Into<SharedString>, level: u32) -> AnyElement {
         .h(px(48.))
         .rounded(px(999.))
         .bg(rgb(p.accent))
-        .border_2()
-        .border_color(rgb(p.primary))
+        .border_1()
+        .border_color(theme::image_outline())
         .flex()
         .items_center()
         .justify_center()
@@ -208,13 +233,15 @@ pub fn avatar(initials: impl Into<SharedString>, level: u32) -> AnyElement {
                 .absolute()
                 .bottom(px(-4.))
                 .right(px(-4.))
-                .px(px(5.))
+                .px(px(4.))
                 .py(px(1.))
-                .rounded(px(999.))
-                .bg(rgb(p.primary))
-                .text_color(rgb(p.primary_foreground))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.secondary))
+                .text_color(rgb(p.foreground))
                 .text_size(px(10.))
-                .font_weight(gpui::FontWeight::BOLD)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(t(level.to_string())),
         )
         .into_any_element()
@@ -226,7 +253,7 @@ pub fn avatar(initials: impl Into<SharedString>, level: u32) -> AnyElement {
 
 pub fn tabs_list() -> gpui::Div {
     div()
-        .p(px(3.))
+        .p(px(2.))
         .rounded(px(8.))
         .bg(theme::muted_bg())
         .border_1()
@@ -245,7 +272,7 @@ pub fn tabs_trigger(
     let p = theme::palette();
     div()
         .id(id)
-        .h(px(24.))
+        .h(px(26.))
         .px(px(10.))
         .rounded(px(6.))
         .flex()
@@ -258,13 +285,13 @@ pub fn tabs_trigger(
             gpui::FontWeight::MEDIUM
         })
         .bg(if active {
-            rgb(p.card)
+            rgb(p.secondary)
         } else {
             theme::with_alpha(p.muted, 0.0)
         })
         .border_1()
         .border_color(if active {
-            rgb(p.primary)
+            rgb(p.border)
         } else {
             theme::with_alpha(p.border, 0.0)
         })
@@ -272,6 +299,13 @@ pub fn tabs_trigger(
             rgb(p.foreground)
         } else {
             rgb(p.muted_foreground)
+        })
+        .hover(|style| {
+            if active {
+                style
+            } else {
+                style.bg(rgb(p.accent))
+            }
         })
         .cursor(CursorStyle::PointingHand)
         .on_click(on_click)
@@ -290,7 +324,7 @@ pub fn progress_bar(percent: f32, fill: Rgba) -> AnyElement {
     div()
         .w_full()
         .h(px(6.))
-        .rounded(px(999.))
+        .rounded(px(3.))
         .overflow_hidden()
         .bg(theme::secondary())
         .flex()
@@ -305,7 +339,7 @@ pub fn separator() -> AnyElement {
     div()
         .w_full()
         .h(px(1.))
-        .bg(theme::border())
+        .bg(theme::border_subtle())
         .into_any_element()
 }
 
@@ -318,7 +352,7 @@ pub fn alert(
     let (bg, border_col, title_col) = if destructive {
         (
             theme::with_alpha(p.destructive, 0.12),
-            theme::with_alpha(p.destructive, 0.50),
+            theme::with_alpha(p.destructive, 0.28),
             rgb(p.destructive),
         )
     } else {
@@ -363,21 +397,25 @@ pub fn theme_switcher(
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(6.))
+        .gap(px(4.))
         .children(ThemeId::ALL.iter().copied().enumerate().map(|(i, id)| {
             let selected = id == active;
             let swatch = rgb(id.swatch_hex());
             div()
                 .id((id_prefix, i))
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(999.))
+                .h(px(26.))
+                .px(px(9.))
+                .rounded(px(6.))
                 .border_1()
-                .border_color(if selected { swatch } else { rgb(p.border) })
-                .bg(if selected {
-                    theme::with_alpha(id.swatch_hex(), 0.16)
+                .border_color(if selected {
+                    theme::with_alpha(id.swatch_hex(), 0.45)
                 } else {
+                    rgb(p.border)
+                })
+                .bg(if selected {
                     rgb(p.secondary)
+                } else {
+                    rgb(p.card)
                 })
                 .flex()
                 .items_center()
@@ -394,11 +432,24 @@ pub fn theme_switcher(
                 } else {
                     rgb(p.muted_foreground)
                 })
-                .hover(|style| style.bg(rgb(p.accent)))
+                .hover(|style| {
+                    if selected {
+                        style
+                    } else {
+                        style.bg(rgb(p.accent))
+                    }
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.update(cx, |state, cx| state.set_theme(id, cx));
                 }))
-                .child(div().w(px(9.)).h(px(9.)).rounded(px(999.)).bg(swatch))
+                .child(
+                    div()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .flex_shrink_0()
+                        .rounded(px(999.))
+                        .bg(swatch),
+                )
                 .child(t(id.label()))
         }))
         .into_any_element()

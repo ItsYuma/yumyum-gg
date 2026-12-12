@@ -102,7 +102,6 @@ struct SettingsModel {
 fn updates_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     let summary = update::phase_summary(&model.update);
     let failed = update::phase_failed(&model.update);
-    let busy = update::phase_busy(&model.update);
     let can_install = update::phase_can_install(&model.update);
     let check_label = match &model.update {
         UpdatePhase::Checking { .. } => "Checking",
@@ -139,7 +138,7 @@ fn updates_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyE
                 .child(pill_button(
                     "check-updates",
                     check_label,
-                    busy,
+                    !can_install,
                     cx.listener(|this, _, _, cx| {
                         this.state
                             .update(cx, |state, cx| state.check_for_updates(false, cx));
@@ -177,7 +176,7 @@ fn theme_card(active: ThemeId, cx: &mut Context<MainWindowView>) -> AnyElement {
             shadcn::card_header()
                 .child(shadcn::card_title("Color Theme"))
                 .child(shadcn::card_description(
-                    "Pick any of the 5 shadcn/ui palettes across the desktop shell and overlays.",
+                    "Choose the colors used in the window and overlays.",
                 )),
         )
         .child(shadcn::card_content().child(shadcn::theme_switcher("settings-theme", active, cx)))
@@ -274,7 +273,7 @@ fn color_swatch_pill(
         .id(id)
         .h(px(28.))
         .px(px(10.))
-        .rounded(px(999.))
+        .rounded(px(6.))
         .border_1()
         .border_color(if selected { swatch } else { rgb(p.border) })
         .bg(if selected {
@@ -315,7 +314,7 @@ fn source_card(
         .gap(px(8.))
         .child(section_label("DATA SOURCE"))
         .child(muted(
-            "Riot Data Dragon caches static assets for each patch. The optional Riot Official API loads profiles and live spectator games. OP.GG MCP (op.gg) supplies builds and public profiles, with builds cached 24 hours on disk and profiles cached 15 minutes.",
+            "Champion icons and items come from Riot for each patch. An optional Riot API key loads profiles and live games. OP.GG supplies builds and public profiles. Builds stay cached for 24 hours and profiles for 15 minutes.",
         ))
         .child(muted(
             "Build & meta data powered by OP.GG (op.gg) with 24h local caching.",
@@ -395,7 +394,7 @@ fn performance_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
         .gap(px(8.))
         .child(section_label("PERFORMANCE"))
         .child(muted(
-            "In-game, the main window closes so its GPU surface is dropped. Two Tokio workers handle Riot and provider I/O. The UI repaints only when an event changes state.",
+            "In a game, the main window closes so it stays out of the way. The screen updates only when something changes.",
         ))
         .child(pill_button(
             "hibernate-toggle",
@@ -423,13 +422,10 @@ fn performance_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
         .child(
             card()
                 .bg(theme::canvas())
-                .child(section_label("LIVE TELEMETRY"))
-                .child(t(format!(
-                    "Overlay repaints  {}    ·    Tokio workers  2",
-                    model.repaints
-                )))
+                .child(section_label("OVERLAY"))
+                .child(t(format!("Overlay updates  {}", model.repaints)))
                 .child(muted(
-                    "Idle cost stays at 0%. A repaint is counted only while an overlay is actually on screen.",
+                    "Idle cost stays at 0%. A count is added only while an overlay is on screen.",
                 )),
         )
         .into_any_element()
