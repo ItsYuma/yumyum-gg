@@ -49,13 +49,15 @@ struct AccentPolicy {
 /// Applies click-through, no-activate extended styles and pins the window
 /// topmost without focusing it.
 ///
-/// `WS_EX_LAYERED` plus `SetLayeredWindowAttributes` is intentionally not used.
-/// That pair replaces DirectComposition's per-pixel alpha with one window-wide
-/// alpha, so the client paints as a visible rectangle. Click-through comes from
-/// `WS_EX_TRANSPARENT`. GPUI creates the window with `WS_EX_NOREDIRECTIONBITMAP`
-/// and a `DXGI_ALPHA_MODE_PREMULTIPLIED` DirectComposition swapchain, so empty
-/// pixels stay clear as long as DWM does not paint a frame or accent backdrop
-/// behind them. Returns false when `hwnd` is not a live window.
+/// Cross-process click-through on Windows requires both `WS_EX_LAYERED` and
+/// `WS_EX_TRANSPARENT` (`WS_EX_TRANSPARENT` alone only skips hit-testing among
+/// sibling windows on the same thread, so clicks would still be swallowed
+/// instead of reaching League of Legends). `SetLayeredWindowAttributes` is
+/// intentionally not called: GPUI creates the window with
+/// `WS_EX_NOREDIRECTIONBITMAP` and a `DXGI_ALPHA_MODE_PREMULTIPLIED`
+/// DirectComposition swapchain, so per-pixel alpha works directly while
+/// `WS_EX_LAYERED | WS_EX_TRANSPARENT` makes every pixel click-through.
+/// Returns false when `hwnd` is not a live window.
 pub fn apply_click_through_overlay_styles(hwnd: isize) -> bool {
     #[cfg(windows)]
     {
@@ -121,8 +123,12 @@ fn apply_click_through_overlay_styles_win32(hwnd: isize) -> bool {
         if current == 0 && GetLastError() != 0 {
             return false;
         }
-        let extras = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let style = (current & !(WS_EX_LAYERED as isize)) | extras as isize;
+        let extras = WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW
+            | WS_EX_TOPMOST;
+        let style = current | extras as isize;
         SetLastError(0);
         if SetWindowLongPtrW(window, GWL_EXSTYLE, style) == 0 && GetLastError() != 0 {
             return false;
