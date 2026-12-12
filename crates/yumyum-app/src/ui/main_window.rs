@@ -27,6 +27,7 @@ pub struct MainWindowView {
     pub champion_input: Entity<TextInput>,
     pub opponent_input: Entity<TextInput>,
     pub draft_search_input: Entity<TextInput>,
+    pub matrix_url_input: Entity<TextInput>,
     image_cache: Entity<gpui::RetainAllImageCache>,
     #[allow(dead_code)]
     input_sync: Option<Subscription>,
@@ -34,13 +35,14 @@ pub struct MainWindowView {
 
 impl MainWindowView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let (search_text, api_key, champion, opponent) = {
+        let (search_text, api_key, champion, opponent, matrix_url) = {
             let app = state.read(cx);
             (
                 app.search_text.clone(),
                 app.api_key_draft.clone(),
                 app.manual_champion_query.clone(),
                 app.manual_opponent_query.clone(),
+                app.config.draft_matrix_url.clone(),
             )
         };
         let search_state = state.downgrade();
@@ -88,6 +90,22 @@ impl MainWindowView {
                 },
             )
         });
+        let matrix_state = state.downgrade();
+        let matrix_url_input = cx.new(move |cx| {
+            TextInput::new(
+                "draft-matrix-url",
+                "https://github.com/.../draft-matrix-latest.json.gz",
+                false,
+                matrix_url,
+                cx,
+            )
+            .on_submit(move |text, _window, cx| {
+                let text = text.to_string();
+                matrix_state
+                    .update(cx, |state, cx| state.set_draft_matrix_url(text, cx))
+                    .ok();
+            })
+        });
         let draft_state = state.downgrade();
         let draft_search_input = cx.new(move |cx| {
             TextInput::new("draft-search", "Search champion", false, String::new(), cx).on_change(
@@ -106,6 +124,7 @@ impl MainWindowView {
             champion_input,
             opponent_input,
             draft_search_input,
+            matrix_url_input,
             image_cache,
             input_sync: None,
         };
@@ -295,7 +314,7 @@ fn brand_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> im
                             div()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::foreground())
-                                .child(t("YumYum")),
+                                .child(t("YumBao")),
                         )
                         .child(
                             div()

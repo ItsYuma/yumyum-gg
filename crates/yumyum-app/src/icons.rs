@@ -81,7 +81,7 @@ impl IconStore {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .connect_timeout(Duration::from_secs(6))
-            .user_agent("YumYum.gg/0.1")
+            .user_agent("YumBao.gg/0.1")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 

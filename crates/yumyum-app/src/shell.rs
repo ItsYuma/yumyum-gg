@@ -58,7 +58,10 @@ pub(crate) fn launch(args: LaunchArgs) {
             let state = state.clone();
             move |cx| AppShell::new(state, platform, events, runtime_events, cx)
         });
-        state.update(cx, |app, cx| app.check_for_updates(true, cx));
+        state.update(cx, |app, cx| {
+            app.check_for_updates(true, cx);
+            app.boot_draft_matrix(cx);
+        });
         cx.set_global(ShellKeepAlive(shell.clone()));
         let _kept = cx.global::<ShellKeepAlive>().0.entity_id();
     });
@@ -529,7 +532,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
         titlebar: Some(gpui::TitlebarOptions {
-            title: Some("YumYum.gg".into()),
+            title: Some("YumBao.gg".into()),
             appears_transparent: true,
             traffic_light_position: None,
         }),

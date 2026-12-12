@@ -377,7 +377,7 @@ impl LcuClient {
         Ok(parse_eog_stats_block(&payload))
     }
 
-    /// Replaces any previous `YumYum.gg - <champion>` set and keeps at most 60 other sets.
+    /// Replaces any previous `YumBao.gg - <champion>` set and keeps at most 60 other sets.
     pub async fn import_item_set(&self, account_id: u64, build: &ChampionBuild) -> Result<()> {
         let path = format!("/lol-item-sets/v1/item-sets/{account_id}/sets");
         let existing = match self.get_optional(&path).await? {
@@ -394,7 +394,7 @@ impl LcuClient {
         Ok(())
     }
 
-    /// Deletes a prior `YumYum.gg -` page, or the first editable page if the create is rejected.
+    /// Deletes a prior `YumBao.gg -` or `YumYum.gg -` page, or the first editable page if the create is rejected.
     pub async fn import_rune_page(&self, build: &ChampionBuild) -> Result<()> {
         let pages = self.perk_pages().await?;
         if let Some(id) = yumyum_page_id(&pages) {
@@ -1667,7 +1667,7 @@ pub fn build_item_set_document(
     build: &ChampionBuild,
     existing: Option<&Value>,
 ) -> Value {
-    let title = format!("YumYum.gg - {}", build.champion_name);
+    let title = format!("YumBao.gg - {}", build.champion_name);
     let map_id = build.queue.associated_map_id();
     let new_set = json!({
         "title": title,
@@ -1754,7 +1754,7 @@ fn rune_page_body(build: &ChampionBuild) -> String {
     perks.extend(build.perk_ids.iter().copied());
     perks.extend(build.stat_shards.iter().copied());
     json!({
-        "name": format!("YumYum.gg - {}", build.champion_name),
+        "name": format!("YumBao.gg - {}", build.champion_name),
         "primaryStyleId": build.primary_style_id,
         "subStyleId": build.sub_style_id,
         "selectedPerkIds": perks,
@@ -1766,7 +1766,7 @@ fn rune_page_body(build: &ChampionBuild) -> String {
 fn yumyum_page_id(pages: &Value) -> Option<i64> {
     pages.as_array()?.iter().find_map(|page| {
         let name = page.get("name").and_then(Value::as_str).unwrap_or("");
-        if name.contains("YumYum.gg -") {
+        if name.contains("YumBao.gg -") || name.contains("YumYum.gg -") {
             page.get("id").and_then(value_i64)
         } else {
             None
@@ -2838,7 +2838,7 @@ mod tests {
 
     #[test]
     fn builds_item_set_payload_and_caps_other_sets() {
-        let mut sets = vec![json!({"title": "YumYum.gg - Jinx", "blocks": []})];
+        let mut sets = vec![json!({"title": "YumBao.gg - Jinx", "blocks": []})];
         for index in 0..61 {
             sets.push(json!({"title": format!("Other {index}")}));
         }
@@ -2859,12 +2859,12 @@ mod tests {
         assert_eq!(
             titles
                 .iter()
-                .filter(|title| **title == "YumYum.gg - Jinx")
+                .filter(|title| **title == "YumBao.gg - Jinx")
                 .count(),
             1
         );
         assert_eq!(titles[0], "Other 0");
-        assert_eq!(titles.last().copied(), Some("YumYum.gg - Jinx"));
+        assert_eq!(titles.last().copied(), Some("YumBao.gg - Jinx"));
         assert!(!titles.contains(&"Other 60"));
 
         let ours = item_sets.last().unwrap();
@@ -2938,6 +2938,12 @@ mod tests {
             {"id": 3, "name": "Mine", "isEditable": true, "isDeletable": true}
         ]);
         assert_eq!(yumyum_page_id(&pages), Some(2));
+        let bao_pages = json!([
+            {"id": 1, "name": "Default", "isEditable": false, "isDeletable": false},
+            {"id": 6, "name": "YumBao.gg - Jinx", "isEditable": true, "isDeletable": true},
+            {"id": 3, "name": "Mine", "isEditable": true, "isDeletable": true}
+        ]);
+        assert_eq!(yumyum_page_id(&bao_pages), Some(6));
         assert_eq!(first_editable_page_id(&pages), Some(2));
         let pages = json!([
             {"id": 1, "name": "Default", "isEditable": false},

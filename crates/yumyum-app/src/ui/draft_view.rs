@@ -84,6 +84,7 @@ struct DraftModel {
     bench: Vec<Face>,
     faces: Vec<(u32, Face)>,
     icons: IconStore,
+    matrix_label: Option<String>,
 }
 
 impl DraftModel {
@@ -197,6 +198,7 @@ impl DraftModel {
             bench,
             faces,
             icons: state.icons.clone(),
+            matrix_label: state.draft_matrix_caption(),
         }
     }
 
@@ -335,6 +337,24 @@ fn header_leading(model: &DraftModel) -> AnyElement {
                     .text_color(theme::text_primary())
                     .whitespace_nowrap()
                     .child(t(format!("{}s", seconds.unwrap_or(0)))),
+            )
+        })
+        .when_some(model.matrix_label.clone(), |row, label| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(20.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::muted_bg())
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .whitespace_nowrap()
+                    .child(t(label)),
             )
         })
         .into_any_element()
@@ -757,6 +777,94 @@ fn seat_role_label(model: &DraftModel, seat: &DraftSeatView) -> &'static str {
     }
 }
 
+#[derive(Clone)]
+struct DraggedSeat {
+    enemy_side: bool,
+    from_role: Role,
+    champion_id: u32,
+    champion_name: String,
+    portrait: Option<PathBuf>,
+}
+
+struct DragSeatPreview {
+    champion_id: u32,
+    champion_name: String,
+    portrait: Option<PathBuf>,
+}
+
+impl Render for DragSeatPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let label = if self.champion_name.is_empty() {
+            format!("#{}", self.champion_id)
+        } else {
+            self.champion_name.clone()
+        };
+        let mut card = div()
+            .w(px(72.))
+            .h(px(96.))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .relative()
+            .border_1()
+            .border_color(theme::primary())
+            .bg(theme::with_alpha(0x09090B, 0.72))
+            .opacity(0.92)
+            .shadow_md();
+        if let Some(path) = self.portrait.clone() {
+            card = card.child(
+                img(path)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(0xFAFAFA))
+                    .child(t(initial(&label))),
+            );
+        }
+        card.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .px(px(6.))
+                .py(px(4.))
+                .bg(theme::with_alpha(0x09090B, 0.78))
+                .text_size(px(10.))
+                .line_height(px(12.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(0xFAFAFA))
+                .truncate()
+                .child(t(label)),
+        )
+    }
+}
+
+fn draft_seat_id(allies: bool, role: Role, index: usize, aram: bool) -> gpui::ElementId {
+    if aram {
+        gpui::ElementId::named_usize("draft-seat", index + if allies { 0 } else { 8 })
+    } else {
+        gpui::ElementId::named_usize(
+            if allies {
+                "draft-seat-ally"
+            } else {
+                "draft-seat-enemy"
+            },
+            usize::from(role.ugg_int()),
+        )
+    }
+}
+
 fn seat_portrait(
     model: &DraftModel,
     seat: &DraftSeatView,
@@ -775,9 +883,10 @@ fn seat_portrait(
     let win_rate = seat_win_rate(seat.meta_win_rate);
     let champion_id = seat.champion_id;
     let role = seat.role;
-    let swap = !allies && !model.aram && occupied;
+    let enemy_side = !allies;
+    let swap = enemy_side && !model.aram && occupied;
     let mut card = div()
-        .id(("draft-seat", index + if allies { 0 } else { 8 }))
+        .id(draft_seat_id(allies, role, index, model.aram))
         .w_full()
         .h(px(188.))
         .rounded(px(6.))
@@ -796,7 +905,7 @@ fn seat_portrait(
     if occupied {
         card = card
             .child(splash_fill(&face))
-            .child(seat_scrim(name, win_rate))
+            .child(seat_scrim(name.clone(), win_rate))
             .when(seat.hovered, |card| {
                 card.child(
                     div()
@@ -816,31 +925,83 @@ fn seat_portrait(
                 .child(t(label)),
         );
     }
-    if swap {
+    if occupied && !model.aram {
+        let drag_name = if name == "Open" {
+            if seat.champion_name.is_empty() {
+                format!("#{champion_id}")
+            } else {
+                seat.champion_name.clone()
+            }
+        } else {
+            name
+        };
         card = card
-            .cursor(CursorStyle::PointingHand)
+            .cursor(CursorStyle::OpenHand)
             .hover(|style| style.border_color(theme::ring()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.update(cx, |state, cx| {
-                    state.cycle_enemy_lane(champion_id, role, cx);
-                });
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(6.))
-                    .right(px(6.))
-                    .h(px(16.))
-                    .px(px(4.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .bg(theme::with_alpha(0x09090B, 0.72))
-                    .text_size(px(10.))
-                    .line_height(px(12.))
-                    .text_color(rgb(0xFAFAFA))
-                    .child(t("⇄")),
+            .on_drag(
+                DraggedSeat {
+                    enemy_side,
+                    from_role: role,
+                    champion_id,
+                    champion_name: drag_name,
+                    portrait: face.splash().cloned(),
+                },
+                |dragged, _, _, cx| {
+                    cx.new(|_| DragSeatPreview {
+                        champion_id: dragged.champion_id,
+                        champion_name: dragged.champion_name.clone(),
+                        portrait: dragged.portrait.clone(),
+                    })
+                },
             );
+    }
+    if !model.aram {
+        card = card
+            .drag_over::<DraggedSeat>(move |style, dragged, _, _| {
+                if dragged.enemy_side == enemy_side && dragged.from_role != role {
+                    style
+                        .border_color(theme::primary())
+                        .bg(theme::with_alpha(theme::palette().primary, 0.14))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedSeat, _, cx| {
+                if dragged.enemy_side == enemy_side && dragged.from_role != role {
+                    this.state.update(cx, |state, cx| {
+                        state.move_draft_seat(enemy_side, dragged.from_role, role, cx);
+                    });
+                }
+            }));
+    }
+    if swap {
+        card = card.child(
+            div()
+                .id(gpui::ElementId::named_usize(
+                    "draft-seat-swap",
+                    usize::from(role.ugg_int()),
+                ))
+                .occlude()
+                .absolute()
+                .top(px(6.))
+                .right(px(6.))
+                .h(px(16.))
+                .px(px(4.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .cursor(CursorStyle::PointingHand)
+                .bg(theme::with_alpha(0x09090B, 0.72))
+                .text_size(px(10.))
+                .line_height(px(12.))
+                .text_color(rgb(0xFAFAFA))
+                .child(t("⇄"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.update(cx, |state, cx| {
+                        state.cycle_enemy_lane(champion_id, role, cx);
+                    });
+                })),
+        );
     }
     card.into_any_element()
 }
@@ -1124,7 +1285,7 @@ fn suggestion_strip(
     }
     let top_delta = shown
         .first()
-        .map(|suggestion| suggestion.win_rate_delta_pp)
+        .map(|suggestion| suggestion.win_prob_delta_pp)
         .unwrap_or(0.0);
     div()
         .flex()
@@ -1148,9 +1309,9 @@ fn suggestion_column(
     top_delta: f32,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let card_h = suggestion_card_height(index, suggestion.win_rate_delta_pp, top_delta);
+    let card_h = suggestion_card_height(index, suggestion.win_prob_delta_pp, top_delta);
     let ban = model.question == DraftQuestion::Ban;
-    let delta = suggestion.win_rate_delta_pp;
+    let delta = suggestion.win_prob_delta_pp;
     div()
         .flex_1()
         .min_w(px(0.))
@@ -1178,14 +1339,12 @@ fn suggestion_card_height(index: usize, delta: f32, top_delta: f32) -> f32 {
 
 fn delta_header(index: usize, delta: f32, ban: bool) -> AnyElement {
     let hero = index == 0;
-    let color = if hero {
-        if ban {
-            theme::destructive()
-        } else {
-            theme::green_win()
-        }
+    let color = if ban && hero {
+        theme::destructive()
     } else if delta > 0.05 {
-        theme::text_primary()
+        theme::green_win()
+    } else if delta < -0.05 {
+        theme::red_chaos()
     } else {
         theme::text_muted()
     };
@@ -1207,9 +1366,9 @@ fn delta_header(index: usize, delta: f32, ban: bool) -> AnyElement {
 
 fn format_delta(delta: f32) -> String {
     if !delta.is_finite() || delta.abs() < 0.05 {
-        "0.0%".to_string()
+        "0.0% WP".to_string()
     } else {
-        format!("{delta:+.1}%")
+        format!("{delta:+.1}% WP")
     }
 }
 
@@ -1269,13 +1428,18 @@ fn suggestion_card(
 }
 
 fn suggestion_stats(suggestion: &DraftSuggestion) -> String {
+    let swing = format_delta(suggestion.win_prob_delta_pp);
+    let reason = suggestion
+        .reasons
+        .first()
+        .map(|reason| format!(" · {reason}"))
+        .unwrap_or_default();
     if !suggestion.has_meta {
-        return "No OP.GG sample".to_string();
+        return format!("{swing}{reason}");
     }
     format!(
-        "{:.0}% WR · {:.0}% PR",
-        suggestion.meta_win_rate * 100.0,
-        suggestion.pick_rate * 100.0
+        "{swing} · {:.0}% WR{reason}",
+        suggestion.meta_win_rate * 100.0
     )
 }
 

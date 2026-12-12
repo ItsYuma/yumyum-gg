@@ -98,7 +98,7 @@ pub fn normalize_duration_secs(raw: u32) -> u32 {
 
 pub fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) YumYum.gg/0.1")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) YumBao.gg/0.1")
         .timeout(std::time::Duration::from_secs(12))
         .connect_timeout(std::time::Duration::from_secs(8))
         .pool_max_idle_per_host(4)

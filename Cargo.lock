@@ -6511,11 +6511,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "yumyum-collector"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "urlencoding",
+ "yumyum-core",
+]
+
+[[package]]
 name = "yumyum-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "flate2",
  "rustc-hash 2.1.4",
  "serde",
  "serde_json",

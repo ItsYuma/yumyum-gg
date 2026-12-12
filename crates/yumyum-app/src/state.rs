@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
 
+use crate::matrix_io::{self, MatrixFetchFailure};
 use gpui::Context;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::runtime::Handle;
@@ -11,15 +12,15 @@ use tokio::sync::{RwLock, mpsc, watch};
 use yumyum_core::{
     AppConfig, AppHotkey, AppRuntimeEvent, BuildProgress, BuildProvider, ChampSelectState,
     ChampionBuild, ChampionCatalog, ChampionMatchupIntel, ChampionPoolEntry, DataSourceMode,
-    DraftMetaTable, DraftQuestion, GameId, GameflowPhase, GoldDiffPoint, GoldDiffSnapshot,
-    ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect, LiveGameScouting, LiveGameState,
-    LiveItem, LivePlayer, LocalMasteryEntry, LocalSummoner, LpSnapshot, MatchDetail,
+    DraftMatrixIndex, DraftMetaTable, DraftQuestion, GameId, GameflowPhase, GoldDiffPoint,
+    GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect, LiveGameScouting,
+    LiveGameState, LiveItem, LivePlayer, LocalMasteryEntry, LocalSummoner, LpSnapshot, MatchDetail,
     MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode, PlayerProfile,
     PlayerTag, PostGameSummary, ProfileLossColor, ProfileProvider, ProfileWinColor, QueueType,
     RankedEntry, Region, RiotId, Role, TagSentiment, TeamObjectives, TeamSide, ThemeId,
     apply_sandbox_bench_swap, apply_sandbox_champion, compute_build_progress, compute_cs_per_min,
-    compute_gold_diff, draft_stage, next_lane, sample_draft_state, sample_post_game_summary,
-    strip_riot_tag,
+    compute_gold_diff, default_draft_matrix_url, draft_stage, next_lane, patch_family, same_patch,
+    sample_draft_state, sample_post_game_summary, strip_riot_tag,
 };
 use yumyum_providers::HybridProvider;
 use yumyum_riot::LcuClient;
@@ -214,6 +215,11 @@ pub(crate) enum AppEvent {
         request: u64,
         result: std::result::Result<DraftMetaTable, String>,
     },
+    DraftMatrixReady {
+        request: u64,
+        quiet: bool,
+        result: std::result::Result<FetchedDraftMatrix, MatrixFetchFailure>,
+    },
     DraftMatchupReady {
         champion_id: u32,
         role: Role,
@@ -236,6 +242,18 @@ pub(crate) enum AppEvent {
         request: u64,
         result: std::result::Result<PathBuf, String>,
     },
+}
+
+pub(crate) struct FetchedDraftMatrix {
+    pub index: Arc<DraftMatrixIndex>,
+    pub patch: String,
+    pub source: String,
+    pub payload: Vec<u8>,
+}
+
+enum MatrixJob {
+    Url(String),
+    File(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,7 +323,14 @@ pub(crate) struct AppState {
     pub draft_search: String,
     pub draft_role_override: Option<Role>,
     pub enemy_lane_overrides: FxHashMap<u32, Role>,
+    pub ally_lane_overrides: FxHashMap<u32, Role>,
     pub draft_status: Option<String>,
+    pub draft_matrix: Option<Arc<DraftMatrixIndex>>,
+    pub draft_matrix_source: Option<String>,
+    pub draft_matrix_status: Option<String>,
+    pub draft_matrix_note: Option<String>,
+    pub draft_matrix_loading: bool,
+    draft_matrix_fetched_at: Option<i64>,
 
     pub current_profile: Option<PlayerProfile>,
     pub profile_loading: bool,
@@ -372,6 +397,7 @@ pub(crate) struct AppState {
     draft_roster_attempted: bool,
     draft_matchup_inflight: FxHashSet<(u32, Role)>,
     draft_matchup_failed: FxHashSet<(u32, Role)>,
+    draft_matrix_request: u64,
 }
 
 impl AppState {
@@ -439,7 +465,14 @@ impl AppState {
             draft_search: String::new(),
             draft_role_override: None,
             enemy_lane_overrides: FxHashMap::default(),
+            ally_lane_overrides: FxHashMap::default(),
             draft_status: None,
+            draft_matrix: None,
+            draft_matrix_source: None,
+            draft_matrix_status: None,
+            draft_matrix_note: None,
+            draft_matrix_loading: false,
+            draft_matrix_fetched_at: None,
             current_profile: None,
             profile_loading: false,
             profile_error: None,
@@ -500,7 +533,9 @@ impl AppState {
             draft_roster_attempted: false,
             draft_matchup_inflight: FxHashSet::default(),
             draft_matchup_failed: FxHashSet::default(),
+            draft_matrix_request: 0,
         };
+        state.load_cached_draft_matrix();
         state.refresh_overlay_flags();
         state
     }
@@ -516,6 +551,11 @@ impl AppState {
             AppEvent::ScoutingReady { request, result } => self.apply_scouting(request, result),
             AppEvent::BuildsReady { request, result } => self.apply_builds(request, result),
             AppEvent::DraftMetaReady { request, result } => self.apply_draft_meta(request, result),
+            AppEvent::DraftMatrixReady {
+                request,
+                quiet,
+                result,
+            } => self.apply_draft_matrix(request, quiet, result),
             AppEvent::DraftMatchupReady {
                 champion_id,
                 role,
@@ -1371,6 +1411,178 @@ impl AppState {
         self.finish(Change::Desktop, cx);
     }
 
+    pub fn boot_draft_matrix(&mut self, cx: &mut Context<Self>) {
+        if self.draft_matrix_needs_refresh() {
+            self.spawn_matrix_job(MatrixJob::Url(self.config.draft_matrix_url.clone()), true);
+            self.finish(Change::Desktop, cx);
+        }
+    }
+
+    pub fn refresh_draft_matrix(&mut self, cx: &mut Context<Self>) {
+        self.draft_matrix_note = None;
+        self.spawn_matrix_job(MatrixJob::Url(self.config.draft_matrix_url.clone()), false);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn import_draft_matrix_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = yumyum_win32::open_draft_matrix_file() else {
+            return;
+        };
+        self.draft_matrix_note = None;
+        self.spawn_matrix_job(MatrixJob::File(path), false);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn clear_draft_matrix(&mut self, cx: &mut Context<Self>) {
+        self.draft_matrix_request = self.draft_matrix_request.wrapping_add(1);
+        self.draft_matrix_loading = false;
+        self.draft_matrix = None;
+        self.draft_matrix_source = None;
+        self.draft_matrix_fetched_at = None;
+        self.draft_matrix_note = None;
+        self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
+        if let Err(err) = self.storage.clear_draft_matrix() {
+            self.draft_matrix_note = Some(format!("Couldn't clear the cached matrix: {err}"));
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_draft_matrix_url(&mut self, url: String, cx: &mut Context<Self>) {
+        let trimmed = url.trim();
+        let url = if trimmed.is_empty() {
+            default_draft_matrix_url()
+        } else {
+            trimmed.to_string()
+        };
+        if self.config.draft_matrix_url == url {
+            return;
+        }
+        self.config.draft_matrix_url = url;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn draft_matrix_status_line(&self) -> String {
+        if self.draft_matrix_loading {
+            return "Refreshing the 5v5 matrix".to_string();
+        }
+        if let Some(index) = &self.draft_matrix {
+            return matrix_status_line(index);
+        }
+        self.draft_matrix_status
+            .clone()
+            .unwrap_or_else(|| "Not loaded (using OP.GG MCP)".to_string())
+    }
+
+    pub fn draft_matrix_caption(&self) -> Option<String> {
+        let summary = self.draft_matrix.as_ref()?.summary();
+        let patch = patch_family(&summary.patch);
+        if patch.is_empty() {
+            Some("5v5 Matrix".to_string())
+        } else {
+            Some(format!("5v5 Matrix · {patch}"))
+        }
+    }
+
+    fn load_cached_draft_matrix(&mut self) {
+        match self.storage.load_draft_matrix() {
+            Ok(Some(stored)) => match yumyum_core::DraftMatrix::from_bytes(&stored.payload) {
+                Ok(matrix) => {
+                    let index = Arc::new(matrix.index());
+                    self.draft_matrix_status = Some(matrix_status_line(&index));
+                    self.draft_matrix_source = Some(stored.source);
+                    self.draft_matrix_fetched_at = Some(stored.fetched_at_epoch);
+                    self.draft_matrix = Some(index);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "cached draft matrix could not be read");
+                    self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
+                }
+            },
+            Ok(None) => {
+                self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not read the draft matrix cache");
+                self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
+            }
+        }
+    }
+
+    fn draft_matrix_needs_refresh(&self) -> bool {
+        let Some(index) = &self.draft_matrix else {
+            return true;
+        };
+        let summary = index.summary();
+        if !self.ddragon_patch.is_empty() && !same_patch(&summary.patch, &self.ddragon_patch) {
+            return true;
+        }
+        let Some(fetched) = self.draft_matrix_fetched_at else {
+            return true;
+        };
+        unix_now().saturating_sub(fetched) > 86_400
+    }
+
+    fn spawn_matrix_job(&mut self, job: MatrixJob, quiet: bool) {
+        if self.draft_matrix_loading {
+            return;
+        }
+        self.draft_matrix_loading = true;
+        self.draft_matrix_request = self.draft_matrix_request.wrapping_add(1);
+        let request = self.draft_matrix_request;
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = load_matrix_job(job).await;
+            let _ = tx
+                .send(AppEvent::DraftMatrixReady {
+                    request,
+                    quiet,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    fn apply_draft_matrix(
+        &mut self,
+        request: u64,
+        quiet: bool,
+        result: std::result::Result<FetchedDraftMatrix, MatrixFetchFailure>,
+    ) -> Change {
+        if request != self.draft_matrix_request {
+            return Change::Silent;
+        }
+        self.draft_matrix_loading = false;
+        match result {
+            Ok(fetched) => {
+                if let Err(err) = self.storage.save_draft_matrix(
+                    &fetched.patch,
+                    &fetched.source,
+                    &fetched.payload,
+                ) {
+                    tracing::warn!(error = %err, "could not cache the draft matrix");
+                }
+                self.draft_matrix_fetched_at = Some(unix_now());
+                self.draft_matrix_source = Some(fetched.source);
+                self.draft_matrix_status = Some(matrix_status_line(&fetched.index));
+                self.draft_matrix_note = None;
+                self.draft_matrix = Some(fetched.index);
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, quiet, "draft matrix refresh skipped");
+                if !quiet {
+                    self.draft_matrix_note =
+                        Some(matrix_failure_note(&err, self.draft_matrix.is_some()));
+                }
+                if self.draft_matrix.is_none() {
+                    self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
+                }
+            }
+        }
+        Change::Desktop
+    }
+
     pub fn load_sample_draft(&mut self, cx: &mut Context<Self>) {
         self.install_sample_draft();
         self.finish(Change::Desktop, cx);
@@ -1432,6 +1644,58 @@ impl AppState {
         self.enemy_lane_overrides
             .insert(champion_id, next_lane(current));
         self.queue_relevant_matchups();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn move_draft_seat(
+        &mut self,
+        enemy_side: bool,
+        from_role: Role,
+        to_role: Role,
+        cx: &mut Context<Self>,
+    ) {
+        if from_role == to_role {
+            return;
+        }
+        let Some(analysis) = self.current_draft_analysis() else {
+            return;
+        };
+        let seats = if enemy_side {
+            &analysis.enemies.seats
+        } else {
+            &analysis.allies.seats
+        };
+        let Some(src_seat) = seats.iter().find(|seat| seat.role == from_role) else {
+            return;
+        };
+        let Some(dst_seat) = seats.iter().find(|seat| seat.role == to_role) else {
+            return;
+        };
+        if src_seat.champion_id == 0 {
+            return;
+        }
+        let src_id = src_seat.champion_id;
+        let dst_id = dst_seat.champion_id;
+        let src_local = src_seat.is_local;
+        let dst_local = dst_seat.is_local;
+        let overrides = if enemy_side {
+            &mut self.enemy_lane_overrides
+        } else {
+            &mut self.ally_lane_overrides
+        };
+        overrides.insert(src_id, to_role);
+        if dst_id != 0 {
+            overrides.insert(dst_id, from_role);
+        }
+        if !enemy_side {
+            if src_local {
+                self.draft_role_override = Some(to_role);
+            } else if dst_local {
+                self.draft_role_override = Some(from_role);
+            }
+        }
+        self.queue_relevant_matchups();
+        self.prefetch_draft_icons();
         self.finish(Change::Desktop, cx);
     }
 
@@ -1516,7 +1780,9 @@ impl AppState {
             question,
             role_override: self.draft_role_override,
             enemy_lane_overrides: &self.enemy_lane_overrides,
+            ally_lane_overrides: &self.ally_lane_overrides,
             show_hover_picks: self.config.draft_show_hover_picks,
+            matrix: self.draft_matrix.as_deref(),
         }))
     }
 
@@ -2016,6 +2282,9 @@ impl AppState {
                     self.active_tab = AppTab::Draft;
                     self.draft_sandbox = false;
                 }
+                if self.champ_select.is_none() {
+                    self.clear_draft_lane_overrides();
+                }
                 self.champ_select = Some(champ_select);
                 self.queue_draft_meta(false);
                 self.queue_draft_roster();
@@ -2509,6 +2778,11 @@ impl AppState {
         Change::Desktop
     }
 
+    fn clear_draft_lane_overrides(&mut self) {
+        self.enemy_lane_overrides.clear();
+        self.ally_lane_overrides.clear();
+    }
+
     fn install_sample_draft(&mut self) {
         let state = {
             let catalog = self
@@ -2519,7 +2793,7 @@ impl AppState {
         };
         self.sandbox_state = state;
         self.draft_sandbox = true;
-        self.enemy_lane_overrides.clear();
+        self.clear_draft_lane_overrides();
         self.draft_role_override = Some(self.sandbox_state.local_role);
         self.draft_question = None;
         self.queue_draft_meta(false);
@@ -4448,6 +4722,58 @@ pub(crate) fn preview_build() -> ChampionBuild {
             matches: 1900,
         }],
     }
+}
+
+fn matrix_status_line(index: &DraftMatrixIndex) -> String {
+    let summary = index.summary();
+    format!(
+        "Patch {} · {} matches · {} pairs",
+        summary.patch, summary.matches_analyzed, summary.pair_count
+    )
+}
+
+fn matrix_failure_note(err: &MatrixFetchFailure, loaded: bool) -> String {
+    match err {
+        MatrixFetchFailure::NotFound if loaded => "No newer matrix is published yet.".to_string(),
+        MatrixFetchFailure::NotFound => "No matrix is published at this URL yet.".to_string(),
+        MatrixFetchFailure::Offline if loaded => {
+            "Couldn't reach the matrix URL. The cached matrix is still in use.".to_string()
+        }
+        MatrixFetchFailure::Offline => "Couldn't reach the matrix URL.".to_string(),
+        MatrixFetchFailure::Other(message) if loaded => {
+            format!("Couldn't refresh the matrix. The cached copy is still in use. {message}")
+        }
+        MatrixFetchFailure::Other(message) => format!("Couldn't load the matrix. {message}"),
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+async fn load_matrix_job(
+    job: MatrixJob,
+) -> std::result::Result<FetchedDraftMatrix, MatrixFetchFailure> {
+    let (bytes, source) = match job {
+        MatrixJob::Url(url) => {
+            let bytes = matrix_io::download_matrix(&url).await?;
+            (bytes, url)
+        }
+        MatrixJob::File(path) => {
+            let bytes = matrix_io::read_matrix_file(&path).await?;
+            (bytes, path.display().to_string())
+        }
+    };
+    let decoded = matrix_io::decode_matrix(&bytes)?;
+    Ok(FetchedDraftMatrix {
+        index: Arc::new(decoded.index),
+        patch: decoded.matrix.patch,
+        source,
+        payload: bytes,
+    })
 }
 
 #[cfg(test)]

@@ -41,6 +41,11 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             flash_on_f: state.config.flash_on_f,
             draft_auto_switch: state.config.draft_auto_switch,
             draft_show_hovers: state.config.draft_show_hover_picks,
+            matrix_status: state.draft_matrix_status_line(),
+            matrix_note: state.draft_matrix_note.clone(),
+            matrix_source: state.draft_matrix_source.clone(),
+            matrix_loaded: state.draft_matrix.is_some(),
+            matrix_loading: state.draft_matrix_loading,
             post_game_auto_switch: state.config.post_game_auto_switch,
             status: state.settings_status.clone(),
             update: state.update_phase.clone(),
@@ -64,7 +69,7 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
         .child(performance_card(&model, cx))
         .child(overlay_card(&model, cx))
         .child(import_card(&model, cx))
-        .child(draft_card(&model, cx))
+        .child(draft_card(&model, view.matrix_url_input.clone(), cx))
         .child(post_game_card(&model, cx))
         .into_any_element()
 }
@@ -97,6 +102,11 @@ struct SettingsModel {
     flash_on_f: bool,
     draft_auto_switch: bool,
     draft_show_hovers: bool,
+    matrix_status: String,
+    matrix_note: Option<String>,
+    matrix_source: Option<String>,
+    matrix_loaded: bool,
+    matrix_loading: bool,
     post_game_auto_switch: bool,
     status: Option<String>,
     update: UpdatePhase,
@@ -673,7 +683,7 @@ fn import_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyEl
         .gap(px(8.))
         .child(section_label("LCU AUTO-IMPORT"))
         .child(muted(
-            "When a champ-select build changes, YumYum writes only the pieces you enable: one rune page, the item set, and the current spell selection.",
+            "When a champ-select build changes, YumBao writes only the pieces you enable: one rune page, the item set, and the current spell selection.",
         ))
         .child(
             div()
@@ -708,14 +718,23 @@ fn import_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyEl
         .into_any_element()
 }
 
-fn draft_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn draft_card(
+    model: &SettingsModel,
+    matrix_url: Entity<TextInput>,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let refresh_label = if model.matrix_loading {
+        "Refreshing"
+    } else {
+        "Refresh from GitHub"
+    };
     card()
         .flex()
         .flex_col()
         .gap(px(8.))
         .child(section_label("DRAFT ASSISTANT"))
         .child(muted(
-            "Opens the Draft tab when champ select starts, and shows hovered champions before they lock. Suggestions use OP.GG meta, Riot mastery, and a local team curve.",
+            "Opens the Draft tab when champ select starts, and shows hovered champions before they lock. Suggestions use OP.GG, your mastery, and a 5v5 matrix when one is loaded.",
         ))
         .child(
             div()
@@ -737,6 +756,82 @@ fn draft_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyEle
                     |state, on, cx| state.set_draft_show_hovers(on, cx),
                 )),
         )
+        .child(section_label("5v5 MATRIX"))
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme::text_primary())
+                .child(t(model.matrix_status.clone())),
+        )
+        .when(model.matrix_source.is_some(), |card| {
+            card.child(muted(model.matrix_source.clone().unwrap_or_default()))
+        })
+        .when(model.matrix_note.is_some(), |card| {
+            let note = model.matrix_note.clone().unwrap_or_default();
+            let warn = note.starts_with("Couldn't");
+            card.child(
+                div()
+                    .text_sm()
+                    .text_color(if warn {
+                        theme::amber_warn()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(t(note)),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .flex_wrap()
+                .child(pill_button(
+                    "draft-matrix-refresh",
+                    refresh_label,
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.refresh_draft_matrix(cx));
+                    }),
+                ))
+                .child(pill_button(
+                    "draft-matrix-import",
+                    "Import .json.gz",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.import_draft_matrix_file(cx));
+                    }),
+                ))
+                .when(model.matrix_loaded, |row| {
+                    row.child(pill_button(
+                        "draft-matrix-clear",
+                        "Clear",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.clear_draft_matrix(cx));
+                        }),
+                    ))
+                }),
+        )
+        .child(matrix_url)
+        .child(pill_button(
+            "draft-matrix-save-url",
+            "Save URL",
+            false,
+            cx.listener(|this, _, _, cx| {
+                let url = this.matrix_url_input.read(cx).content().to_string();
+                this.state
+                    .update(cx, |state, cx| state.set_draft_matrix_url(url, cx));
+                let stored = this.state.read(cx).config.draft_matrix_url.clone();
+                this.matrix_url_input.update(cx, |input, cx| {
+                    if input.content() != stored {
+                        input.set_text_silent(stored, cx);
+                    }
+                });
+            }),
+        ))
         .into_any_element()
 }
 

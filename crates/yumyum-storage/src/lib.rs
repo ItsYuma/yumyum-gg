@@ -17,7 +17,7 @@ use yumyum_core::{
     compute_lp_delta,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_RECENT_SEARCHES_PER_GAME: i64 = 8;
 
 /// Shared, cloneable handle to the YumYum.gg database.
@@ -297,6 +297,52 @@ impl Storage {
             params![table.patch, json, updated_at],
         )
         .context("upsert draft meta")?;
+        Ok(())
+    }
+
+    /// Loads the singleton cached draft matrix, gzip or plain JSON bytes included.
+    pub fn load_draft_matrix(&self) -> Result<Option<StoredDraftMatrix>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT patch, fetched_at_epoch, source, payload
+             FROM draft_matrix_cache
+             WHERE id = 1",
+            [],
+            |row| {
+                Ok(StoredDraftMatrix {
+                    patch: row.get(0)?,
+                    fetched_at_epoch: row.get(1)?,
+                    source: row.get(2)?,
+                    payload: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .context("read draft matrix cache")
+    }
+
+    /// Replaces the cached matrix. `payload` is the original file bytes.
+    pub fn save_draft_matrix(&self, patch: &str, source: &str, payload: &[u8]) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO draft_matrix_cache (id, patch, fetched_at_epoch, source, payload)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                patch = excluded.patch,
+                fetched_at_epoch = excluded.fetched_at_epoch,
+                source = excluded.source,
+                payload = excluded.payload",
+            params![patch, unix_secs(), source, payload],
+        )
+        .context("save draft matrix cache")?;
+        Ok(())
+    }
+
+    /// Drops the cached matrix so draft scoring uses OP.GG only.
+    pub fn clear_draft_matrix(&self) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM draft_matrix_cache WHERE id = 1", [])
+            .context("clear draft matrix cache")?;
         Ok(())
     }
 
@@ -697,6 +743,9 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
     if version < 3 {
         tx.execute_batch(SCHEMA_V3).context("apply schema v3")?;
     }
+    if version < 4 {
+        tx.execute_batch(SCHEMA_V4).context("apply schema v4")?;
+    }
     tx.execute(
         "INSERT INTO schema_meta (id, version) VALUES (1, ?1)
          ON CONFLICT(id) DO UPDATE SET version = excluded.version",
@@ -797,6 +846,25 @@ CREATE TABLE IF NOT EXISTS draft_meta_cache (
     updated_at INTEGER NOT NULL
 );
 ";
+
+const SCHEMA_V4: &str = "
+CREATE TABLE IF NOT EXISTS draft_matrix_cache (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    patch TEXT NOT NULL,
+    fetched_at_epoch INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    payload BLOB NOT NULL
+);
+";
+
+/// One cached pairwise draft matrix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDraftMatrix {
+    pub patch: String,
+    pub fetched_at_epoch: i64,
+    pub source: String,
+    pub payload: Vec<u8>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -1333,7 +1401,7 @@ mod tests {
     #[test]
     fn schema_is_versioned_and_file_pragmas_survive_reopen() {
         let storage = memory();
-        assert_eq!(schema_version(&storage), 3);
+        assert_eq!(schema_version(&storage), 4);
         for table in [
             "schema_meta",
             "app_config",
@@ -1344,6 +1412,7 @@ mod tests {
             "recent_searches",
             "tft_comps_cache",
             "draft_meta_cache",
+            "draft_matrix_cache",
         ] {
             assert!(table_exists(&storage, table), "missing table {table}");
         }
@@ -1386,12 +1455,12 @@ mod tests {
             assert_eq!(pragma_string(&file_db, "journal_mode"), "wal");
             assert_low_ram_pragmas(&file_db);
             assert_eq!(mmap_size(&file_db), Some(0));
-            assert_eq!(schema_version(&file_db), 3);
+            assert_eq!(schema_version(&file_db), 4);
             file_db.save_config(&cfg).unwrap();
         }
         let reopened = Storage::open_path(&path).unwrap();
         assert_eq!(reopened.load_config().unwrap(), cfg);
-        assert_eq!(schema_version(&reopened), 3);
+        assert_eq!(schema_version(&reopened), 4);
         assert_eq!(pragma_string(&reopened, "journal_mode"), "wal");
     }
 
@@ -1425,9 +1494,10 @@ mod tests {
         }
 
         let storage = Storage::open_path(&path).unwrap();
-        assert_eq!(schema_version(&storage), 3);
+        assert_eq!(schema_version(&storage), 4);
         assert!(table_exists(&storage, "cached_builds"));
         assert!(table_exists(&storage, "draft_meta_cache"));
+        assert!(table_exists(&storage, "draft_matrix_cache"));
         assert_eq!(storage.load_config().unwrap(), AppConfig::default());
         let (patch, json) = storage
             .get_ddragon_cache("items", Some("14.1.1"))
@@ -1437,9 +1507,37 @@ mod tests {
         assert_eq!(json, "{}");
 
         let again = Storage::open_path(&path).unwrap();
-        assert_eq!(schema_version(&again), 3);
+        assert_eq!(schema_version(&again), 4);
         assert!(table_exists(&again, "cached_builds"));
         assert!(table_exists(&again, "draft_meta_cache"));
+        assert!(table_exists(&again, "draft_matrix_cache"));
+    }
+
+    #[test]
+    fn draft_matrix_cache_round_trips_and_clears() {
+        let storage = memory();
+        assert!(storage.load_draft_matrix().unwrap().is_none());
+        let payload = vec![0x1f, 0x8b, 1, 2, 3, 4];
+        storage
+            .save_draft_matrix(
+                "15.24",
+                "https://example.test/draft-matrix.json.gz",
+                &payload,
+            )
+            .unwrap();
+        let loaded = storage.load_draft_matrix().unwrap().unwrap();
+        assert_eq!(loaded.patch, "15.24");
+        assert_eq!(loaded.source, "https://example.test/draft-matrix.json.gz");
+        assert_eq!(loaded.payload, payload);
+        assert!(loaded.fetched_at_epoch > 0);
+
+        storage.save_draft_matrix("15.25", "file", &[9, 9]).unwrap();
+        let replaced = storage.load_draft_matrix().unwrap().unwrap();
+        assert_eq!(replaced.patch, "15.25");
+        assert_eq!(replaced.payload, vec![9, 9]);
+
+        storage.clear_draft_matrix().unwrap();
+        assert!(storage.load_draft_matrix().unwrap().is_none());
     }
 
     #[test]

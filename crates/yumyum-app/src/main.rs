@@ -3,6 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod icons;
+mod matrix_io;
 mod shell;
 mod state;
 mod theme;
@@ -26,9 +27,9 @@ use crate::state::{AppDeps, AppEvent};
 
 fn main() {
     if let Err(err) = boot() {
-        let message = format!("YumYum.gg failed to start:\n\n{err:#}");
+        let message = format!("YumBao.gg failed to start:\n\n{err:#}");
         eprintln!("{message}");
-        yumyum_win32::show_error_dialog("YumYum.gg", &message);
+        yumyum_win32::show_error_dialog("YumBao.gg", &message);
         std::process::exit(1);
     }
 }
@@ -104,7 +105,7 @@ fn boot() -> anyhow::Result<()> {
         let _ = window_tx.try_send(AppRuntimeEvent::LeagueWindowChanged(rect));
     });
 
-    tracing::info!("YumYum.gg ready on a 2-thread runtime");
+    tracing::info!("YumBao.gg ready on a 2-thread runtime");
     shell::launch(LaunchArgs {
         deps: AppDeps {
             rt: runtime.handle().clone(),

@@ -23,7 +23,7 @@ impl DataDragonClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(8))
-            .user_agent("YumYum.gg/0.1")
+            .user_agent("YumBao.gg/0.1")
             .build()
             .context("build Data Dragon http client")?;
         Ok(Self { http })

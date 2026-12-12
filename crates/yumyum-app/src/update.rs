@@ -109,7 +109,7 @@ pub(crate) fn phase_summary(phase: &UpdatePhase) -> String {
         UpdatePhase::Idle => "Check GitHub for a newer Windows build.".into(),
         UpdatePhase::Checking { .. } => "Checking GitHub…".into(),
         UpdatePhase::Downloading(_) => {
-            "Downloading the update. YumYum will restart when it finishes.".into()
+            "Downloading the update. YumBao will restart when it finishes.".into()
         }
         UpdatePhase::Failed { message, .. } => message.clone(),
         UpdatePhase::Ready(offer) => offer.summary.clone(),
@@ -272,7 +272,7 @@ fn schedule_relaunch_inner(staged: &Path) -> Result<()> {
             Err(restore_err) => {
                 tracing::error!(error = %restore_err, "update rollback failed");
                 bail!(
-                    "The update is in place, but the restart helper didn't start. Start YumYum again."
+                    "The update is in place, but the restart helper didn't start. Start YumBao again."
                 );
             }
         }
@@ -283,7 +283,7 @@ fn schedule_relaunch_inner(staged: &Path) -> Result<()> {
 
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .user_agent(concat!("YumYum.gg/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("YumBao.gg/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(120))
         .redirect(redirect_policy())
@@ -466,7 +466,7 @@ fn replace_executable(staged: &Path, target: &Path) -> Result<()> {
 
 fn restore_or_explain(target: &Path) -> Result<()> {
     restore_backup(target)
-        .context("The previous program could not be restored. Start the .old file next to YumYum.")
+        .context("The previous program could not be restored. Start the .old file next to YumBao.")
 }
 
 fn restore_backup(target: &Path) -> Result<()> {
@@ -481,12 +481,12 @@ fn restore_backup(target: &Path) -> Result<()> {
 fn ensure_can_replace(target: &Path) -> Result<()> {
     let Some(parent) = target.parent().filter(|path| !path.as_os_str().is_empty()) else {
         bail!(
-            "YumYum can't write next to its own program. Move the app to a folder you can write to, or use View on GitHub."
+            "YumBao can't write next to its own program. Move the app to a folder you can write to, or use View on GitHub."
         );
     };
     let probe = parent.join(format!(".yumyum-update-probe-{}", std::process::id()));
     std::fs::write(&probe, b"ok").context(
-        "YumYum can't write next to its own program. Move the app to a folder you can write to, or use View on GitHub.",
+        "YumBao can't write next to its own program. Move the app to a folder you can write to, or use View on GitHub.",
     )?;
     let _ = std::fs::remove_file(probe);
     Ok(())

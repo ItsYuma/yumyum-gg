@@ -239,6 +239,14 @@ pub struct AppConfig {
     pub draft_champion_pool: Vec<u32>,
     /// Champion ids used when the ban list filter is on.
     pub draft_ban_list: Vec<u32>,
+    /// Gzip JSON draft matrix published with the desktop app, or a custom URL.
+    #[serde(default = "default_draft_matrix_url")]
+    pub draft_matrix_url: String,
+}
+
+pub fn default_draft_matrix_url() -> String {
+    "https://github.com/ItsYuma/yumyum-gg/releases/download/draft-matrix/draft-matrix-latest.json.gz"
+        .to_string()
 }
 
 fn default_enabled() -> bool {
@@ -284,6 +292,7 @@ impl Default for AppConfig {
             draft_min_mastery: 0,
             draft_champion_pool: Vec::new(),
             draft_ban_list: Vec::new(),
+            draft_matrix_url: default_draft_matrix_url(),
         }
     }
 }
@@ -313,6 +322,7 @@ mod tests {
         assert_eq!(cfg.profile_loss_color, super::ProfileLossColor::Red);
         assert!(cfg.post_game_auto_switch);
         assert!(cfg.draft_auto_switch);
+        assert_eq!(cfg.draft_matrix_url, super::default_draft_matrix_url());
 
         let disabled: AppConfig =
             serde_json::from_str(r#"{"post_game_auto_switch":false}"#).unwrap();

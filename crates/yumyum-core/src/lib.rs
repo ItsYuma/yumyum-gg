@@ -1,6 +1,7 @@
 pub mod builds;
 pub mod config;
 pub mod draft;
+pub mod draft_matrix;
 pub mod game;
 pub mod gold;
 pub mod items;
@@ -12,6 +13,7 @@ pub mod traits;
 pub use builds::*;
 pub use config::*;
 pub use draft::*;
+pub use draft_matrix::*;
 pub use game::*;
 pub use gold::*;
 pub use items::*;
