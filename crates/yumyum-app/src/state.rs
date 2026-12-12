@@ -378,6 +378,8 @@ pub(crate) struct AppState {
     pub overlay_repaint_count: u64,
 
     pub api_key_draft: String,
+    pub yumyum_api_url_draft: String,
+    pub analytics_base_url_draft: String,
     pub settings_status: Option<String>,
     pub update_phase: UpdatePhase,
     update_request: u64,
@@ -426,6 +428,8 @@ impl AppState {
             _ => String::new(),
         };
         let api_key_draft = config.riot_api_key.clone().unwrap_or_default();
+        let yumyum_api_url_draft = config.yumyum_api_url.clone();
+        let analytics_base_url_draft = config.analytics_base_url.clone();
         let search_region = config.default_region;
         let active_game = config.active_game;
         let mut state = Self {
@@ -515,6 +519,8 @@ impl AppState {
             league_window_rect: None,
             overlay_repaint_count: 0,
             api_key_draft,
+            yumyum_api_url_draft,
+            analytics_base_url_draft,
             settings_status: None,
             update_phase: UpdatePhase::Idle,
             update_request: 0,
@@ -745,6 +751,14 @@ impl AppState {
 
     pub fn set_api_key_draft(&mut self, text: impl Into<String>) {
         self.api_key_draft = text.into();
+    }
+
+    pub fn set_yumyum_api_url_draft(&mut self, text: impl Into<String>) {
+        self.yumyum_api_url_draft = text.into();
+    }
+
+    pub fn set_analytics_base_url_draft(&mut self, text: impl Into<String>) {
+        self.analytics_base_url_draft = text.into();
     }
 
     pub fn set_champion_query(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
@@ -1079,10 +1093,11 @@ impl AppState {
         } else {
             Some(trimmed.to_string())
         };
+        self.config.yumyum_api_url = self.yumyum_api_url_draft.trim().to_string();
+        self.config.analytics_base_url = self.analytics_base_url_draft.trim().to_string();
         match self.persist_config() {
             Ok(()) => {
-                self.settings_status =
-                    Some("Saved. Data source, API key, and poll interval are live.".into());
+                self.settings_status = Some(self.saved_settings_line());
             }
             Err(err) => {
                 self.settings_status = Some(format!("Couldn't save settings: {err}"));
@@ -2832,10 +2847,12 @@ impl AppState {
         self.draft_meta_request = self.draft_meta_request.wrapping_add(1);
         let request = self.draft_meta_request;
         let provider = Arc::clone(&self.provider);
+        let queue = self.build_queue();
+        let rank = self.config.build_rank_bucket;
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
             let result = provider
-                .fetch_draft_meta()
+                .fetch_draft_meta_for(queue, rank)
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx.send(AppEvent::DraftMetaReady { request, result }).await;
@@ -3281,10 +3298,34 @@ impl AppState {
             .set_data_source_mode(self.config.data_source_mode);
         self.provider
             .set_riot_api_key(self.config.riot_api_key.clone());
+        self.provider.set_yumyum_api_config(
+            Some(self.config.yumyum_api_url.clone()),
+            self.config.yumyum_api_token.clone(),
+            Some(self.config.analytics_base_url.clone()),
+        );
         let _ = self.config_tx.send(self.config.clone());
         self.storage
             .save_config(&self.config)
             .map_err(|err| err.to_string())
+    }
+
+    fn saved_settings_line(&self) -> String {
+        let api = if self.provider.yumyum_api_configured() {
+            "YumYum API on"
+        } else {
+            "YumYum API off"
+        };
+        let cdn = if self.provider.yumyum_analytics_configured() {
+            "Analytics CDN on"
+        } else {
+            "Analytics CDN off"
+        };
+        let key = if self.provider.riot_key_set() {
+            "Riot key saved"
+        } else {
+            "no Riot key"
+        };
+        format!("Saved. {api}. {cdn}. {key}.")
     }
 
     fn note_settings(&mut self, result: std::result::Result<(), String>) {

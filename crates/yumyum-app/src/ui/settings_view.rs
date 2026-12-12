@@ -19,6 +19,8 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             profile_loss_color: state.config.profile_loss_color,
             mode: state.config.data_source_mode,
             key_set: state.provider.riot_key_set(),
+            yumyum_api: state.provider.yumyum_api_configured(),
+            yumyum_analytics: state.provider.yumyum_analytics_configured(),
             hibernate: state.config.hibernate_main_window_in_game,
             poll: state.config.lcd_poll_interval_ms,
             repaints: state.overlay_repaint_count,
@@ -65,7 +67,13 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             model.profile_loss_color,
             cx,
         ))
-        .child(source_card(&model, view.api_key_input.clone(), cx))
+        .child(source_card(
+            &model,
+            view.api_key_input.clone(),
+            view.yumyum_api_url_input.clone(),
+            view.analytics_url_input.clone(),
+            cx,
+        ))
         .child(performance_card(&model, cx))
         .child(overlay_card(&model, cx))
         .child(import_card(&model, cx))
@@ -80,6 +88,8 @@ struct SettingsModel {
     profile_loss_color: ProfileLossColor,
     mode: DataSourceMode,
     key_set: bool,
+    yumyum_api: bool,
+    yumyum_analytics: bool,
     hibernate: bool,
     poll: u64,
     repaints: u64,
@@ -319,6 +329,8 @@ fn color_swatch_pill(
 fn source_card(
     model: &SettingsModel,
     api_key: Entity<TextInput>,
+    yumyum_api_url: Entity<TextInput>,
+    analytics_url: Entity<TextInput>,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     card()
@@ -327,10 +339,10 @@ fn source_card(
         .gap(px(8.))
         .child(section_label("DATA SOURCE"))
         .child(muted(
-            "Champion icons and items come from Riot for each patch. An optional Riot API key loads profiles and live games. OP.GG supplies builds and public profiles. Builds stay cached for 24 hours and profiles for 15 minutes.",
+            "Champion icons and items come from Riot for each patch. Hybrid uses the YumYum API when a URL is set, then a Riot key, then OP.GG. YumYum API mode uses your API or an Analytics CDN and does not call OP.GG. Builds stay cached for 24 hours and profiles for 15 minutes.",
         ))
         .child(muted(
-            "Build & meta data powered by OP.GG (op.gg) with 24h local caching.",
+            "An Analytics CDN serves meta.json.gz, builds.json.gz, and matchups.json.gz from yumyum-collector --export-dir.",
         ))
         .child(
             div()
@@ -338,6 +350,12 @@ fn source_card(
                 .gap(px(6.))
                 .flex_wrap()
                 .child(mode_button("mode-hybrid", DataSourceMode::Hybrid, model.mode, cx))
+                .child(mode_button(
+                    "mode-yumyum",
+                    DataSourceMode::YumyumApiOnly,
+                    model.mode,
+                    cx,
+                ))
                 .child(mode_button(
                     "mode-riot",
                     DataSourceMode::RiotOfficialOnly,
@@ -351,17 +369,13 @@ fn source_card(
                     cx,
                 )),
         )
-        .child(muted(format!(
-            "Active route: {}{}",
-            data_source_label(model.mode),
-            if model.key_set {
-                " · Riot key saved"
-            } else {
-                " · no Riot key saved"
-            }
-        )))
+        .child(muted(source_status(model)))
         .child(section_label("RIOT API KEY"))
         .child(api_key)
+        .child(section_label("YUMYUM API URL"))
+        .child(yumyum_api_url)
+        .child(section_label("ANALYTICS CDN URL (OPTIONAL)"))
+        .child(analytics_url)
         .child(
             div().flex().items_center().gap(px(8.)).child(pill_button(
                 "save-settings",
@@ -381,6 +395,31 @@ fn source_card(
             )
         })
         .into_any_element()
+}
+
+fn source_status(model: &SettingsModel) -> String {
+    let api = if model.yumyum_api {
+        "YumYum API connected"
+    } else {
+        "YumYum API off"
+    };
+    let cdn = if model.yumyum_analytics {
+        "Analytics CDN set"
+    } else {
+        "Analytics CDN off"
+    };
+    let key = if model.key_set {
+        "Riot key saved"
+    } else {
+        "no Riot key saved"
+    };
+    format!(
+        "Active route: {} · {} · {} · {}",
+        data_source_label(model.mode),
+        api,
+        cdn,
+        key
+    )
 }
 
 fn mode_button(

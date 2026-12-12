@@ -1,18 +1,20 @@
 //! Seed, walk, and export. Requests stay sequential so the rate limiter is the clock.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use serde_json::Value;
-use yumyum_core::{Region, patch_family};
+use yumyum_core::{ChampionCatalog, Region, patch_family};
 
 use crate::Args;
-use crate::aggregate::PairTotals;
-use crate::limit::{AppLimiter, retry_after};
-use crate::parse::{self, ClassifyError, DraftRow, LeagueIdentity, SkipReason};
+use crate::aggregate::{AnalyticsAggregator, PairTotals};
+use crate::export::{self, write_bytes};
+use crate::items::{ItemClassifier, champions_from_ddragon};
+use crate::limit::{RouteLimiter, retry_after, route_from_url};
+use crate::parse::{self, ClassifyError, LeagueIdentity};
 use crate::store::Checkpoint;
+use crate::timeline::{apply_timeline, timeline_selected};
 
 const VERSIONS_URL: &str = "https://ddragon.leagueoflegends.com/api/versions.json";
 const DIVISIONS: &[&str] = &["I", "II", "III", "IV"];
@@ -31,11 +33,12 @@ pub async fn run(args: Args) -> Result<()> {
             .or(db.meta("regions")?.map(|value| split_csv(&value)))
             .unwrap_or_default();
         let totals = db.load_totals()?;
-        return write_matrix(&args, &patch, &regions, &totals);
+        return publish(&args, &db, &patch, &regions, &totals);
     }
 
-    let key = std::env::var("RIOT_API_KEY")
-        .context("Set RIOT_API_KEY to a Riot development key. The collector reads it from the environment and does not store it")?;
+    let key = std::env::var("RIOT_API_KEY").context(
+        "Set RIOT_API_KEY to a Riot development key. The collector reads it from the environment and does not store it",
+    )?;
     let key = key.trim().to_string();
     if key.is_empty() {
         bail!("RIOT_API_KEY is empty");
@@ -77,11 +80,17 @@ pub async fn run(args: Args) -> Result<()> {
     }
     db.set_meta("patch", &patch)?;
     db.set_meta("regions", &regions.join(","))?;
+    let (items, _) = ensure_catalogs(&client, &db).await;
 
     let already = db.collected_matches()?;
     println!(
-        "yumyum-collector: patch {patch}, target {}, regions {}, already {already} matches",
+        "yumyum-collector: patch {patch}, target {}, queues {}, regions {}, already {already} matches",
         args.target_matches,
+        args.queues
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
         regions.join(","),
     );
 
@@ -89,18 +98,30 @@ pub async fn run(args: Args) -> Result<()> {
         for region in &parsed_regions {
             seed_region(&mut riot, &db, *region, &tiers).await?;
         }
-        walk_players(&mut riot, &db, &patch, args.target_matches).await?;
+        walk_players(
+            &mut riot,
+            &db,
+            &patch,
+            args.target_matches,
+            &args.queues,
+            args.timeline_sample_rate,
+            &items,
+        )
+        .await?;
     }
 
     let totals = db.load_totals()?;
-    write_matrix(&args, &patch, &regions, &totals)
+    publish(&args, &db, &patch, &regions, &totals)
 }
 
-fn write_matrix(args: &Args, patch: &str, regions: &[String], totals: &PairTotals) -> Result<()> {
-    let generated = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
+fn publish(
+    args: &Args,
+    db: &Checkpoint,
+    patch: &str,
+    regions: &[String],
+    totals: &PairTotals,
+) -> Result<()> {
+    let generated = unix_now();
     let matrix = totals.to_matrix(patch, regions, args.min_pair_games, generated);
     let bytes = if args
         .out
@@ -112,7 +133,7 @@ fn write_matrix(args: &Args, patch: &str, regions: &[String], totals: &PairTotal
     } else {
         serde_json::to_vec(&matrix).context("encode draft matrix")?
     };
-    write_atomic(&args.out, &bytes)?;
+    write_bytes(&args.out, &bytes)?;
     println!(
         "yumyum-collector: wrote {} (patch {}, {} matches, {} ally pairs, {} enemy pairs)",
         args.out.display(),
@@ -121,7 +142,103 @@ fn write_matrix(args: &Args, patch: &str, regions: &[String], totals: &PairTotal
         matrix.ally_pairs.len(),
         matrix.enemy_pairs.len()
     );
+    let Some(dir) = &args.export_dir else {
+        return Ok(());
+    };
+    let (items, champions) = catalogs_from_db(db)
+        .unwrap_or_else(|| (ItemClassifier::fallback(), ChampionCatalog::default()));
+    let games = db.load_rich_matches()?;
+    let mut aggregator = AnalyticsAggregator::new(args.min_build_games, args.min_pair_games);
+    for game in &games {
+        aggregator.push(game);
+    }
+    let bundle = aggregator.finish(patch, regions, generated, &champions, &items);
+    export::write_bundle(dir, &matrix, &bundle)?;
+    println!(
+        "yumyum-collector: wrote analytics in {} ({} meta slices, {} builds, {} matchup cards, {} timeline matches)",
+        dir.display(),
+        bundle.meta.buckets.len(),
+        bundle.builds.entries.len(),
+        bundle.matchups.entries.len(),
+        bundle.builds.timeline_matches_analyzed
+    );
     Ok(())
+}
+
+fn catalogs_from_db(db: &Checkpoint) -> Option<(ItemClassifier, ChampionCatalog)> {
+    let items = db.meta("item_json").ok()??;
+    let champions = db.meta("champion_json").ok()??;
+    let classifier = ItemClassifier::from_ddragon_json(&items).ok()?;
+    let catalog = champions_from_ddragon(&champions).ok()?;
+    Some((classifier, catalog))
+}
+
+async fn ensure_catalogs(
+    client: &reqwest::Client,
+    db: &Checkpoint,
+) -> (ItemClassifier, ChampionCatalog) {
+    if let Some(cached) = catalogs_from_db(db) {
+        return cached;
+    }
+    match fetch_catalogs(client).await {
+        Ok((version, items_raw, champions_raw)) => {
+            let _ = db.set_meta("ddragon_version", &version);
+            let _ = db.set_meta("item_json", &items_raw);
+            let _ = db.set_meta("champion_json", &champions_raw);
+            match (
+                ItemClassifier::from_ddragon_json(&items_raw),
+                champions_from_ddragon(&champions_raw),
+            ) {
+                (Ok(items), Ok(champions)) => (items, champions),
+                _ => {
+                    eprintln!(
+                        "yumyum-collector: Data Dragon payload could not be parsed; using item heuristics"
+                    );
+                    (ItemClassifier::fallback(), ChampionCatalog::default())
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("yumyum-collector: Data Dragon unavailable ({err:#}); using item heuristics");
+            (ItemClassifier::fallback(), ChampionCatalog::default())
+        }
+    }
+}
+
+async fn fetch_catalogs(client: &reqwest::Client) -> Result<(String, String, String)> {
+    let version = latest_patch(client).await?;
+    let items = client
+        .get(format!(
+            "https://ddragon.leagueoflegends.com/cdn/{version}/data/en_US/item.json"
+        ))
+        .send()
+        .await
+        .context("fetch Data Dragon items")?
+        .error_for_status()
+        .context("Data Dragon items status")?
+        .text()
+        .await
+        .context("read Data Dragon items")?;
+    let champions = client
+        .get(format!(
+            "https://ddragon.leagueoflegends.com/cdn/{version}/data/en_US/champion.json"
+        ))
+        .send()
+        .await
+        .context("fetch Data Dragon champions")?
+        .error_for_status()
+        .context("Data Dragon champions status")?
+        .text()
+        .await
+        .context("read Data Dragon champions")?;
+    Ok((version, items, champions))
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 async fn latest_patch(client: &reqwest::Client) -> Result<String> {
@@ -155,7 +272,7 @@ async fn seed_region(
                 platform_base(region),
                 apex_path(&tier)
             );
-            ingest_league_page(riot, db, region, &url).await?;
+            ingest_league_page(riot, db, region, &url, &tier).await?;
             continue;
         }
         for division in DIVISIONS {
@@ -168,7 +285,7 @@ async fn seed_region(
                     "{}/lol/league/v4/entries/RANKED_SOLO_5x5/{tier}/{division}?page={page}",
                     platform_base(region)
                 );
-                let count = ingest_league_page(riot, db, region, &url).await?;
+                let count = ingest_league_page(riot, db, region, &url, &tier).await?;
                 if count < 205 {
                     break;
                 }
@@ -184,6 +301,7 @@ async fn ingest_league_page(
     db: &Checkpoint,
     region: Region,
     url: &str,
+    tier: &str,
 ) -> Result<usize> {
     let body = riot.get_text(url).await?;
     if body.is_empty() {
@@ -195,10 +313,12 @@ async fn ingest_league_page(
     for entry in entries {
         count += 1;
         match parse::league_identity(entry) {
-            Some(LeagueIdentity::Puuid(puuid)) => db.enqueue_puuid(&puuid, region.platform_id())?,
+            Some(LeagueIdentity::Puuid(puuid)) => {
+                db.enqueue_puuid_with_tier(&puuid, region.platform_id(), tier)?
+            }
             Some(LeagueIdentity::SummonerId(summoner_id)) => {
                 if let Some(puuid) = summoner_puuid(riot, region, &summoner_id).await? {
-                    db.enqueue_puuid(&puuid, region.platform_id())?;
+                    db.enqueue_puuid_with_tier(&puuid, region.platform_id(), tier)?;
                 }
             }
             None => {}
@@ -230,7 +350,15 @@ async fn summoner_puuid(
         .map(str::to_string))
 }
 
-async fn walk_players(riot: &mut Riot, db: &Checkpoint, patch: &str, target: u32) -> Result<()> {
+async fn walk_players(
+    riot: &mut Riot,
+    db: &Checkpoint,
+    patch: &str,
+    target: u32,
+    queues: &[u32],
+    timeline_sample_rate: f32,
+    items: &ItemClassifier,
+) -> Result<()> {
     let started = Instant::now();
     let baseline = db.collected_matches()?;
     let mut collected = baseline;
@@ -243,7 +371,7 @@ async fn walk_players(riot: &mut Riot, db: &Checkpoint, patch: &str, target: u32
             break;
         };
         let region = parse_region(&region_id)?;
-        let ids = match_ids(riot, region, &puuid).await?;
+        let ids = match_ids(riot, region, &puuid, queues).await?;
         for match_id in ids {
             if collected >= target {
                 break;
@@ -251,11 +379,24 @@ async fn walk_players(riot: &mut Riot, db: &Checkpoint, patch: &str, target: u32
             if db.has_seen(&match_id)? {
                 continue;
             }
-            match fetch_match(riot, region, &match_id, patch).await? {
+            match fetch_match(riot, region, &match_id, patch, queues).await? {
                 Fetch::Missing => db.remember_skipped(&match_id)?,
                 Fetch::Skipped => db.remember_skipped(&match_id)?,
-                Fetch::Kept(rows) => {
-                    db.store_match(&match_id, &rows, region.platform_id())?;
+                Fetch::Kept(mut game) => {
+                    if timeline_selected(&match_id, timeline_sample_rate) {
+                        let url = format!(
+                            "{}/lol/match/v5/matches/{}/timeline",
+                            regional_base(region),
+                            urlencoding::encode(&match_id)
+                        );
+                        let body = riot.get_text(&url).await?;
+                        if !body.is_empty()
+                            && let Err(err) = apply_timeline(&mut game, &body, items)
+                        {
+                            eprintln!("yumyum-collector: timeline {match_id}: {err}");
+                        }
+                    }
+                    db.store_rich_match(&match_id, &game, region.platform_id())?;
                     collected = collected.saturating_add(1);
                     since_log = since_log.saturating_add(1);
                     if since_log >= 25 {
@@ -276,20 +417,30 @@ async fn walk_players(riot: &mut Riot, db: &Checkpoint, patch: &str, target: u32
 enum Fetch {
     Missing,
     Skipped,
-    Kept(Vec<DraftRow>),
+    Kept(crate::parse::RichMatch),
 }
 
-async fn match_ids(riot: &mut Riot, region: Region, puuid: &str) -> Result<Vec<String>> {
-    let url = format!(
-        "{}/lol/match/v5/matches/by-puuid/{}/ids?queue=420&start=0&count=40",
-        regional_base(region),
-        urlencoding::encode(puuid)
-    );
-    let body = riot.get_text(&url).await?;
-    if body.is_empty() {
-        return Ok(Vec::new());
+async fn match_ids(
+    riot: &mut Riot,
+    region: Region,
+    puuid: &str,
+    queues: &[u32],
+) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for queue in queues {
+        let url = format!(
+            "{}/lol/match/v5/matches/by-puuid/{}/ids?queue={queue}&start=0&count=40",
+            regional_base(region),
+            urlencoding::encode(puuid)
+        );
+        let body = riot.get_text(&url).await?;
+        if body.is_empty() {
+            continue;
+        }
+        let page: Vec<String> = serde_json::from_str(&body).context("decode match ids")?;
+        ids.extend(page);
     }
-    serde_json::from_str(&body).context("decode match ids")
+    Ok(ids)
 }
 
 async fn fetch_match(
@@ -297,6 +448,7 @@ async fn fetch_match(
     region: Region,
     match_id: &str,
     patch: &str,
+    queues: &[u32],
 ) -> Result<Fetch> {
     let url = format!(
         "{}/lol/match/v5/matches/{}",
@@ -307,11 +459,9 @@ async fn fetch_match(
     if body.is_empty() {
         return Ok(Fetch::Missing);
     }
-    match parse::classify_match(&body, patch) {
-        Ok(rows) => Ok(Fetch::Kept(rows)),
-        Err(ClassifyError::Skip(
-            SkipReason::Remake | SkipReason::Patch | SkipReason::Queue | SkipReason::Roster,
-        )) => Ok(Fetch::Skipped),
+    match parse::parse_rich_match(&body, patch, queues) {
+        Ok(game) => Ok(Fetch::Kept(game)),
+        Err(ClassifyError::Skip(_)) => Ok(Fetch::Skipped),
         Err(ClassifyError::Parse(message)) => {
             eprintln!("yumyum-collector: skip {match_id}: {message}");
             Ok(Fetch::Skipped)
@@ -350,7 +500,7 @@ fn format_duration(total: u64) -> String {
 struct Riot {
     client: reqwest::Client,
     key: String,
-    limiter: AppLimiter,
+    limiter: RouteLimiter,
 }
 
 impl Riot {
@@ -358,14 +508,15 @@ impl Riot {
         Self {
             client,
             key,
-            limiter: AppLimiter::baseline(),
+            limiter: RouteLimiter::new(),
         }
     }
 
     async fn get_text(&mut self, url: &str) -> Result<String> {
+        let (host, method) = route_from_url(url);
         let mut server_errors = 0_u32;
         loop {
-            self.limiter.acquire().await;
+            self.limiter.acquire(&host, &method).await;
             let response = self
                 .client
                 .get(url)
@@ -373,12 +524,30 @@ impl Riot {
                 .send()
                 .await
                 .with_context(|| format!("request {url}"))?;
-            if let Some(limit) = response
-                .headers()
+            let headers = response.headers();
+            if let Some(limit) = headers
                 .get("x-app-rate-limit")
                 .and_then(|value| value.to_str().ok())
             {
-                self.limiter.observe_limit(limit);
+                self.limiter.observe_app_limit(&host, limit);
+            }
+            if let Some(count) = headers
+                .get("x-app-rate-limit-count")
+                .and_then(|value| value.to_str().ok())
+            {
+                self.limiter.observe_app_count(&host, count);
+            }
+            if let Some(limit) = headers
+                .get("x-method-rate-limit")
+                .and_then(|value| value.to_str().ok())
+            {
+                self.limiter.observe_method_limit(&host, &method, limit);
+            }
+            if let Some(count) = headers
+                .get("x-method-rate-limit-count")
+                .and_then(|value| value.to_str().ok())
+            {
+                self.limiter.observe_method_count(&host, &method, count);
             }
             let status = response.status();
             if status == StatusCode::TOO_MANY_REQUESTS {
@@ -389,10 +558,10 @@ impl Riot {
                         .and_then(|value| value.to_str().ok()),
                 );
                 eprintln!(
-                    "yumyum-collector: rate limited, waiting {}s",
+                    "yumyum-collector: rate limited on {host}/{method}, waiting {}s",
                     retry.as_secs()
                 );
-                self.limiter.penalize(retry).await;
+                self.limiter.penalize(&host, &method, retry).await;
                 continue;
             }
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -467,19 +636,4 @@ fn split_csv(value: &str) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .map(str::to_string)
         .collect()
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    let temporary = path.with_extension("partial");
-    std::fs::write(&temporary, bytes).with_context(|| format!("write {}", temporary.display()))?;
-    if path.exists() {
-        std::fs::remove_file(path).with_context(|| format!("replace {}", path.display()))?;
-    }
-    std::fs::rename(&temporary, path).with_context(|| format!("rename into {}", path.display()))?;
-    Ok(())
 }

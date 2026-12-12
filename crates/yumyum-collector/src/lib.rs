@@ -4,10 +4,13 @@
 //! checkpoint database or the exported matrix.
 
 mod aggregate;
+mod export;
+mod items;
 mod limit;
 mod parse;
 mod run;
 mod store;
+mod timeline;
 
 use std::path::PathBuf;
 
@@ -29,6 +32,10 @@ Options:
   --db <path>              SQLite checkpoint (default: collector-state.db)
   --out <path>             Matrix file. A .gz path is gzip JSON (default: draft-matrix-latest.json.gz)
   --min-pair-games <n>     Drop pairs below this sample (default: 15)
+  --queues <list>          Queue ids, comma-separated (default: 420)
+  --timeline-sample-rate <f>  Fraction of kept matches that fetch a timeline (default: 0.35)
+  --export-dir <path>      Also write meta, builds, matchups, and the matrix as gzip JSON
+  --min-build-games <n>    Minimum games for a build page (default: 20)
   --export-only            Rebuild --out from --db and do not call the Riot API
   --help                   Show this help
 
@@ -37,7 +44,7 @@ Share the .json.gz file, or publish it as the draft-matrix GitHub release asset.
 In YumYum, open Settings and choose Import .json.gz, or wait for Refresh from GitHub.
 ";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub regions: Option<Vec<String>>,
     pub tiers: Option<Vec<String>>,
@@ -46,6 +53,10 @@ pub struct Args {
     pub db: PathBuf,
     pub out: PathBuf,
     pub min_pair_games: u32,
+    pub queues: Vec<u32>,
+    pub timeline_sample_rate: f32,
+    pub export_dir: Option<PathBuf>,
+    pub min_build_games: u32,
     pub export_only: bool,
     pub help: bool,
 }
@@ -66,6 +77,10 @@ impl Args {
             db: PathBuf::from("collector-state.db"),
             out: PathBuf::from("draft-matrix-latest.json.gz"),
             min_pair_games: 15,
+            queues: vec![420],
+            timeline_sample_rate: 0.35,
+            export_dir: None,
+            min_build_games: 20,
             export_only: false,
             help: false,
         };
@@ -91,6 +106,10 @@ impl Args {
                     | "--db"
                     | "--out"
                     | "--min-pair-games"
+                    | "--queues"
+                    | "--timeline-sample-rate"
+                    | "--export-dir"
+                    | "--min-build-games"
             ) {
                 bail!("unknown option {name}");
             }
@@ -115,6 +134,34 @@ impl Args {
                     parsed.min_pair_games = value
                         .parse()
                         .with_context_number("--min-pair-games", &value)?;
+                }
+                "--queues" => {
+                    let queues = split_list(&value)
+                        .iter()
+                        .map(|part| {
+                            part.parse::<u32>().map_err(|_| {
+                                anyhow::anyhow!("--queues expected queue ids, got '{part}'")
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if !queues.is_empty() {
+                        parsed.queues = queues;
+                    }
+                }
+                "--timeline-sample-rate" => {
+                    let rate: f32 = value.parse().map_err(|_| {
+                        anyhow::anyhow!("--timeline-sample-rate expected a number, got '{value}'")
+                    })?;
+                    if !rate.is_finite() || !(0.0..=1.0).contains(&rate) {
+                        bail!("--timeline-sample-rate must be between 0 and 1, got '{value}'");
+                    }
+                    parsed.timeline_sample_rate = rate;
+                }
+                "--export-dir" => parsed.export_dir = Some(PathBuf::from(value)),
+                "--min-build-games" => {
+                    parsed.min_build_games = value
+                        .parse()
+                        .with_context_number("--min-build-games", &value)?;
                 }
                 _ => bail!("unknown option {name}"),
             }
@@ -156,6 +203,10 @@ mod tests {
         assert!(args.regions.is_none());
         assert!(args.tiers.is_none());
         assert!(!args.export_only);
+        assert_eq!(args.queues, vec![420]);
+        assert!((args.timeline_sample_rate - 0.35).abs() < 1.0e-6);
+        assert_eq!(args.min_build_games, 20);
+        assert!(args.export_dir.is_none());
         assert!(HELP.contains("--export-only"));
         assert!(HELP.contains("--min-pair-games"));
         assert!(HELP.contains("RIOT_API_KEY"));
@@ -178,6 +229,14 @@ mod tests {
             "out.json",
             "--min-pair-games",
             "20",
+            "--queues",
+            "420,440,450",
+            "--timeline-sample-rate",
+            "0.5",
+            "--export-dir",
+            "snapshots",
+            "--min-build-games",
+            "30",
             "--export-only",
         ])
         .unwrap();
@@ -192,6 +251,11 @@ mod tests {
         assert_eq!(args.out, PathBuf::from("out.json"));
         assert_eq!(args.min_pair_games, 20);
         assert!(args.export_only);
+        assert!(!args.help);
+        assert_eq!(args.queues, vec![420, 440, 450]);
+        assert!((args.timeline_sample_rate - 0.5).abs() < 1.0e-6);
+        assert_eq!(args.export_dir.unwrap(), PathBuf::from("snapshots"));
+        assert_eq!(args.min_build_games, 30);
     }
 
     #[test]

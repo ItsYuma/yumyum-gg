@@ -24,6 +24,8 @@ pub struct MainWindowView {
     pub state: Entity<AppState>,
     pub search_input: Entity<TextInput>,
     pub api_key_input: Entity<TextInput>,
+    pub yumyum_api_url_input: Entity<TextInput>,
+    pub analytics_url_input: Entity<TextInput>,
     pub champion_input: Entity<TextInput>,
     pub opponent_input: Entity<TextInput>,
     pub draft_search_input: Entity<TextInput>,
@@ -35,11 +37,13 @@ pub struct MainWindowView {
 
 impl MainWindowView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let (search_text, api_key, champion, opponent, matrix_url) = {
+        let (search_text, api_key, yumyum_api_url, analytics_url, champion, opponent, matrix_url) = {
             let app = state.read(cx);
             (
                 app.search_text.clone(),
                 app.api_key_draft.clone(),
+                app.yumyum_api_url_draft.clone(),
+                app.analytics_base_url_draft.clone(),
                 app.manual_champion_query.clone(),
                 app.manual_opponent_query.clone(),
                 app.config.draft_matrix_url.clone(),
@@ -69,6 +73,36 @@ impl MainWindowView {
                         .ok();
                 },
             )
+        });
+        let yumyum_state = state.downgrade();
+        let yumyum_api_url_input = cx.new(move |cx| {
+            TextInput::new(
+                "yumyum-api-url",
+                "http://127.0.0.1:8080",
+                false,
+                yumyum_api_url,
+                cx,
+            )
+            .on_change(move |text, cx| {
+                yumyum_state
+                    .update(cx, |state, _| state.set_yumyum_api_url_draft(text))
+                    .ok();
+            })
+        });
+        let analytics_state = state.downgrade();
+        let analytics_url_input = cx.new(move |cx| {
+            TextInput::new(
+                "analytics-cdn-url",
+                "https://cdn.example/analytics",
+                false,
+                analytics_url,
+                cx,
+            )
+            .on_change(move |text, cx| {
+                analytics_state
+                    .update(cx, |state, _| state.set_analytics_base_url_draft(text))
+                    .ok();
+            })
         });
         let champ_state = state.downgrade();
         let champion_input = cx.new(move |cx| {
@@ -121,6 +155,8 @@ impl MainWindowView {
             state,
             search_input,
             api_key_input,
+            yumyum_api_url_input,
+            analytics_url_input,
             champion_input,
             opponent_input,
             draft_search_input,
@@ -978,7 +1014,11 @@ fn body(
 fn tft_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
     let (mode, key_set, profile_line, recent) = {
         let state = view.state.read(cx);
-        let route = route_profile(state.config.data_source_mode, state.provider.riot_key_set());
+        let route = route_profile(
+            state.config.data_source_mode,
+            state.provider.riot_key_set(),
+            state.provider.yumyum_api_configured(),
+        );
         let profile_line = state.current_profile.as_ref().map(|profile| {
             format!(
                 "{} · level {} · {} · {}",
@@ -1070,5 +1110,9 @@ fn route_label(route: ProfileRoute) -> &'static str {
         ProfileRoute::Riot => "Riot official",
         ProfileRoute::RiotThenOpgg => "Riot, then OP.GG",
         ProfileRoute::MissingRiotKey => "needs a Riot API key",
+        ProfileRoute::Yumyum => "YumYum API",
+        ProfileRoute::YumyumThenRiotThenOpgg => "YumYum API, then Riot, then OP.GG",
+        ProfileRoute::YumyumThenOpgg => "YumYum API, then OP.GG",
+        ProfileRoute::MissingYumyum => "needs a YumYum API URL",
     }
 }

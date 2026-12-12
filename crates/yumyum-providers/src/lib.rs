@@ -2,7 +2,8 @@
 //!
 //! [`OpggMcpProvider`] reads the official OP.GG MCP server.
 //! [`RiotApiProvider`] reads the official Riot Games API when a developer key is set.
-//! [`HybridProvider`] routes between them and keeps RAM plus SQLite caches.
+//! [`HybridProvider`] routes between them, the YumYum API, and RAM plus SQLite caches.
+//! [`YumyumApiProvider`] reads `yumyum-server` and static analytics snapshots.
 //! [`StubTftProvider`] keeps the TFT trait wired before comp data exists.
 
 mod hybrid;
@@ -10,6 +11,7 @@ mod opgg_mcp;
 mod riot_api;
 mod tft;
 mod util;
+mod yumyum_api;
 
 pub use hybrid::{
     BUILD_DISK_CACHE_TTL, BUILD_RAM_CACHE_TTL, BuildRoute, HybridProvider, LIVE_CACHE_TTL,
@@ -19,3 +21,4 @@ pub use hybrid::{
 pub use opgg_mcp::{OpggMcpProvider, opgg_champion_slug, parse_opgg_compact_text};
 pub use riot_api::RiotApiProvider;
 pub use tft::StubTftProvider;
+pub use yumyum_api::YumyumApiProvider;

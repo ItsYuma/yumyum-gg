@@ -96,6 +96,7 @@ pub fn data_source_label(mode: DataSourceMode) -> &'static str {
         DataSourceMode::Hybrid => "Hybrid",
         DataSourceMode::RiotOfficialOnly => "Riot Official",
         DataSourceMode::OpggMcpOnly => "OP.GG MCP",
+        DataSourceMode::YumyumApiOnly => "YumYum API",
     }
 }
 

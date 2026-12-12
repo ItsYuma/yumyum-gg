@@ -58,6 +58,11 @@ fn boot() -> anyhow::Result<()> {
     ));
     provider.set_data_source_mode(config.data_source_mode);
     provider.set_riot_api_key(config.riot_api_key.clone());
+    provider.set_yumyum_api_config(
+        Some(config.yumyum_api_url.clone()),
+        config.yumyum_api_token.clone(),
+        Some(config.analytics_base_url.clone()),
+    );
     provider.set_ddragon_patch(patch.clone());
 
     let (config_tx, config_rx) = watch::channel(config.clone());

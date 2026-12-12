@@ -1,0 +1,38 @@
+[package]
+name = "yumyum-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yumyum-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+arc-swap = "1"
+async-trait.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "macros", "matched-path"] }
+bytes.workspace = true
+chrono.workspace = true
+dashmap = "6"
+flate2.workspace = true
+hex = "0.4"
+moka = { version = "0.12", features = ["future"] }
+reqwest.workspace = true
+rusqlite.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { workspace = true, features = ["signal"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["compression-br", "compression-gzip", "cors", "limit", "timeout", "trace"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+urlencoding.workspace = true
+yumyum-core.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

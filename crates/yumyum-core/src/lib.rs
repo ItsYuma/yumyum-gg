@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod builds;
 pub mod config;
 pub mod draft;
@@ -7,9 +8,11 @@ pub mod gold;
 pub mod items;
 pub mod post_game;
 pub mod profile;
+pub mod scoring;
 pub mod tft;
 pub mod traits;
 
+pub use analytics::*;
 pub use builds::*;
 pub use config::*;
 pub use draft::*;
@@ -19,5 +22,6 @@ pub use gold::*;
 pub use items::*;
 pub use post_game::*;
 pub use profile::*;
+pub use scoring::*;
 pub use tft::*;
 pub use traits::*;

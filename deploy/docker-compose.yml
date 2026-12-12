@@ -1,0 +1,51 @@
+# Local production-shaped stack.
+# yumyum-server keeps its hot archive in SQLite (DATABASE_PATH). Postgres is
+# provisioned with the same logical schema for a later shared deployment.
+
+services:
+  yumyum-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      BIND_ADDR: 0.0.0.0:8080
+      RIOT_API_KEY: ${RIOT_API_KEY:-}
+      DATABASE_PATH: /data/yumyum.db
+      SNAPSHOT_DIR: /snapshots
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      CLIENT_API_TOKEN: ${CLIENT_API_TOKEN:-}
+      MAX_RAM_CACHE_MB: ${MAX_RAM_CACHE_MB:-512}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-50}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-100}
+      SNAPSHOT_POLL_SECS: ${SNAPSHOT_POLL_SECS:-30}
+    volumes:
+      - yumyum-data:/data
+      - ${SNAPSHOT_DIR:-./snapshots}:/snapshots:ro
+    expose:
+      - "8080"
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: yumyum
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-yumyum}
+      POSTGRES_DB: yumyum
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres_schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - yumyum-server
+    restart: unless-stopped
+
+volumes:
+  yumyum-data:
+  postgres-data:

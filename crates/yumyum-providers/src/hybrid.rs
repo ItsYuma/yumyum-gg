@@ -1,12 +1,13 @@
 //! Hybrid router with RAM and SQLite caches.
 //!
-//! Profiles prefer the official Riot API when a key is configured and fall back to OP.GG.
-//! Builds come from OP.GG MCP, because Riot does not publish precomputed builds.
-//! Live scouting uses Riot spectator-v5 when a key is set. OP.GG has no live endpoint.
+//! Profiles prefer the YumYum API when a URL is set, then the official Riot API, then OP.GG.
+//! Builds, meta, and matchups prefer the YumYum API or a static analytics CDN, then OP.GG.
+//! Live scouting uses the YumYum API when configured, otherwise Riot spectator-v5 when a key is set.
 
 use crate::opgg_mcp::{OpggMcpProvider, effective_patch};
 use crate::riot_api::RiotApiProvider;
 use crate::util::{build_http_client, now_ms};
+use crate::yumyum_api::{MISSING_YUMYUM_API, MISSING_YUMYUM_BUILDS, YumyumApiProvider};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -47,33 +48,54 @@ pub const MAX_CACHED_MATCHUPS: usize = 64;
 
 const MISSING_RIOT_KEY: &str = "Riot API key is not set. Add your Riot Games developer key in Settings, or switch the data source to Hybrid or OP.GG.";
 
-/// Where a profile or search request is sent.
+/// Where a profile, search, or match-detail request is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileRoute {
     Opgg,
     Riot,
     RiotThenOpgg,
     MissingRiotKey,
+    Yumyum,
+    YumyumThenRiotThenOpgg,
+    YumyumThenOpgg,
+    MissingYumyum,
 }
 
 /// Where a live-game scouting request is sent.
 ///
-/// OP.GG MCP has no spectator method, so Hybrid with a Riot key goes straight to
-/// spectator-v5. Calling OP.GG first would return "not in game" and hide Riot.
+/// A YumYum `404` means the player is not in a game and is not an error, so Hybrid
+/// does not continue to Riot after `Ok(None)`. OP.GG is only a fallback when the
+/// YumYum request itself fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveRoute {
     Opgg,
     Riot,
     MissingRiotKey,
+    Yumyum,
+    YumyumThenRiotThenOpgg,
+    YumyumThenOpgg,
+    MissingYumyum,
 }
 
-/// Builds are precomputed. Every data-source mode reads them from OP.GG.
+/// Where precomputed builds, meta, and matchups are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildRoute {
     Opgg,
+    Yumyum,
+    YumyumThenOpgg,
+    MissingYumyum,
 }
 
-pub fn route_profile(mode: DataSourceMode, riot_key_set: bool) -> ProfileRoute {
+const PROFILE_CACHE_ROUTES: &[ProfileRoute] = &[
+    ProfileRoute::Opgg,
+    ProfileRoute::Riot,
+    ProfileRoute::RiotThenOpgg,
+    ProfileRoute::Yumyum,
+    ProfileRoute::YumyumThenRiotThenOpgg,
+    ProfileRoute::YumyumThenOpgg,
+];
+
+pub fn route_profile(mode: DataSourceMode, riot_key_set: bool, yumyum_api: bool) -> ProfileRoute {
     match mode {
         DataSourceMode::OpggMcpOnly => ProfileRoute::Opgg,
         DataSourceMode::RiotOfficialOnly => {
@@ -83,8 +105,21 @@ pub fn route_profile(mode: DataSourceMode, riot_key_set: bool) -> ProfileRoute {
                 ProfileRoute::MissingRiotKey
             }
         }
+        DataSourceMode::YumyumApiOnly => {
+            if yumyum_api {
+                ProfileRoute::Yumyum
+            } else {
+                ProfileRoute::MissingYumyum
+            }
+        }
         DataSourceMode::Hybrid => {
-            if riot_key_set {
+            if yumyum_api {
+                if riot_key_set {
+                    ProfileRoute::YumyumThenRiotThenOpgg
+                } else {
+                    ProfileRoute::YumyumThenOpgg
+                }
+            } else if riot_key_set {
                 ProfileRoute::RiotThenOpgg
             } else {
                 ProfileRoute::Opgg
@@ -93,7 +128,7 @@ pub fn route_profile(mode: DataSourceMode, riot_key_set: bool) -> ProfileRoute {
     }
 }
 
-pub fn route_live(mode: DataSourceMode, riot_key_set: bool) -> LiveRoute {
+pub fn route_live(mode: DataSourceMode, riot_key_set: bool, yumyum_api: bool) -> LiveRoute {
     match mode {
         DataSourceMode::OpggMcpOnly => LiveRoute::Opgg,
         DataSourceMode::RiotOfficialOnly => {
@@ -103,8 +138,21 @@ pub fn route_live(mode: DataSourceMode, riot_key_set: bool) -> LiveRoute {
                 LiveRoute::MissingRiotKey
             }
         }
+        DataSourceMode::YumyumApiOnly => {
+            if yumyum_api {
+                LiveRoute::Yumyum
+            } else {
+                LiveRoute::MissingYumyum
+            }
+        }
         DataSourceMode::Hybrid => {
-            if riot_key_set {
+            if yumyum_api {
+                if riot_key_set {
+                    LiveRoute::YumyumThenRiotThenOpgg
+                } else {
+                    LiveRoute::YumyumThenOpgg
+                }
+            } else if riot_key_set {
                 LiveRoute::Riot
             } else {
                 LiveRoute::Opgg
@@ -113,8 +161,41 @@ pub fn route_live(mode: DataSourceMode, riot_key_set: bool) -> LiveRoute {
     }
 }
 
-pub fn route_builds(_mode: DataSourceMode) -> BuildRoute {
-    BuildRoute::Opgg
+/// `yumyum_ready` is true when either the API URL or the Analytics CDN URL is set.
+pub fn route_builds(mode: DataSourceMode, yumyum_ready: bool) -> BuildRoute {
+    match mode {
+        DataSourceMode::OpggMcpOnly => BuildRoute::Opgg,
+        DataSourceMode::YumyumApiOnly => {
+            if yumyum_ready {
+                BuildRoute::Yumyum
+            } else {
+                BuildRoute::MissingYumyum
+            }
+        }
+        DataSourceMode::Hybrid | DataSourceMode::RiotOfficialOnly => {
+            if yumyum_ready {
+                BuildRoute::YumyumThenOpgg
+            } else {
+                BuildRoute::Opgg
+            }
+        }
+    }
+}
+
+fn profile_block(route: ProfileRoute) -> Option<&'static str> {
+    match route {
+        ProfileRoute::MissingRiotKey => Some(MISSING_RIOT_KEY),
+        ProfileRoute::MissingYumyum => Some(MISSING_YUMYUM_API),
+        _ => None,
+    }
+}
+
+fn live_block(route: LiveRoute) -> Option<&'static str> {
+    match route {
+        LiveRoute::MissingRiotKey => Some(MISSING_RIOT_KEY),
+        LiveRoute::MissingYumyum => Some(MISSING_YUMYUM_API),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -264,6 +345,7 @@ fn share_result<T: Clone>(result: &Result<T>) -> std::result::Result<T, String> 
 pub struct HybridProvider {
     opgg: OpggMcpProvider,
     riot: RwLock<Option<RiotApiProvider>>,
+    yumyum: RwLock<Option<Arc<YumyumApiProvider>>>,
     mode: RwLock<DataSourceMode>,
     champions: Arc<RwLock<ChampionCatalog>>,
     client: reqwest::Client,
@@ -307,6 +389,7 @@ impl HybridProvider {
         Self {
             opgg,
             riot: RwLock::new(None),
+            yumyum: RwLock::new(None),
             mode: RwLock::new(DataSourceMode::Hybrid),
             champions,
             client,
@@ -348,8 +431,77 @@ impl HybridProvider {
         }
     }
 
-    /// Five-lane OP.GG meta. RAM for 6 hours, SQLite for 24 hours, one in-flight call.
+    /// Lane meta. YumYum is preferred when configured; otherwise OP.GG, cached for 6 hours.
     pub async fn fetch_draft_meta(&self) -> Result<DraftMetaTable> {
+        self.fetch_draft_meta_for(QueueType::RankedSolo, 17).await
+    }
+
+    pub async fn fetch_draft_meta_for(
+        &self,
+        queue: QueueType,
+        rank_bucket: u8,
+    ) -> Result<DraftMetaTable> {
+        let route = route_builds(self.data_source_mode(), self.yumyum_builds_ready());
+        match route {
+            BuildRoute::Opgg => self.fetch_draft_meta_opgg().await,
+            BuildRoute::MissingYumyum => anyhow::bail!(MISSING_YUMYUM_BUILDS),
+            BuildRoute::Yumyum | BuildRoute::YumyumThenOpgg => {
+                self.fetch_draft_meta_yumyum(queue, rank_bucket, route)
+                    .await
+            }
+        }
+    }
+
+    async fn fetch_draft_meta_yumyum(
+        &self,
+        queue: QueueType,
+        rank_bucket: u8,
+        route: BuildRoute,
+    ) -> Result<DraftMetaTable> {
+        let patch = self.current_patch();
+        let key = format!("{route:?}|meta|{}|{rank_bucket}|{patch}", queue.queue_id());
+        if let Some(hit) = cache_lock(&self.meta_cache).get(&key, now_ms()) {
+            return Ok(hit);
+        }
+        match join_flight(self.meta_flights.as_ref(), &key) {
+            FlightRole::Follower(rx) => wait_flight(rx).await,
+            FlightRole::Leader(tx) => {
+                let guard = FlightGuard {
+                    flights: Arc::clone(&self.meta_flights),
+                    key: key.clone(),
+                };
+                let result = self
+                    .load_draft_meta_yumyum(queue, rank_bucket, route, &key)
+                    .await;
+                let _ = tx.send(Some(share_result(&result)));
+                drop(guard);
+                result
+            }
+        }
+    }
+
+    async fn load_draft_meta_yumyum(
+        &self,
+        queue: QueueType,
+        rank_bucket: u8,
+        route: BuildRoute,
+        key: &str,
+    ) -> Result<DraftMetaTable> {
+        let yumyum = self.yumyum().context("YumYum API is not configured")?;
+        match yumyum.fetch_draft_meta(queue, rank_bucket).await {
+            Ok(table) => {
+                cache_lock(&self.meta_cache).insert(key.to_string(), table.clone(), now_ms());
+                Ok(table)
+            }
+            Err(err) if route == BuildRoute::YumyumThenOpgg => {
+                tracing::warn!(error = %err, "yumyum meta failed; falling back to OP.GG");
+                self.fetch_draft_meta_opgg().await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn fetch_draft_meta_opgg(&self) -> Result<DraftMetaTable> {
         let patch = self.current_patch();
         if let Some(hit) = cache_lock(&self.meta_cache).get(&patch, now_ms()) {
             return Ok(hit);
@@ -383,8 +535,12 @@ impl HybridProvider {
         queue: QueueType,
         rank_bucket: u8,
     ) -> Result<ChampionMatchupIntel> {
+        let route = route_builds(self.data_source_mode(), self.yumyum_builds_ready());
+        if route == BuildRoute::MissingYumyum {
+            anyhow::bail!(MISSING_YUMYUM_BUILDS);
+        }
         let key = format!(
-            "matchup|{champion_id}|{}|{}|{rank_bucket}|{}",
+            "{route:?}|matchup|{champion_id}|{}|{}|{rank_bucket}|{}",
             role.as_ugg_str(),
             queue.queue_id(),
             self.current_patch()
@@ -446,14 +602,35 @@ impl HybridProvider {
         rank_bucket: u8,
         key: &str,
     ) -> Result<ChampionMatchupIntel> {
+        let route = route_builds(self.data_source_mode(), self.yumyum_builds_ready());
+        if route != BuildRoute::Opgg {
+            let yumyum = self.yumyum().context(MISSING_YUMYUM_BUILDS)?;
+            match yumyum
+                .fetch_draft_matchup_intel(champion_id, role, queue, rank_bucket)
+                .await
+            {
+                Ok(intel) => {
+                    cache_lock(&self.matchup_cache).insert(
+                        key.to_string(),
+                        intel.clone(),
+                        now_ms(),
+                    );
+                    return Ok(intel);
+                }
+                Err(err) if route == BuildRoute::YumyumThenOpgg => {
+                    tracing::warn!(error = %err, "yumyum matchup failed; falling back to OP.GG");
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let bundle = self
             .opgg
             .fetch_champion_matchup_intel(champion_id, role, queue, rank_bucket)
             .await?;
         if !bundle.builds.is_empty() {
             let patch = self.current_patch();
-            let disk_key = build_disk_key(champion_id, role, queue, rank_bucket);
-            let memory_key = format!("{disk_key}|{patch}");
+            let disk_key = build_disk_key(champion_id, role, queue, rank_bucket, None);
+            let memory_key = build_memory_key(&disk_key, &patch);
             cache_lock(&self.build_cache).insert(memory_key, bundle.builds.clone(), now_ms());
             if let Some(storage) = &self.storage {
                 let _ = storage.upsert_builds(&disk_key, &patch, &bundle.builds);
@@ -514,6 +691,49 @@ impl HybridProvider {
             .is_some()
     }
 
+    /// Installs the YumYum API URL, bearer token, and optional analytics CDN base.
+    /// Blank strings clear that setting. The provider is removed when both URLs are blank.
+    pub fn set_yumyum_api_config(
+        &self,
+        api_url: Option<String>,
+        api_token: Option<String>,
+        analytics_base_url: Option<String>,
+    ) {
+        let provider =
+            YumyumApiProvider::new(self.client.clone(), api_url, api_token, analytics_base_url);
+        let installed = if provider.api_configured() || provider.analytics_configured() {
+            Some(Arc::new(provider))
+        } else {
+            None
+        };
+        *self
+            .yumyum
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = installed;
+    }
+
+    pub fn yumyum_api_configured(&self) -> bool {
+        self.yumyum()
+            .is_some_and(|provider| provider.api_configured())
+    }
+
+    pub fn yumyum_analytics_configured(&self) -> bool {
+        self.yumyum()
+            .is_some_and(|provider| provider.analytics_configured())
+    }
+
+    fn yumyum_builds_ready(&self) -> bool {
+        self.yumyum()
+            .is_some_and(|provider| provider.api_configured() || provider.analytics_configured())
+    }
+
+    fn yumyum(&self) -> Option<Arc<YumyumApiProvider>> {
+        self.yumyum
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     /// Records the Data Dragon patch used to key and invalidate cached builds.
     pub fn set_ddragon_patch(&self, patch: String) {
         let patch = patch.trim().to_string();
@@ -532,9 +752,13 @@ impl HybridProvider {
         created_at: &str,
     ) -> Result<MatchDetail> {
         let riot = self.riot();
-        let route = route_profile(self.data_source_mode(), riot.is_some());
-        if route == ProfileRoute::MissingRiotKey {
-            anyhow::bail!(MISSING_RIOT_KEY);
+        let route = route_profile(
+            self.data_source_mode(),
+            riot.is_some(),
+            self.yumyum_api_configured(),
+        );
+        if let Some(message) = profile_block(route) {
+            anyhow::bail!(message);
         }
         let cache_key = format!(
             "{route:?}|{}|{}|{}|{}",
@@ -559,44 +783,93 @@ impl HybridProvider {
                     .await?
             }
             ProfileRoute::RiotThenOpgg => {
-                let looks_riot_id = match_id.contains('_') && !match_id.ends_with('=');
-                if looks_riot_id {
-                    match riot
-                        .ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
-                        .fetch_match_detail(riot_id, match_id)
-                        .await
-                    {
-                        Ok(detail) => detail,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "riot match detail failed; trying op.gg");
-                            self.opgg
-                                .fetch_match_detail(riot_id, match_id, created_at)
-                                .await?
-                        }
+                self.fetch_riot_then_opgg_match(riot, riot_id, match_id, created_at)
+                    .await?
+            }
+            ProfileRoute::Yumyum => {
+                self.yumyum()
+                    .context(MISSING_YUMYUM_API)?
+                    .fetch_match_detail(riot_id, match_id)
+                    .await?
+            }
+            ProfileRoute::YumyumThenRiotThenOpgg => {
+                match self
+                    .yumyum()
+                    .context(MISSING_YUMYUM_API)?
+                    .fetch_match_detail(riot_id, match_id)
+                    .await
+                {
+                    Ok(detail) => detail,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "yumyum match detail failed; falling back");
+                        self.fetch_riot_then_opgg_match(riot, riot_id, match_id, created_at)
+                            .await?
                     }
-                } else {
-                    match self
-                        .opgg
-                        .fetch_match_detail(riot_id, match_id, created_at)
-                        .await
-                    {
-                        Ok(detail) => detail,
-                        Err(err) => {
-                            if let Some(riot) = riot {
-                                tracing::warn!(error = %err, "op.gg match detail failed; trying riot");
-                                riot.fetch_match_detail(riot_id, match_id).await?
-                            } else {
-                                return Err(err);
-                            }
-                        }
+                }
+            }
+            ProfileRoute::YumyumThenOpgg => {
+                match self
+                    .yumyum()
+                    .context(MISSING_YUMYUM_API)?
+                    .fetch_match_detail(riot_id, match_id)
+                    .await
+                {
+                    Ok(detail) => detail,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "yumyum match detail failed; falling back to OP.GG");
+                        self.opgg
+                            .fetch_match_detail(riot_id, match_id, created_at)
+                            .await?
                     }
                 }
             }
             ProfileRoute::MissingRiotKey => anyhow::bail!(MISSING_RIOT_KEY),
+            ProfileRoute::MissingYumyum => anyhow::bail!(MISSING_YUMYUM_API),
         };
 
         cache_lock(&self.match_detail_cache).insert(cache_key, detail.clone(), now_ms());
         Ok(detail)
+    }
+
+    async fn fetch_riot_then_opgg_match(
+        &self,
+        riot: Option<RiotApiProvider>,
+        riot_id: &RiotId,
+        match_id: &str,
+        created_at: &str,
+    ) -> Result<MatchDetail> {
+        let looks_riot_id = match_id.contains('_') && !match_id.ends_with('=');
+        if looks_riot_id {
+            match riot
+                .ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
+                .fetch_match_detail(riot_id, match_id)
+                .await
+            {
+                Ok(detail) => Ok(detail),
+                Err(err) => {
+                    tracing::warn!(error = %err, "riot match detail failed; trying op.gg");
+                    self.opgg
+                        .fetch_match_detail(riot_id, match_id, created_at)
+                        .await
+                }
+            }
+        } else {
+            match self
+                .opgg
+                .fetch_match_detail(riot_id, match_id, created_at)
+                .await
+            {
+                Ok(detail) => Ok(detail),
+                Err(err) => {
+                    if let Some(riot) = riot {
+                        tracing::warn!(error = %err, "op.gg match detail failed; trying riot");
+                        riot.fetch_match_detail(riot_id, match_id).await
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
     }
 
     fn riot(&self) -> Option<RiotApiProvider> {
@@ -617,12 +890,8 @@ impl HybridProvider {
     /// Drops RAM profile entries and bypasses the disk TTL until the refresh finishes.
     pub fn invalidate_profile(&self, riot_id: &RiotId, game: GameId) {
         let mut cache = cache_lock(&self.profile_cache);
-        for route in [
-            ProfileRoute::Opgg,
-            ProfileRoute::Riot,
-            ProfileRoute::RiotThenOpgg,
-        ] {
-            cache.remove(&profile_cache_key(route, game, riot_id));
+        for route in PROFILE_CACHE_ROUTES {
+            cache.remove(&profile_cache_key(*route, game, riot_id));
         }
         drop(cache);
         cache_lock(&self.profile_bypass).insert(profile_disk_key(game, riot_id));
@@ -758,7 +1027,7 @@ impl HybridProvider {
             Ok(hit)
         } else {
             match self
-                .fetch_profile_upstream(route, riot, riot_id, game)
+                .fetch_profile_upstream(route, riot, riot_id, game, bypass)
                 .await
             {
                 Ok(profile) => {
@@ -787,6 +1056,7 @@ impl HybridProvider {
         riot: Option<RiotApiProvider>,
         riot_id: &RiotId,
         game: GameId,
+        bypass: bool,
     ) -> Result<PlayerProfile> {
         match route {
             ProfileRoute::Opgg => self.opgg.fetch_profile(riot_id, game).await,
@@ -796,20 +1066,61 @@ impl HybridProvider {
                     .await
             }
             ProfileRoute::RiotThenOpgg => {
-                match riot
-                    .ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
-                    .fetch_profile(riot_id, game)
-                    .await
-                {
+                self.fetch_riot_then_opgg_profile(riot, riot_id, game).await
+            }
+            ProfileRoute::Yumyum => self.yumyum_profile(riot_id, game, bypass).await,
+            ProfileRoute::YumyumThenRiotThenOpgg => {
+                match self.yumyum_profile(riot_id, game, bypass).await {
                     Ok(profile) => Ok(profile),
                     Err(err) => {
-                        tracing::warn!(error = %err, "riot profile failed; falling back to OP.GG");
+                        tracing::warn!(error = %err, "yumyum profile failed; falling back");
+                        self.fetch_riot_then_opgg_profile(riot, riot_id, game).await
+                    }
+                }
+            }
+            ProfileRoute::YumyumThenOpgg => {
+                match self.yumyum_profile(riot_id, game, bypass).await {
+                    Ok(profile) => Ok(profile),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "yumyum profile failed; falling back to OP.GG");
                         self.opgg.fetch_profile(riot_id, game).await
                     }
                 }
             }
             ProfileRoute::MissingRiotKey => anyhow::bail!(MISSING_RIOT_KEY),
+            ProfileRoute::MissingYumyum => anyhow::bail!(MISSING_YUMYUM_API),
         }
+    }
+
+    async fn fetch_riot_then_opgg_profile(
+        &self,
+        riot: Option<RiotApiProvider>,
+        riot_id: &RiotId,
+        game: GameId,
+    ) -> Result<PlayerProfile> {
+        match riot
+            .ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
+            .fetch_profile(riot_id, game)
+            .await
+        {
+            Ok(profile) => Ok(profile),
+            Err(err) => {
+                tracing::warn!(error = %err, "riot profile failed; falling back to OP.GG");
+                self.opgg.fetch_profile(riot_id, game).await
+            }
+        }
+    }
+
+    async fn yumyum_profile(
+        &self,
+        riot_id: &RiotId,
+        game: GameId,
+        refresh: bool,
+    ) -> Result<PlayerProfile> {
+        self.yumyum()
+            .context(MISSING_YUMYUM_API)?
+            .fetch_profile_with_refresh(riot_id, game, refresh)
+            .await
     }
 
     async fn load_builds(
@@ -826,9 +1137,16 @@ impl HybridProvider {
         if let Some(hit) = self.fresh_builds(disk_key, memory_key, patch) {
             return Ok(hit);
         }
+        let route = route_builds(self.data_source_mode(), self.yumyum_builds_ready());
         match self
-            .opgg
-            .fetch_builds(champion_id, role, queue, opponent_champion_id, rank_bucket)
+            .fetch_builds_upstream(
+                route,
+                champion_id,
+                role,
+                queue,
+                opponent_champion_id,
+                rank_bucket,
+            )
             .await
         {
             Ok(mut builds) => {
@@ -840,10 +1158,51 @@ impl HybridProvider {
             }
             Err(err) => {
                 if let Some(stale) = self.stale_builds(disk_key) {
-                    tracing::warn!(error = %err, "OP.GG build request failed; serving stale cache");
+                    tracing::warn!(error = %err, "build request failed; serving stale cache");
                     Ok(stale)
                 } else {
                     Err(err)
+                }
+            }
+        }
+    }
+
+    async fn fetch_builds_upstream(
+        &self,
+        route: BuildRoute,
+        champion_id: u32,
+        role: Role,
+        queue: QueueType,
+        opponent_champion_id: Option<u32>,
+        rank_bucket: u8,
+    ) -> Result<Vec<ChampionBuild>> {
+        match route {
+            BuildRoute::Opgg => {
+                self.opgg
+                    .fetch_builds(champion_id, role, queue, opponent_champion_id, rank_bucket)
+                    .await
+            }
+            BuildRoute::MissingYumyum => anyhow::bail!(MISSING_YUMYUM_BUILDS),
+            BuildRoute::Yumyum | BuildRoute::YumyumThenOpgg => {
+                let yumyum = self.yumyum().context(MISSING_YUMYUM_BUILDS)?;
+                match yumyum
+                    .fetch_builds(champion_id, role, queue, opponent_champion_id, rank_bucket)
+                    .await
+                {
+                    Ok(builds) => Ok(builds),
+                    Err(err) if route == BuildRoute::YumyumThenOpgg => {
+                        tracing::warn!(error = %err, "yumyum builds failed; falling back to OP.GG");
+                        self.opgg
+                            .fetch_builds(
+                                champion_id,
+                                role,
+                                queue,
+                                opponent_champion_id,
+                                rank_bucket,
+                            )
+                            .await
+                    }
+                    Err(err) => Err(err),
                 }
             }
         }
@@ -874,12 +1233,26 @@ fn profile_disk_key(game: GameId, riot_id: &RiotId) -> String {
     )
 }
 
-fn build_disk_key(champion_id: u32, role: Role, queue: QueueType, rank_bucket: u8) -> String {
-    format!(
+fn build_disk_key(
+    champion_id: u32,
+    role: Role,
+    queue: QueueType,
+    rank_bucket: u8,
+    opponent_champion_id: Option<u32>,
+) -> String {
+    let mut key = format!(
         "build|{champion_id}|{}|{}|{rank_bucket}",
         role.as_ugg_str(),
         queue.queue_id()
-    )
+    );
+    if let Some(opponent) = opponent_champion_id.filter(|id| *id != 0) {
+        key.push_str(&format!("|opp={opponent}"));
+    }
+    key
+}
+
+fn build_memory_key(disk_key: &str, patch: &str) -> String {
+    format!("{disk_key}|{patch}")
 }
 
 fn live_cache_key(route: LiveRoute, riot_id: &RiotId) -> String {
@@ -899,9 +1272,13 @@ impl ProfileProvider for HybridProvider {
 
     async fn fetch_profile(&self, riot_id: &RiotId, game: GameId) -> Result<PlayerProfile> {
         let riot = self.riot();
-        let route = route_profile(self.data_source_mode(), riot.is_some());
-        if route == ProfileRoute::MissingRiotKey {
-            anyhow::bail!(MISSING_RIOT_KEY);
+        let route = route_profile(
+            self.data_source_mode(),
+            riot.is_some(),
+            self.yumyum_api_configured(),
+        );
+        if let Some(message) = profile_block(route) {
+            anyhow::bail!(message);
         }
         let memory_key = profile_cache_key(route, game, riot_id);
         let bypass = self.profile_bypass_active(game, riot_id);
@@ -933,23 +1310,19 @@ impl ProfileProvider for HybridProvider {
 
     async fn fetch_live_scouting(&self, riot_id: &RiotId) -> Result<Option<LiveGameScouting>> {
         let riot = self.riot();
-        let route = route_live(self.data_source_mode(), riot.is_some());
-        if route == LiveRoute::MissingRiotKey {
-            anyhow::bail!(MISSING_RIOT_KEY);
+        let route = route_live(
+            self.data_source_mode(),
+            riot.is_some(),
+            self.yumyum_api_configured(),
+        );
+        if let Some(message) = live_block(route) {
+            anyhow::bail!(message);
         }
         let key = live_cache_key(route, riot_id);
         if let Some(hit) = cache_lock(&self.live_cache).get(&key, now_ms()) {
             return Ok(hit);
         }
-        let result = match route {
-            LiveRoute::Opgg => self.opgg.fetch_live_scouting(riot_id).await,
-            LiveRoute::Riot => {
-                riot.ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
-                    .fetch_live_scouting(riot_id)
-                    .await
-            }
-            LiveRoute::MissingRiotKey => anyhow::bail!(MISSING_RIOT_KEY),
-        };
+        let result = self.fetch_live_upstream(route, riot, riot_id).await;
         if let Ok(value) = &result {
             cache_lock(&self.live_cache).insert(key, value.clone(), now_ms());
         }
@@ -958,32 +1331,119 @@ impl ProfileProvider for HybridProvider {
 
     async fn search_suggestions(&self, query: &str, region: Region) -> Result<Vec<RiotId>> {
         let riot = self.riot();
-        match route_profile(self.data_source_mode(), riot.is_some()) {
+        let route = route_profile(
+            self.data_source_mode(),
+            riot.is_some(),
+            self.yumyum_api_configured(),
+        );
+        match route {
             ProfileRoute::MissingRiotKey => anyhow::bail!(MISSING_RIOT_KEY),
+            ProfileRoute::MissingYumyum => anyhow::bail!(MISSING_YUMYUM_API),
             ProfileRoute::Opgg => self.opgg.search_suggestions(query, region).await,
             ProfileRoute::Riot => {
                 riot.ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
                     .search_suggestions(query, region)
                     .await
             }
-            ProfileRoute::RiotThenOpgg => {
-                if RiotId::parse(query, region).is_some()
-                    && let Some(riot) = riot.as_ref()
-                {
-                    match riot.search_suggestions(query, region).await {
-                        Ok(found) if !found.is_empty() => return Ok(found),
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %error,
-                                "riot account lookup failed; falling back to OP.GG suggestions"
-                            );
+            ProfileRoute::RiotThenOpgg => self.search_riot_then_opgg(query, region, riot).await,
+            ProfileRoute::Yumyum => self.yumyum_search(query, region).await,
+            ProfileRoute::YumyumThenRiotThenOpgg => match self.yumyum_search(query, region).await {
+                Ok(found) => Ok(found),
+                Err(err) => {
+                    tracing::warn!(error = %err, "yumyum search failed; falling back");
+                    self.search_riot_then_opgg(query, region, riot).await
+                }
+            },
+            ProfileRoute::YumyumThenOpgg => match self.yumyum_search(query, region).await {
+                Ok(found) => Ok(found),
+                Err(err) => {
+                    tracing::warn!(error = %err, "yumyum search failed; falling back to OP.GG");
+                    self.opgg.search_suggestions(query, region).await
+                }
+            },
+        }
+    }
+}
+
+impl HybridProvider {
+    async fn fetch_live_upstream(
+        &self,
+        route: LiveRoute,
+        riot: Option<RiotApiProvider>,
+        riot_id: &RiotId,
+    ) -> Result<Option<LiveGameScouting>> {
+        match route {
+            LiveRoute::Opgg => self.opgg.fetch_live_scouting(riot_id).await,
+            LiveRoute::Riot => {
+                riot.ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
+                    .fetch_live_scouting(riot_id)
+                    .await
+            }
+            LiveRoute::Yumyum => self.yumyum_live(riot_id).await,
+            LiveRoute::YumyumThenRiotThenOpgg => match self.yumyum_live(riot_id).await {
+                Ok(value) => Ok(value),
+                Err(err) => {
+                    tracing::warn!(error = %err, "yumyum live scouting failed; falling back");
+                    match riot
+                        .ok_or_else(|| anyhow!(MISSING_RIOT_KEY))?
+                        .fetch_live_scouting(riot_id)
+                        .await
+                    {
+                        Ok(value) => Ok(value),
+                        Err(riot_err) => {
+                            tracing::warn!(error = %riot_err, "riot live scouting failed; falling back to OP.GG");
+                            self.opgg.fetch_live_scouting(riot_id).await
                         }
                     }
                 }
-                self.opgg.search_suggestions(query, region).await
+            },
+            LiveRoute::YumyumThenOpgg => match self.yumyum_live(riot_id).await {
+                Ok(value) => Ok(value),
+                Err(err) => {
+                    tracing::warn!(error = %err, "yumyum live scouting failed; falling back to OP.GG");
+                    self.opgg.fetch_live_scouting(riot_id).await
+                }
+            },
+            LiveRoute::MissingRiotKey => anyhow::bail!(MISSING_RIOT_KEY),
+            LiveRoute::MissingYumyum => anyhow::bail!(MISSING_YUMYUM_API),
+        }
+    }
+
+    async fn yumyum_live(&self, riot_id: &RiotId) -> Result<Option<LiveGameScouting>> {
+        self.yumyum()
+            .context(MISSING_YUMYUM_API)?
+            .fetch_live_scouting(riot_id)
+            .await
+    }
+
+    async fn yumyum_search(&self, query: &str, region: Region) -> Result<Vec<RiotId>> {
+        self.yumyum()
+            .context(MISSING_YUMYUM_API)?
+            .search_suggestions(query, region)
+            .await
+    }
+
+    async fn search_riot_then_opgg(
+        &self,
+        query: &str,
+        region: Region,
+        riot: Option<RiotApiProvider>,
+    ) -> Result<Vec<RiotId>> {
+        if RiotId::parse(query, region).is_some()
+            && let Some(riot) = riot.as_ref()
+        {
+            match riot.search_suggestions(query, region).await {
+                Ok(found) if !found.is_empty() => return Ok(found),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "riot account lookup failed; falling back to OP.GG suggestions"
+                    );
+                }
             }
         }
+        self.opgg.search_suggestions(query, region).await
     }
 }
 
@@ -1001,10 +1461,13 @@ impl BuildProvider for HybridProvider {
         opponent_champion_id: Option<u32>,
         rank_bucket: u8,
     ) -> Result<Vec<ChampionBuild>> {
-        let _route = route_builds(self.data_source_mode());
+        let route = route_builds(self.data_source_mode(), self.yumyum_builds_ready());
+        if route == BuildRoute::MissingYumyum {
+            anyhow::bail!(MISSING_YUMYUM_BUILDS);
+        }
         let patch = self.current_patch();
-        let disk_key = build_disk_key(champion_id, role, queue, rank_bucket);
-        let memory_key = format!("{disk_key}|{patch}");
+        let disk_key = build_disk_key(champion_id, role, queue, rank_bucket, opponent_champion_id);
+        let memory_key = build_memory_key(&disk_key, &patch);
         if let Some(hit) = self.fresh_builds(&disk_key, &memory_key, &patch) {
             return Ok(hit);
         }
@@ -1042,52 +1505,117 @@ mod tests {
         TestReply, analysis_sample, matches_sample, mcp_result_json, profile_sample, spawn_test_mcp,
     };
     use crate::util::now_epoch_secs;
+    use crate::yumyum_api::test_support::{ApiReply, spawn_test_api};
     use yumyum_core::{BuildDamageStyle, ChampionInfo, ProfileProvider};
     use yumyum_storage::Storage;
 
     #[test]
     fn routes_profiles_builds_and_live_games() {
         assert_eq!(
-            route_profile(DataSourceMode::Hybrid, false),
+            route_profile(DataSourceMode::Hybrid, false, false),
             ProfileRoute::Opgg
         );
         assert_eq!(
-            route_profile(DataSourceMode::Hybrid, true),
+            route_profile(DataSourceMode::Hybrid, true, false),
             ProfileRoute::RiotThenOpgg
         );
         assert_eq!(
-            route_profile(DataSourceMode::OpggMcpOnly, true),
+            route_profile(DataSourceMode::Hybrid, true, true),
+            ProfileRoute::YumyumThenRiotThenOpgg
+        );
+        assert_eq!(
+            route_profile(DataSourceMode::Hybrid, false, true),
+            ProfileRoute::YumyumThenOpgg
+        );
+        assert_eq!(
+            route_profile(DataSourceMode::YumyumApiOnly, false, false),
+            ProfileRoute::MissingYumyum
+        );
+        assert_eq!(
+            route_profile(DataSourceMode::YumyumApiOnly, true, false),
+            ProfileRoute::MissingYumyum
+        );
+        assert_eq!(
+            route_profile(DataSourceMode::YumyumApiOnly, true, true),
+            ProfileRoute::Yumyum
+        );
+        assert_eq!(
+            route_profile(DataSourceMode::OpggMcpOnly, true, true),
             ProfileRoute::Opgg
         );
         assert_eq!(
-            route_profile(DataSourceMode::RiotOfficialOnly, true),
+            route_profile(DataSourceMode::RiotOfficialOnly, true, true),
             ProfileRoute::Riot
         );
         assert_eq!(
-            route_profile(DataSourceMode::RiotOfficialOnly, false),
+            route_profile(DataSourceMode::RiotOfficialOnly, false, true),
             ProfileRoute::MissingRiotKey
         );
 
-        assert_eq!(route_live(DataSourceMode::Hybrid, true), LiveRoute::Riot);
-        assert_eq!(route_live(DataSourceMode::Hybrid, false), LiveRoute::Opgg);
         assert_eq!(
-            route_live(DataSourceMode::OpggMcpOnly, true),
-            LiveRoute::Opgg
-        );
-        assert_eq!(
-            route_live(DataSourceMode::RiotOfficialOnly, true),
+            route_live(DataSourceMode::Hybrid, true, false),
             LiveRoute::Riot
         );
         assert_eq!(
-            route_live(DataSourceMode::RiotOfficialOnly, false),
+            route_live(DataSourceMode::Hybrid, false, false),
+            LiveRoute::Opgg
+        );
+        assert_eq!(
+            route_live(DataSourceMode::Hybrid, true, true),
+            LiveRoute::YumyumThenRiotThenOpgg
+        );
+        assert_eq!(
+            route_live(DataSourceMode::Hybrid, false, true),
+            LiveRoute::YumyumThenOpgg
+        );
+        assert_eq!(
+            route_live(DataSourceMode::YumyumApiOnly, true, true),
+            LiveRoute::Yumyum
+        );
+        assert_eq!(
+            route_live(DataSourceMode::YumyumApiOnly, true, false),
+            LiveRoute::MissingYumyum
+        );
+        assert_eq!(
+            route_live(DataSourceMode::OpggMcpOnly, true, true),
+            LiveRoute::Opgg
+        );
+        assert_eq!(
+            route_live(DataSourceMode::RiotOfficialOnly, true, true),
+            LiveRoute::Riot
+        );
+        assert_eq!(
+            route_live(DataSourceMode::RiotOfficialOnly, false, false),
             LiveRoute::MissingRiotKey
         );
 
-        assert_eq!(route_builds(DataSourceMode::Hybrid), BuildRoute::Opgg);
-        assert_eq!(route_builds(DataSourceMode::OpggMcpOnly), BuildRoute::Opgg);
         assert_eq!(
-            route_builds(DataSourceMode::RiotOfficialOnly),
+            route_builds(DataSourceMode::Hybrid, false),
             BuildRoute::Opgg
+        );
+        assert_eq!(
+            route_builds(DataSourceMode::Hybrid, true),
+            BuildRoute::YumyumThenOpgg
+        );
+        assert_eq!(
+            route_builds(DataSourceMode::OpggMcpOnly, true),
+            BuildRoute::Opgg
+        );
+        assert_eq!(
+            route_builds(DataSourceMode::RiotOfficialOnly, false),
+            BuildRoute::Opgg
+        );
+        assert_eq!(
+            route_builds(DataSourceMode::RiotOfficialOnly, true),
+            BuildRoute::YumyumThenOpgg
+        );
+        assert_eq!(
+            route_builds(DataSourceMode::YumyumApiOnly, false),
+            BuildRoute::MissingYumyum
+        );
+        assert_eq!(
+            route_builds(DataSourceMode::YumyumApiOnly, true),
+            BuildRoute::Yumyum
         );
 
         let provider = HybridProvider::new(Arc::new(RwLock::new(ChampionCatalog::default())));
@@ -1099,6 +1627,21 @@ mod tests {
         assert!(!provider.riot_key_set());
         provider.set_data_source_mode(DataSourceMode::OpggMcpOnly);
         assert_eq!(provider.data_source_mode(), DataSourceMode::OpggMcpOnly);
+        assert!(!provider.yumyum_api_configured());
+        assert!(!provider.yumyum_analytics_configured());
+        provider.set_yumyum_api_config(
+            Some(" http://127.0.0.1:9/ ".into()),
+            Some(" tok ".into()),
+            Some(" https://cdn.example/a/ ".into()),
+        );
+        assert!(provider.yumyum_api_configured());
+        assert!(provider.yumyum_analytics_configured());
+        provider.set_yumyum_api_config(None, None, Some("https://cdn.example".into()));
+        assert!(!provider.yumyum_api_configured());
+        assert!(provider.yumyum_analytics_configured());
+        provider.set_yumyum_api_config(Some("  ".into()), Some(" ".into()), Some(" ".into()));
+        assert!(!provider.yumyum_api_configured());
+        assert!(!provider.yumyum_analytics_configured());
         assert_eq!(
             cache_lock(&provider.profile_cache).capacity(),
             MAX_CACHED_PROFILES
@@ -1195,18 +1738,14 @@ mod tests {
         let now = now_ms();
         {
             let mut cache = cache_lock(&provider.profile_cache);
-            for route in [
-                ProfileRoute::Opgg,
-                ProfileRoute::Riot,
-                ProfileRoute::RiotThenOpgg,
-            ] {
+            for route in PROFILE_CACHE_ROUTES {
                 cache.insert(
-                    profile_cache_key(route, GameId::Lol, &riot_id),
+                    profile_cache_key(*route, GameId::Lol, &riot_id),
                     dummy.clone(),
                     now,
                 );
             }
-            assert_eq!(cache.len(), 3);
+            assert_eq!(cache.len(), PROFILE_CACHE_ROUTES.len());
         }
         provider.invalidate_profile(&RiotId::new("faker", "kr1", Region::Kr), GameId::Lol);
         assert_eq!(cache_lock(&provider.profile_cache).len(), 0);
@@ -1218,7 +1757,7 @@ mod tests {
     #[tokio::test]
     async fn build_cache_hits_memory_before_disk() {
         let storage = Storage::open_in_memory().unwrap();
-        let key = build_disk_key(103, Role::Mid, QueueType::RankedSolo, 8);
+        let key = build_disk_key(103, Role::Mid, QueueType::RankedSolo, 8, None);
         storage
             .upsert_builds(&key, "15.24.1", &[tiny_build("Cached")])
             .unwrap();
@@ -1253,7 +1792,7 @@ mod tests {
     #[tokio::test]
     async fn stale_builds_are_served_when_opgg_fails() {
         let storage = Storage::open_in_memory().unwrap();
-        let key = build_disk_key(103, Role::Mid, QueueType::RankedSolo, 8);
+        let key = build_disk_key(103, Role::Mid, QueueType::RankedSolo, 8, None);
         storage
             .upsert_builds(&key, "15.24.1", &[tiny_build("Stale")])
             .unwrap();
@@ -1434,6 +1973,210 @@ class Counter: champion_id,champion_name,counter_win_rate,my_win_rate,play,win,w
 class Synergies: adc,jungle,mid,support
 class Synergy: champion_id,champion_name,play,position,score,score_rank,synergy_champion_id,synergy_champion_name,synergy_position,win,win_rate
 LolGetChampionAnalysis("AHRI","MID",Data("AP",[Counter(64,"Lee Sin",0.56,0.44,800,448,0.56)],[],Synergies([],[Synergy(103,"Ahri",400,"MID",10,1,4,"Twisted Fate","MID",220,0.55)],[],[])))"#
+    }
+
+    #[tokio::test]
+    async fn yumyum_api_only_never_calls_opgg_and_errors_without_a_url() {
+        let mcp = spawn_test_mcp(|request: String| async move {
+            if request.contains("lol_list_summoner_matches") {
+                TestReply::json(mcp_result_json(matches_sample()))
+            } else {
+                TestReply::json(mcp_result_json(profile_sample()))
+            }
+        })
+        .await;
+        let missing = HybridProvider::for_tests(ahri_catalog(), None, mcp.url.clone(), 86_400, 900);
+        missing.set_data_source_mode(DataSourceMode::YumyumApiOnly);
+        let player = RiotId::new("Player", "EUW", Region::Euw1);
+        let profile_error = missing
+            .fetch_profile(&player, GameId::Lol)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            profile_error.contains("YumYum API URL") && profile_error.contains("Settings"),
+            "{profile_error}"
+        );
+        let build_error = missing
+            .fetch_builds(103, Role::Mid, QueueType::RankedSolo, None, 17)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            build_error.contains("not configured") && build_error.contains("OP.GG"),
+            "{build_error}"
+        );
+        assert_eq!(mcp.hits.load(Ordering::SeqCst), 0);
+
+        let api = spawn_test_api(|request: String| async move {
+            if request.contains("/v1/profiles/") {
+                let profile = PlayerProfile {
+                    game_id: GameId::Lol,
+                    riot_id: RiotId::new("Player", "EUW", Region::Euw1),
+                    puuid: None,
+                    summoner_level: 42,
+                    profile_icon_id: 1,
+                    ranks: Vec::new(),
+                    recent_matches: Vec::new(),
+                    champion_pool: Vec::new(),
+                    tags: Vec::new(),
+                    source_label: "YumYum".into(),
+                    updated_at_epoch: 1,
+                };
+                return ApiReply::json_bytes(serde_json::to_vec(&profile).unwrap());
+            }
+            if request.contains("refresh=true") {
+                return ApiReply::text(500, r#"{"error":"refresh should be on the profile url"}"#);
+            }
+            ApiReply::text(500, r#"{"error":"not this test"}"#)
+        })
+        .await;
+        let live = HybridProvider::for_tests(ahri_catalog(), None, mcp.url.clone(), 86_400, 900);
+        live.set_data_source_mode(DataSourceMode::YumyumApiOnly);
+        live.set_yumyum_api_config(Some(api.url.clone()), None, None);
+        let loaded = live.fetch_profile(&player, GameId::Lol).await.unwrap();
+        assert_eq!(loaded.summoner_level, 42);
+        assert_eq!(loaded.source_label, "YumYum");
+        assert_eq!(mcp.hits.load(Ordering::SeqCst), 0);
+        assert!(api.hits.load(Ordering::SeqCst) >= 1);
+
+        let down =
+            spawn_test_api(|_: String| async { ApiReply::text(500, r#"{"error":"down"}"#) }).await;
+        let exclusive =
+            HybridProvider::for_tests(ahri_catalog(), None, mcp.url.clone(), 86_400, 900);
+        exclusive.set_data_source_mode(DataSourceMode::YumyumApiOnly);
+        exclusive.set_yumyum_api_config(Some(down.url), None, None);
+        let failed = exclusive
+            .fetch_profile(&player, GameId::Lol)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(failed.contains("500"), "{failed}");
+        assert_eq!(mcp.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn hybrid_prefers_yumyum_and_falls_back_when_it_fails() {
+        let mcp = spawn_test_mcp(|request: String| async move {
+            if request.contains("lol_list_summoner_matches") {
+                TestReply::json(mcp_result_json(matches_sample()))
+            } else {
+                TestReply::json(mcp_result_json(profile_sample()))
+            }
+        })
+        .await;
+        let yumyum = spawn_test_api(|request: String| async move {
+            if request.contains("/v1/profiles/") {
+                let level = if request.contains("refresh=true") {
+                    12
+                } else {
+                    11
+                };
+                let profile = PlayerProfile {
+                    game_id: GameId::Lol,
+                    riot_id: RiotId::new("Player", "EUW", Region::Euw1),
+                    puuid: None,
+                    summoner_level: level,
+                    profile_icon_id: 1,
+                    ranks: Vec::new(),
+                    recent_matches: Vec::new(),
+                    champion_pool: Vec::new(),
+                    tags: Vec::new(),
+                    source_label: "YumYum".into(),
+                    updated_at_epoch: 1,
+                };
+                return ApiReply::json_bytes(serde_json::to_vec(&profile).unwrap());
+            }
+            ApiReply::text(500, r#"{"error":"down"}"#)
+        })
+        .await;
+        let player = RiotId::new("Player", "EUW", Region::Euw1);
+        let preferred =
+            HybridProvider::for_tests(ahri_catalog(), None, mcp.url.clone(), 86_400, 900);
+        preferred.set_data_source_mode(DataSourceMode::Hybrid);
+        preferred.set_yumyum_api_config(Some(yumyum.url.clone()), None, None);
+        let profile = preferred.fetch_profile(&player, GameId::Lol).await.unwrap();
+        assert_eq!(profile.summoner_level, 11);
+        assert_eq!(profile.source_label, "YumYum");
+        assert_eq!(mcp.hits.load(Ordering::SeqCst), 0);
+
+        preferred.invalidate_profile(&player, GameId::Lol);
+        let refreshed = preferred.fetch_profile(&player, GameId::Lol).await.unwrap();
+        assert_eq!(refreshed.summoner_level, 12);
+        let requests = yumyum.requests.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.contains("refresh=true"))
+        );
+
+        let failing =
+            spawn_test_api(|_: String| async { ApiReply::text(500, r#"{"error":"down"}"#) }).await;
+        let fallback =
+            HybridProvider::for_tests(ahri_catalog(), None, mcp.url.clone(), 86_400, 900);
+        fallback.set_data_source_mode(DataSourceMode::Hybrid);
+        fallback.set_yumyum_api_config(Some(failing.url), None, None);
+        let recovered = fallback.fetch_profile(&player, GameId::Lol).await.unwrap();
+        assert_eq!(recovered.summoner_level, 946);
+        assert_eq!(recovered.source_label, "OP.GG");
+        assert!(mcp.hits.load(Ordering::SeqCst) >= 1);
+        assert!(failing.hits.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn matchup_builds_do_not_share_a_cache_key() {
+        assert_ne!(
+            build_disk_key(103, Role::Mid, QueueType::RankedSolo, 17, None),
+            build_disk_key(103, Role::Mid, QueueType::RankedSolo, 17, Some(99))
+        );
+        assert!(
+            build_disk_key(103, Role::Mid, QueueType::RankedSolo, 17, Some(99))
+                .ends_with("|opp=99")
+        );
+        let general = serde_json::to_vec(&vec![named_build("General", None)]).unwrap();
+        let versus = serde_json::to_vec(&vec![named_build("Matchup", Some(99))]).unwrap();
+        let api = spawn_test_api(move |request: String| {
+            let general = general.clone();
+            let versus = versus.clone();
+            async move {
+                if request.contains("opponent=99") {
+                    ApiReply::json_bytes(versus)
+                } else if request.contains("/v1/builds/") {
+                    ApiReply::json_bytes(general)
+                } else {
+                    ApiReply::text(404, r#"{"error":"missing"}"#)
+                }
+            }
+        })
+        .await;
+        let mcp = spawn_test_mcp(|_: String| async { TestReply::status(500, Vec::new()) }).await;
+        let provider = HybridProvider::for_tests(ahri_catalog(), None, mcp.url, 86_400, 900);
+        provider.set_data_source_mode(DataSourceMode::Hybrid);
+        provider.set_yumyum_api_config(Some(api.url), None, None);
+        let plain = provider
+            .fetch_builds(103, Role::Mid, QueueType::RankedSolo, None, 17)
+            .await
+            .unwrap();
+        let matchup = provider
+            .fetch_builds(103, Role::Mid, QueueType::RankedSolo, Some(99), 17)
+            .await
+            .unwrap();
+        let plain_again = provider
+            .fetch_builds(103, Role::Mid, QueueType::RankedSolo, None, 17)
+            .await
+            .unwrap();
+        assert_eq!(plain[0].champion_name, "General");
+        assert_eq!(matchup[0].champion_name, "Matchup");
+        assert_eq!(plain_again[0].champion_name, "General");
+        assert_eq!(api.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(mcp.hits.load(Ordering::SeqCst), 0);
+    }
+
+    fn named_build(name: &str, opponent: Option<u32>) -> ChampionBuild {
+        let mut build = tiny_build(name);
+        build.label = name.into();
+        build.opponent_champion_id = opponent;
+        build
     }
 
     fn ahri_catalog() -> Arc<RwLock<ChampionCatalog>> {

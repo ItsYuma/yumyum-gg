@@ -1,0 +1,14 @@
+{
+	admin off
+}
+
+:80 {
+	encode gzip zstd
+	reverse_proxy yumyum-server:8080 {
+		header_up Host {host}
+		header_up X-Forwarded-For {remote_host}
+		health_uri /healthz
+		health_interval 10s
+		health_timeout 3s
+	}
+}

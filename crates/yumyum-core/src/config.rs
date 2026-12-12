@@ -178,6 +178,9 @@ pub enum DataSourceMode {
     /// deserialize after the U.GG provider was removed.
     #[serde(alias = "ugg_public_only")]
     OpggMcpOnly,
+    /// YumYum's own analytics API. Snapshots are served from `yumyum_api_url`
+    /// or from `analytics_base_url` when the desktop app is not talking to the API.
+    YumyumApiOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,6 +245,16 @@ pub struct AppConfig {
     /// Gzip JSON draft matrix published with the desktop app, or a custom URL.
     #[serde(default = "default_draft_matrix_url")]
     pub draft_matrix_url: String,
+    /// Base URL of the YumYum API. Empty means it is not configured yet.
+    #[serde(default)]
+    pub yumyum_api_url: String,
+    /// Bearer token for the YumYum API, when that deployment requires one.
+    #[serde(default)]
+    pub yumyum_api_token: Option<String>,
+    /// Optional static CDN or GitHub release base for `meta-latest.json.gz`,
+    /// `builds-latest.json.gz`, and `matchups-latest.json.gz`.
+    #[serde(default)]
+    pub analytics_base_url: String,
 }
 
 pub fn default_draft_matrix_url() -> String {
@@ -293,6 +306,9 @@ impl Default for AppConfig {
             draft_champion_pool: Vec::new(),
             draft_ban_list: Vec::new(),
             draft_matrix_url: default_draft_matrix_url(),
+            yumyum_api_url: String::new(),
+            yumyum_api_token: None,
+            analytics_base_url: String::new(),
         }
     }
 }
@@ -375,5 +391,39 @@ mod tests {
 
         let json = serde_json::to_value(ThemeId::Graphite).unwrap();
         assert_eq!(json, serde_json::json!("graphite"));
+    }
+
+    #[test]
+    fn yumyum_api_config_defaults_and_legacy_json_still_loads() {
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"data_source_mode":"hybrid","build_rank_bucket":8,"draft_matrix_url":"https://example.test/matrix.json.gz"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.data_source_mode, DataSourceMode::Hybrid);
+        assert_eq!(legacy.build_rank_bucket, 8);
+        assert_eq!(
+            legacy.draft_matrix_url,
+            "https://example.test/matrix.json.gz"
+        );
+        assert_eq!(legacy.yumyum_api_url, "");
+        assert!(legacy.yumyum_api_token.is_none());
+        assert_eq!(legacy.analytics_base_url, "");
+        assert_eq!(AppConfig::default().yumyum_api_url, "");
+        assert!(AppConfig::default().yumyum_api_token.is_none());
+        assert_eq!(AppConfig::default().analytics_base_url, "");
+
+        let configured: AppConfig = serde_json::from_str(
+            r#"{"data_source_mode":"yumyum_api_only","yumyum_api_url":"http://127.0.0.1:8080","yumyum_api_token":"secret","analytics_base_url":"https://cdn.example/analytics"}"#,
+        )
+        .unwrap();
+        assert_eq!(configured.data_source_mode, DataSourceMode::YumyumApiOnly);
+        assert_eq!(configured.yumyum_api_url, "http://127.0.0.1:8080");
+        assert_eq!(configured.yumyum_api_token.as_deref(), Some("secret"));
+        assert_eq!(
+            configured.analytics_base_url,
+            "https://cdn.example/analytics"
+        );
+        let encoded = serde_json::to_value(DataSourceMode::YumyumApiOnly).unwrap();
+        assert_eq!(encoded, serde_json::json!("yumyum_api_only"));
     }
 }
