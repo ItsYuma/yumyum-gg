@@ -339,6 +339,11 @@ impl QueueType {
         matches!(self, Self::Aram)
     }
 
+    /// Solo and flex are the queues whose LP change the client notifies.
+    pub const fn is_ranked(self) -> bool {
+        matches!(self, Self::RankedSolo | Self::RankedFlex)
+    }
+
     pub const fn is_tft(self) -> bool {
         matches!(self, Self::TftNormal | Self::TftRanked | Self::TftDoubleUp)
     }

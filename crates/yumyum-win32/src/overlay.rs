@@ -123,11 +123,8 @@ fn apply_click_through_overlay_styles_win32(hwnd: isize) -> bool {
         if current == 0 && GetLastError() != 0 {
             return false;
         }
-        let extras = WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_NOACTIVATE
-            | WS_EX_TOOLWINDOW
-            | WS_EX_TOPMOST;
+        let extras =
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let style = current | extras as isize;
         SetLastError(0);
         if SetWindowLongPtrW(window, GWL_EXSTYLE, style) == 0 && GetLastError() != 0 {

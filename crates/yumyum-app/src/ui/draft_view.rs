@@ -11,7 +11,8 @@ use gpui::{
     px, rgb,
 };
 use yumyum_core::{
-    ChampionBuild, DraftAnalysis, DraftQuestion, DraftSeatView, DraftSuggestion, Role,
+    ChampionBuild, DraftAnalysis, DraftEdge, DraftQuestion, DraftSeatView, DraftSuggestion, Role,
+    draft_edge,
 };
 
 use crate::icons::{IconKey, IconStore};
@@ -594,24 +595,53 @@ fn ban_probability_row(model: &DraftModel, analysis: &DraftAnalysis) -> AnyEleme
                         .gap(px(8.))
                         .min_w(px(0.))
                         .child(percent_label(blue_pct, theme::blue_order()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_center()
-                                .text_size(px(10.))
-                                .line_height(px(12.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text_muted())
-                                .truncate()
-                                .child(t("WIN PROBABILITY")),
-                        )
+                        .child(edge_label(share))
                         .child(percent_label(red_pct, theme::red_chaos())),
                 )
-                .child(win_probability_track(share)),
+                .child(win_probability_track(share))
+                .when_some(edge_reason(analysis), |column, reason| {
+                    column.child(
+                        div()
+                            .text_center()
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .text_color(theme::text_muted())
+                            .truncate()
+                            .child(t(reason.to_string())),
+                    )
+                }),
         )
         .child(ban_slots(model, &analysis.enemies.bans))
         .into_any_element()
+}
+
+fn edge_label(share: f32) -> AnyElement {
+    let edge = draft_edge(share);
+    let color = match edge {
+        DraftEdge::Blue => theme::blue_order(),
+        DraftEdge::Red => theme::red_chaos(),
+        DraftEdge::Even => theme::text_muted(),
+    };
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .text_center()
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(color)
+        .truncate()
+        .child(t(edge.label()))
+        .into_any_element()
+}
+
+fn edge_reason(analysis: &DraftAnalysis) -> Option<&str> {
+    analysis
+        .insights
+        .iter()
+        .find(|line| line.contains("counter") || line.contains("synergy"))
+        .or_else(|| analysis.insights.first())
+        .map(String::as_str)
 }
 
 fn percent_label(percent: i32, color: gpui::Rgba) -> AnyElement {

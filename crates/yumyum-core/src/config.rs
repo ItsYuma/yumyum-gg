@@ -228,6 +228,9 @@ pub struct AppConfig {
 
     /// Switch to the Draft tab when champ select starts on League.
     pub draft_auto_switch: bool,
+    /// Switch to the Post-Game tab when a League match ends.
+    #[serde(default = "default_enabled")]
+    pub post_game_auto_switch: bool,
     /// Show hovered champions on draft seats, not only locked picks.
     pub draft_show_hover_picks: bool,
     /// Mastery floor for pick suggestions. `0` shows every champion.
@@ -236,6 +239,10 @@ pub struct AppConfig {
     pub draft_champion_pool: Vec<u32>,
     /// Champion ids used when the ban list filter is on.
     pub draft_ban_list: Vec<u32>,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -272,6 +279,7 @@ impl Default for AppConfig {
             swap_other_spells: false,
             build_rank_bucket: 17, // emerald_plus
             draft_auto_switch: true,
+            post_game_auto_switch: true,
             draft_show_hover_picks: true,
             draft_min_mastery: 0,
             draft_champion_pool: Vec::new(),
@@ -303,6 +311,12 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.profile_win_color, super::ProfileWinColor::ElectricBlue);
         assert_eq!(cfg.profile_loss_color, super::ProfileLossColor::Red);
+        assert!(cfg.post_game_auto_switch);
+        assert!(cfg.draft_auto_switch);
+
+        let disabled: AppConfig =
+            serde_json::from_str(r#"{"post_game_auto_switch":false}"#).unwrap();
+        assert!(!disabled.post_game_auto_switch);
 
         for color in super::ProfileWinColor::ALL {
             assert_eq!(super::ProfileWinColor::from_u8(color.to_u8()), *color);
@@ -345,8 +359,7 @@ mod tests {
             ("paper", ThemeId::Paper),
         ];
         for (name, theme) in legacy {
-            let cfg: AppConfig =
-                serde_json::from_str(&format!(r#"{{"theme":"{name}"}}"#)).unwrap();
+            let cfg: AppConfig = serde_json::from_str(&format!(r#"{{"theme":"{name}"}}"#)).unwrap();
             assert_eq!(cfg.theme, theme);
         }
 

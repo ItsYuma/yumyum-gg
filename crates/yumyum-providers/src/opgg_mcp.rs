@@ -1940,8 +1940,7 @@ fn map_match_detail(
                 rank_division: None,
                 carry_score: carry_score(stats.and_then(|s| s.get("op_score"))),
                 op_score_rank: rank,
-                damage_share: (team_damage > 0)
-                    .then(|| 100.0 * damage as f32 / team_damage as f32),
+                damage_share: (team_damage > 0).then(|| 100.0 * damage as f32 / team_damage as f32),
                 gold_share: (team_gold > 0).then(|| 100.0 * gold as f32 / team_gold as f32),
                 kill_participation: (team_kills > 0)
                     .then(|| 100.0 * (kills + assists) as f32 / team_kills as f32),

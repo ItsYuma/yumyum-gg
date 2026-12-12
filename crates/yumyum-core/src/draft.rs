@@ -1046,6 +1046,40 @@ fn pool_term(input: &DraftInput<'_>, champion_id: u32) -> (f32, u32, bool) {
     (score, mastery, in_pool)
 }
 
+/// Which side the draft win share favors. A rounded gap under 3 points stays even.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftEdge {
+    Blue,
+    Red,
+    Even,
+}
+
+impl DraftEdge {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Blue => "Blue favored",
+            Self::Red => "Red favored",
+            Self::Even => "Even",
+        }
+    }
+}
+
+pub fn draft_edge(blue_share: f32) -> DraftEdge {
+    let share = if blue_share.is_finite() {
+        blue_share.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let points = (share * 100.0).round() as i32 - 50;
+    if points >= 3 {
+        DraftEdge::Blue
+    } else if points <= -3 {
+        DraftEdge::Red
+    } else {
+        DraftEdge::Even
+    }
+}
+
 fn team_win_probability(
     allies: &TeamDraftModel,
     enemies: &TeamDraftModel,
@@ -1058,13 +1092,32 @@ fn team_win_probability(
     let ally =
         0.65 * allies.meta_mean + 0.20 * allies.synergy + 0.10 * matchup_edge + 0.05 * local_pool;
     let enemy = 0.65 * enemies.meta_mean + 0.20 * enemies.synergy;
-    let gap = ally - enemy;
-    let share = 1.0 / (1.0 + (-gap / 0.04).exp());
+    // Frontline and damage mix nudge the same curve. A one-champion hover
+    // only gets part of that gap; a full board gets all of it.
+    let gap = ally - enemy + 0.06 * composition_edge(allies, enemies);
+    let filled = ((allies.picked.min(5) + enemies.picked.min(5)) as f32 / 10.0).clamp(0.0, 1.0);
+    let confidence = 0.50 + 0.50 * filled;
+    let share = 1.0 / (1.0 + (-(gap * confidence) / 0.04).exp());
     if share.is_finite() {
         share.clamp(0.0, 1.0)
     } else {
         0.5
     }
+}
+
+fn composition_edge(allies: &TeamDraftModel, enemies: &TeamDraftModel) -> f32 {
+    if allies.picked == 0 || enemies.picked == 0 {
+        return 0.0;
+    }
+    let front = (allies.frontline - enemies.frontline).clamp(-0.35, 0.35);
+    let mix = (damage_stack(enemies.physical_share) - damage_stack(allies.physical_share))
+        .clamp(-0.35, 0.35);
+    (0.6 * front + 0.4 * mix).clamp(-0.35, 0.35)
+}
+
+fn damage_stack(physical_share: f32) -> f32 {
+    let extreme = (physical_share.clamp(0.0, 1.0) - 0.5).abs();
+    ((extreme - 0.18) / 0.32).clamp(0.0, 1.0)
 }
 
 fn radar_axes(allies: &TeamDraftModel, enemies: &TeamDraftModel) -> Vec<RadarAxis> {
@@ -2060,6 +2113,145 @@ mod tests {
         ));
         assert!(ahead.win_probability > 0.5);
         assert!(ahead.win_probability < 0.85, "{}", ahead.win_probability);
+        assert_eq!(draft_edge(0.5), DraftEdge::Even);
+        assert_eq!(draft_edge(0.52), DraftEdge::Even);
+        assert_eq!(draft_edge(0.54), DraftEdge::Blue);
+        assert_eq!(draft_edge(0.46), DraftEdge::Red);
+        assert_eq!(DraftEdge::Blue.label(), "Blue favored");
+    }
+
+    #[test]
+    fn hover_and_counters_move_win_probability_and_a_full_comp_does_too() {
+        let catalog = catalog();
+        let meta = DraftMetaTable {
+            patch: "test".into(),
+            updated_at_epoch: 1,
+            lanes: vec![row(103, "Ahri", Role::Mid, 0.56, 4000, 1)],
+        };
+        let state = ChampSelectState {
+            local_role: Role::Mid,
+            allies: vec![hover_seat(0, 103, Role::Mid, true)],
+            ..ChampSelectState::default()
+        };
+        let hovered = analyze_draft(&input(
+            &state,
+            &catalog,
+            Some(&meta),
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        let mut hidden = input(
+            &state,
+            &catalog,
+            Some(&meta),
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        );
+        hidden.show_hover_picks = false;
+        let concealed = analyze_draft(&hidden);
+        assert!(
+            hovered.win_probability > concealed.win_probability,
+            "hover {} vs hidden {}",
+            hovered.win_probability,
+            concealed.win_probability
+        );
+        assert!((concealed.win_probability - 0.5).abs() < 1e-4);
+        assert!(
+            hovered.win_probability < 0.70,
+            "{}",
+            hovered.win_probability
+        );
+
+        let countered = ChampSelectState {
+            local_role: Role::Mid,
+            local_champion_id: Some(238),
+            allies: vec![locked_seat(0, 238, Role::Mid, true)],
+            enemies: vec![locked_seat(5, 103, Role::Mid, false)],
+            ..ChampSelectState::default()
+        };
+        let matchups = [ChampionMatchupIntel {
+            champion_id: 103,
+            role: Role::Mid,
+            damage_type: DamageType::Ap,
+            weak_counters: vec![DraftCounterEntry {
+                champion_id: 238,
+                champion_name: "Zed".into(),
+                my_win_rate: 0.44,
+                counter_win_rate: 0.58,
+                play: 2000,
+            }],
+            strong_counters: Vec::new(),
+            synergies: Vec::new(),
+        }];
+        let with_counter = analyze_draft(&input(
+            &countered,
+            &catalog,
+            None,
+            &matchups,
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        let without_counter = analyze_draft(&input(
+            &countered,
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            with_counter.win_probability > without_counter.win_probability,
+            "counter {} vs plain {}",
+            with_counter.win_probability,
+            without_counter.win_probability
+        );
+
+        let balanced = ChampSelectState {
+            allies: vec![
+                locked_seat(0, 122, Role::Top, true),
+                locked_seat(1, 201, Role::Jungle, false),
+                locked_seat(2, 103, Role::Mid, false),
+                locked_seat(3, 222, Role::Adc, false),
+                locked_seat(4, 412, Role::Support, false),
+            ],
+            enemies: vec![
+                locked_seat(5, 238, Role::Top, false),
+                locked_seat(6, 134, Role::Jungle, false),
+                locked_seat(7, 61, Role::Mid, false),
+                locked_seat(8, 51, Role::Adc, false),
+                locked_seat(9, 99, Role::Support, false),
+            ],
+            local_role: Role::Top,
+            local_champion_id: Some(122),
+            ..ChampSelectState::default()
+        };
+        let comp = analyze_draft(&input(
+            &balanced,
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            comp.win_probability > 0.53,
+            "frontline comp {}",
+            comp.win_probability
+        );
+        assert_eq!(draft_edge(comp.win_probability), DraftEdge::Blue);
+        assert!(comp.insights.iter().any(|line| !line.is_empty()));
     }
 
     #[test]

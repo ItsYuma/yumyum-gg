@@ -6,6 +6,7 @@ mod live_view;
 mod main_window;
 mod names;
 mod overlays;
+mod post_game_view;
 mod profile_view;
 mod settings_view;
 pub mod shadcn;

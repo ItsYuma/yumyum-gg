@@ -15,10 +15,11 @@ use yumyum_core::{
     ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect, LiveGameScouting, LiveGameState,
     LiveItem, LivePlayer, LocalMasteryEntry, LocalSummoner, LpSnapshot, MatchDetail,
     MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode, PlayerProfile,
-    PlayerTag, ProfileLossColor, ProfileProvider, ProfileWinColor, QueueType, RankedEntry, Region,
-    RiotId, Role, TagSentiment, TeamObjectives, TeamSide, ThemeId, apply_sandbox_bench_swap,
-    apply_sandbox_champion, compute_build_progress, compute_cs_per_min, compute_gold_diff,
-    draft_stage, next_lane, sample_draft_state, strip_riot_tag,
+    PlayerTag, PostGameSummary, ProfileLossColor, ProfileProvider, ProfileWinColor, QueueType,
+    RankedEntry, Region, RiotId, Role, TagSentiment, TeamObjectives, TeamSide, ThemeId,
+    apply_sandbox_bench_swap, apply_sandbox_champion, compute_build_progress, compute_cs_per_min,
+    compute_gold_diff, draft_stage, next_lane, sample_draft_state, sample_post_game_summary,
+    strip_riot_tag,
 };
 use yumyum_providers::HybridProvider;
 use yumyum_riot::LcuClient;
@@ -37,6 +38,7 @@ pub(crate) enum AppTab {
     Profile,
     Draft,
     LiveGame,
+    PostGame,
     Builds,
     Settings,
 }
@@ -320,6 +322,10 @@ pub(crate) struct AppState {
     pub match_detail_loading: Option<String>,
     pub match_detail_error: Option<String>,
     pub last_lp_delta: Option<i32>,
+    pub post_game: Option<PostGameSummary>,
+    pub post_game_sandbox: bool,
+    post_game_unseen: bool,
+    hold_post_game_tab: bool,
 
     pub live_state: Option<LiveGameState>,
     pub gold_diff: Option<GoldDiffSnapshot>,
@@ -449,6 +455,10 @@ impl AppState {
             match_detail_loading: None,
             match_detail_error: None,
             last_lp_delta: None,
+            post_game: None,
+            post_game_sandbox: false,
+            post_game_unseen: false,
+            hold_post_game_tab: false,
             live_state: None,
             gold_diff: None,
             live_scouting: None,
@@ -581,7 +591,11 @@ impl AppState {
             self.finish(Change::Desktop, cx);
             return;
         }
-        if changed {
+        if tab == AppTab::PostGame {
+            self.post_game_unseen = false;
+            self.prefetch_post_game_icons();
+        }
+        if changed || tab == AppTab::PostGame {
             self.finish(Change::Desktop, cx);
         }
     }
@@ -1234,6 +1248,56 @@ impl AppState {
         self.finish(Change::Desktop, cx);
     }
 
+    pub fn set_post_game_auto_switch(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.post_game_auto_switch = enabled;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn open_post_game_sample(&mut self, cx: &mut Context<Self>) {
+        let mut summary = sample_post_game_summary();
+        self.fill_post_game(&mut summary);
+        self.post_game = Some(summary);
+        self.post_game_sandbox = true;
+        self.post_game_unseen = false;
+        self.active_tab = AppTab::PostGame;
+        self.prefetch_post_game_icons();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn clear_post_game(&mut self, cx: &mut Context<Self>) {
+        self.post_game = None;
+        self.post_game_sandbox = false;
+        self.post_game_unseen = false;
+        self.hold_post_game_tab = false;
+        if self.active_tab == AppTab::PostGame {
+            self.active_tab = AppTab::Profile;
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn open_post_game_profile(&mut self, riot_id: &str, cx: &mut Context<Self>) {
+        let trimmed = riot_id.trim();
+        if let Some(riot_id) = RiotId::parse(trimmed, self.search_region) {
+            self.open_profile_dashboard(riot_id, cx);
+            return;
+        }
+        self.search_text = trimmed.to_string();
+        self.active_tab = AppTab::Profile;
+        self.profile_loading = false;
+        self.profile_error = Some(if trimmed.is_empty() {
+            "This scoreboard row has no Riot ID.".to_string()
+        } else {
+            "Enter a Riot ID as Name#TAG.".to_string()
+        });
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn post_game_unseen(&self) -> bool {
+        self.post_game_unseen && self.post_game.is_some() && !self.post_game_sandbox
+    }
+
     pub fn set_draft_show_hovers(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.draft_show_hover_picks = enabled;
         let saved = self.persist_config();
@@ -1707,6 +1771,128 @@ impl AppState {
         format!("Item {id}")
     }
 
+    fn install_post_game(&mut self, mut summary: PostGameSummary) -> Change {
+        let same_game = self.post_game.as_ref().is_some_and(|existing| {
+            !self.post_game_sandbox && existing.game_id == summary.game_id && summary.game_id != 0
+        });
+        let preserved = self
+            .post_game
+            .as_ref()
+            .filter(|_| same_game)
+            .map(|existing| {
+                (
+                    existing.lp_delta,
+                    existing.lp_pending,
+                    existing.local_rank.clone(),
+                )
+            });
+        self.fill_post_game(&mut summary);
+        if summary.queue.is_ranked() && !summary.is_remake {
+            if let Some(delta) = self.last_lp_delta {
+                summary.lp_delta = Some(delta);
+                summary.lp_pending = false;
+            } else {
+                summary.lp_delta = None;
+                summary.lp_pending = true;
+            }
+        } else {
+            summary.lp_delta = None;
+            summary.lp_pending = false;
+        }
+        if let Some((delta, pending, rank)) = preserved {
+            if summary.lp_delta.is_none() && delta.is_some() {
+                summary.lp_delta = delta;
+                summary.lp_pending = false;
+            } else if summary.lp_delta.is_none() {
+                summary.lp_pending = pending;
+            }
+            if summary.local_rank.is_none() {
+                summary.local_rank = rank;
+            }
+        }
+        let in_match = matches!(
+            self.gameflow_phase,
+            GameflowPhase::ChampSelect
+                | GameflowPhase::GameStart
+                | GameflowPhase::InProgress
+                | GameflowPhase::Reconnect
+        );
+        self.post_game = Some(summary);
+        self.post_game_sandbox = false;
+        self.hold_post_game_tab = false;
+        if self.config.post_game_auto_switch && !in_match && !same_game {
+            self.active_tab = AppTab::PostGame;
+            self.post_game_unseen = false;
+        } else if !same_game {
+            self.post_game_unseen = self.active_tab != AppTab::PostGame;
+        }
+        self.prefetch_post_game_icons();
+        Change::Desktop
+    }
+
+    fn fill_post_game(&self, summary: &mut PostGameSummary) {
+        let catalog = self
+            .champ_catalog
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        for team in &mut summary.teams {
+            for player in &mut team.players {
+                if player.champion_id != 0
+                    && (player.champion_name.is_empty() || player.champion_name == "Unknown")
+                {
+                    let name = catalog.name(player.champion_id);
+                    if name != "Unknown" {
+                        player.champion_name = name.to_string();
+                    }
+                }
+            }
+        }
+        drop(catalog);
+        if summary.local_rank.is_none()
+            && let Some(profile) = self.current_profile.as_ref()
+        {
+            summary.local_rank = profile
+                .ranks
+                .iter()
+                .find(|rank| rank.queue == summary.queue)
+                .cloned();
+        }
+    }
+
+    fn prefetch_post_game_icons(&self) {
+        let Some(summary) = self.post_game.as_ref() else {
+            return;
+        };
+        let catalog = self
+            .champ_catalog
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut keys = Vec::new();
+        for team in &summary.teams {
+            for player in &team.players {
+                if let Some(key) =
+                    resolve_champion_key(&catalog, player.champion_id, &player.champion_name)
+                {
+                    keys.push(IconKey::Champion(key));
+                }
+                for item_id in player.items {
+                    if item_id > 0 {
+                        keys.push(IconKey::Item(item_id));
+                    }
+                }
+                if player.trinket > 0 {
+                    keys.push(IconKey::Item(player.trinket));
+                }
+            }
+        }
+        if let Some(rank) = summary.local_rank.as_ref() {
+            keys.push(IconKey::rank(&rank.tier));
+        }
+        drop(catalog);
+        self.icons
+            .ensure_batch(keys, &self.ddragon_patch, &self.rt, self.ui_tx.clone());
+    }
+
     fn apply_runtime(&mut self, event: AppRuntimeEvent) -> Change {
         match event {
             AppRuntimeEvent::LcuConnected(summoner) => {
@@ -1738,6 +1924,15 @@ impl AppState {
                 if queue != QueueType::Other(0) {
                     self.current_queue = queue;
                 }
+                if matches!(
+                    phase,
+                    GameflowPhase::ChampSelect
+                        | GameflowPhase::GameStart
+                        | GameflowPhase::InProgress
+                ) && previous != phase
+                {
+                    self.last_lp_delta = None;
+                }
                 let supported = game_id == GameId::Lol && !queue.is_tft();
                 if phase != GameflowPhase::ChampSelect {
                     if let Some(session) = self.champ_select.take() {
@@ -1760,11 +1955,32 @@ impl AppState {
                 {
                     self.active_tab = AppTab::LiveGame;
                 }
+                if self.config.post_game_auto_switch
+                    && matches!(
+                        phase,
+                        GameflowPhase::WaitingForStats
+                            | GameflowPhase::PreEndOfGame
+                            | GameflowPhase::EndOfGame
+                    )
+                {
+                    self.hold_post_game_tab = true;
+                }
+                if matches!(
+                    phase,
+                    GameflowPhase::Matchmaking
+                        | GameflowPhase::ReadyCheck
+                        | GameflowPhase::ChampSelect
+                        | GameflowPhase::GameStart
+                        | GameflowPhase::InProgress
+                ) {
+                    self.hold_post_game_tab = false;
+                }
                 if matches!(
                     phase,
                     GameflowPhase::None | GameflowPhase::Lobby | GameflowPhase::EndOfGame
                 ) && previous != phase
                     && matches!(self.active_tab, AppTab::Draft | AppTab::LiveGame)
+                    && !self.hold_post_game_tab
                     && let Some(tab) = self.pre_draft_tab.take()
                 {
                     self.active_tab = tab;
@@ -1823,8 +2039,13 @@ impl AppState {
                 }
                 Change::Overlay
             }
+            AppRuntimeEvent::PostGameReady(summary) => self.install_post_game(summary),
             AppRuntimeEvent::RankedLpNotification { delta } => {
                 self.last_lp_delta = Some(delta);
+                if let Some(summary) = self.post_game.as_mut().filter(|_| !self.post_game_sandbox) {
+                    summary.lp_delta = Some(delta);
+                    summary.lp_pending = false;
+                }
                 Change::Desktop
             }
             AppRuntimeEvent::HotkeyTriggered(AppHotkey::ToggleGoldDiff) => {
@@ -2121,6 +2342,11 @@ impl AppState {
             self.prefetch_draft_icons();
         }
         self.repair_profile_champion_names();
+        if let Some(mut summary) = self.post_game.take() {
+            self.fill_post_game(&mut summary);
+            self.post_game = Some(summary);
+            self.prefetch_post_game_icons();
+        }
         self.prefetch_profile_icons();
         for detail in self.match_details.values() {
             self.prefetch_match_detail_icons(detail);

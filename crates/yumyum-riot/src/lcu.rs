@@ -27,10 +27,11 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
 };
 use yumyum_core::{
-    AppRuntimeEvent, ChampSelectAction, ChampSelectActionKind, ChampSelectSeat, ChampSelectState,
-    ChampSelectTimer, ChampionBuild, GameId, GameflowPhase, ItemOption, LocalMasteryEntry,
-    LocalSummoner, QueueType, Region, RiotId, Role, order_summoner_spells,
-    summoner_spell_unlock_level,
+    AppRuntimeEvent, CarryScoreInput, ChampSelectAction, ChampSelectActionKind, ChampSelectSeat,
+    ChampSelectState, ChampSelectTimer, ChampionBuild, GameId, GameflowPhase, ItemOption,
+    LocalMasteryEntry, LocalSummoner, PostGameObjectives, PostGamePlayer, PostGameSummary,
+    PostGameTeam, QueueType, Region, RiotId, Role, award_badges, compute_carry_score,
+    order_summoner_spells, summoner_spell_unlock_level,
 };
 
 const UX_LOG_HEAD: usize = 256 * 1024;
@@ -359,6 +360,21 @@ impl LcuClient {
             return Ok(None);
         }
         Ok(parse_lp_notification(&body))
+    }
+
+    /// `GET /lol-end-of-game/v1/eog-stats-block`. `Ok(None)` when the block is empty.
+    pub async fn fetch_eog_stats_block(&self) -> Result<Option<PostGameSummary>> {
+        let Some(body) = self
+            .get_optional("/lol-end-of-game/v1/eog-stats-block")
+            .await?
+        else {
+            return Ok(None);
+        };
+        if body.trim().is_empty() || body.trim() == "null" {
+            return Ok(None);
+        }
+        let payload: Value = serde_json::from_str(&body).context("eog stats block")?;
+        Ok(parse_eog_stats_block(&payload))
     }
 
     /// Replaces any previous `YumYum.gg - <champion>` set and keeps at most 60 other sets.
@@ -696,6 +712,531 @@ fn queue_from_session(session: &Value) -> Option<QueueType> {
 fn parse_lp_notification(body: &str) -> Option<i32> {
     let value: Value = serde_json::from_str(body).ok()?;
     value.get("leaguePointsDelta").and_then(value_i32)
+}
+
+/// Parses `/lol-end-of-game/v1/eog-stats-block`. `None` when the payload has no players.
+pub fn parse_eog_stats_block(payload: &Value) -> Option<PostGameSummary> {
+    if !payload.is_object() {
+        return None;
+    }
+    let raw_teams = payload.get("teams")?.as_array()?;
+    let hint = local_hint(payload);
+    let mut parsed = Vec::new();
+    for team in raw_teams {
+        if let Some(team) = parse_eog_team(team, &hint) {
+            parsed.push(team);
+        }
+    }
+    let duration_secs = eog_duration_secs(payload);
+    let early = eog_flag(payload, "gameEndedInEarlySurrender");
+    let is_remake = early || (duration_secs > 0 && duration_secs <= 270);
+    let mut teams = normalize_eog_teams(parsed, duration_secs, is_remake)?;
+    let player_count: usize = teams.iter().map(|team| team.players.len()).sum();
+    if player_count == 0 {
+        return None;
+    }
+    let mut claimed = false;
+    for team in &mut teams {
+        for player in &mut team.players {
+            if player.is_local && claimed {
+                player.is_local = false;
+            } else if player.is_local {
+                claimed = true;
+            }
+        }
+    }
+    let (local_team_index, local_player_index) = teams
+        .iter()
+        .enumerate()
+        .find_map(|(team_index, team)| {
+            team.players
+                .iter()
+                .position(|player| player.is_local)
+                .map(|player_index| (team_index, player_index))
+        })
+        .unwrap_or((0, 0));
+    award_badges(&mut teams, is_remake);
+    let win = teams.get(local_team_index).is_some_and(|team| team.win);
+    let queue = queue_from_eog(payload);
+    let local_player = teams
+        .get(local_team_index)
+        .and_then(|team| team.players.get(local_player_index));
+    let local_puuid = nonempty_owned(hint.puuid).or_else(|| {
+        local_player
+            .filter(|player| player.is_local)
+            .map(|player| player.puuid.clone())
+            .filter(|puuid| !puuid.is_empty())
+    });
+    let local_riot_id = nonempty_owned(hint.riot_id).or_else(|| {
+        local_player
+            .filter(|player| player.is_local)
+            .map(|player| player.riot_id.clone())
+            .filter(|riot_id| !riot_id.is_empty())
+    });
+    Some(PostGameSummary {
+        game_id: payload.get("gameId").and_then(value_u64).unwrap_or(0),
+        queue,
+        duration_secs,
+        win,
+        is_remake,
+        local_puuid,
+        local_summoner_id: (hint.summoner_id != 0).then_some(hint.summoner_id),
+        local_riot_id,
+        lp_delta: None,
+        lp_pending: queue.is_ranked() && !is_remake,
+        local_rank: None,
+        teams,
+        local_team_index,
+        local_player_index,
+    })
+}
+
+struct LocalHint {
+    puuid: String,
+    summoner_id: u64,
+    riot_id: String,
+}
+
+fn local_hint(payload: &Value) -> LocalHint {
+    let local = payload.get("localPlayer");
+    let game_name = first_text(local, &["riotIdGameName", "gameName"]);
+    let tag = first_text(local, &["riotIdTagLine", "tagLine"]);
+    let combined = first_text(local, &["riotId"]);
+    let riot_id = if combined.contains('#') {
+        combined
+    } else if !game_name.is_empty() && !tag.is_empty() {
+        format!("{game_name}#{tag}")
+    } else if !game_name.is_empty() {
+        game_name
+    } else {
+        combined
+    };
+    LocalHint {
+        puuid: first_text(local, &["puuid"]),
+        summoner_id: local
+            .and_then(|value| value.get("summonerId"))
+            .and_then(value_u64)
+            .unwrap_or(0),
+        riot_id,
+    }
+}
+
+struct ParsedTeam {
+    team_id: u32,
+    win: bool,
+    team_objectives: PostGameObjectives,
+    players: Vec<(PostGamePlayer, PostGameObjectives)>,
+}
+
+fn parse_eog_team(team: &Value, hint: &LocalHint) -> Option<ParsedTeam> {
+    if !team.is_object() {
+        return None;
+    }
+    let players_value = team.get("players").and_then(Value::as_array)?;
+    let team_id = team.get("teamId").and_then(value_u32).unwrap_or(0);
+    let mut players = Vec::new();
+    let mut wins = 0_u32;
+    let mut losses = 0_u32;
+    for player in players_value {
+        let Some(parsed) = parse_eog_player(player, hint) else {
+            continue;
+        };
+        match player_win_flag(player) {
+            Some(true) => wins += 1,
+            Some(false) => losses += 1,
+            None => {}
+        }
+        players.push(parsed);
+    }
+    let win = team
+        .get("isWinningTeam")
+        .and_then(value_bool)
+        .or_else(|| team.pointer("/stats/WIN").and_then(value_bool))
+        .unwrap_or(wins > 0 && wins >= losses);
+    let team_objectives = objectives_from(team.get("stats").unwrap_or(team));
+    Some(ParsedTeam {
+        team_id,
+        win,
+        team_objectives,
+        players,
+    })
+}
+
+fn parse_eog_player(
+    player: &Value,
+    hint: &LocalHint,
+) -> Option<(PostGamePlayer, PostGameObjectives)> {
+    if !player.is_object() {
+        return None;
+    }
+    let champion_id = player.get("championId").and_then(value_u32).unwrap_or(0);
+    let champion_name = text_field(player, "championName");
+    let game_name = first_text(Some(player), &["riotIdGameName", "riotId"]);
+    let tag = text_field(player, "riotIdTagLine");
+    let riot_id = if game_name.contains('#') {
+        game_name
+    } else if !game_name.is_empty() && !tag.is_empty() {
+        format!("{game_name}#{tag}")
+    } else {
+        game_name
+    };
+    let summoner_name = {
+        let name = text_field(player, "summonerName");
+        if !name.is_empty() {
+            name
+        } else if riot_id.contains('#') {
+            riot_id
+                .split_once('#')
+                .map(|(name, _)| name.to_string())
+                .unwrap_or(riot_id.clone())
+        } else if !riot_id.is_empty() {
+            riot_id.clone()
+        } else {
+            String::new()
+        }
+    };
+    let puuid = text_field(player, "puuid");
+    let summoner_id = player.get("summonerId").and_then(value_u64).unwrap_or(0);
+    let flagged = player
+        .get("isLocalPlayer")
+        .and_then(value_bool)
+        .or_else(|| player.get("isLocal").and_then(value_bool))
+        .unwrap_or(false);
+    let is_local = flagged
+        || (!hint.puuid.is_empty() && puuid == hint.puuid)
+        || (hint.summoner_id != 0 && summoner_id == hint.summoner_id);
+    let (items, trinket) = player_items(player);
+    let objectives = objectives_from(player.get("stats").unwrap_or(player));
+    let minions = stat_u32(
+        player,
+        &["MINIONS_KILLED", "minionsKilled", "totalMinionsKilled"],
+    );
+    let neutral = stat_u32(player, &["NEUTRAL_MINIONS_KILLED", "neutralMinionsKilled"]);
+    Some((
+        PostGamePlayer {
+            champion_id,
+            champion_name,
+            summoner_name,
+            riot_id,
+            puuid,
+            level: stat_u32(player, &["LEVEL", "level", "champLevel"]),
+            kills: stat_u32(player, &["CHAMPIONS_KILLED", "kills"]),
+            deaths: stat_u32(player, &["NUM_DEATHS", "deaths"]),
+            assists: stat_u32(player, &["ASSISTS", "assists"]),
+            cs: minions.saturating_add(neutral),
+            gold: stat_u32(player, &["GOLD_EARNED", "goldEarned"]),
+            damage_dealt: stat_u32(
+                player,
+                &[
+                    "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS",
+                    "totalDamageDealtToChampions",
+                ],
+            ),
+            damage_taken: stat_u32(player, &["TOTAL_DAMAGE_TAKEN", "totalDamageTaken"]),
+            vision_score: stat_u32(player, &["VISION_SCORE", "visionScore"]),
+            items,
+            trinket,
+            spell1_id: player
+                .get("spell1Id")
+                .or_else(|| player.get("spell1"))
+                .and_then(value_u32)
+                .unwrap_or(0),
+            spell2_id: player
+                .get("spell2Id")
+                .or_else(|| player.get("spell2"))
+                .and_then(value_u32)
+                .unwrap_or(0),
+            is_local,
+            carry_score: 0,
+            badge: None,
+        },
+        objectives,
+    ))
+}
+
+fn player_win_flag(player: &Value) -> Option<bool> {
+    player
+        .pointer("/stats/WIN")
+        .and_then(value_bool)
+        .or_else(|| player.get("win").and_then(value_bool))
+}
+
+fn player_items(player: &Value) -> ([u32; 6], u32) {
+    let stats = player.get("stats");
+    let mut items = [0; 6];
+    let mut from_stats = false;
+    if let Some(stats) = stats {
+        for (slot, item) in items.iter_mut().enumerate() {
+            let key = format!("ITEM{slot}");
+            if let Some(id) = stats.get(&key).and_then(value_u32) {
+                *item = id;
+                if id > 0 {
+                    from_stats = true;
+                }
+            }
+        }
+        if from_stats || stats.get("ITEM0").is_some() {
+            let trinket = stats.get("ITEM6").and_then(value_u32).unwrap_or(0);
+            return (items, trinket);
+        }
+    }
+    if let Some(list) = player.get("items").and_then(Value::as_array) {
+        for (slot, value) in list.iter().take(6).enumerate() {
+            items[slot] = value_u32(value).unwrap_or(0);
+        }
+        let trinket = list.get(6).and_then(value_u32).unwrap_or(0);
+        return (items, trinket);
+    }
+    (items, 0)
+}
+
+fn objectives_from(source: &Value) -> PostGameObjectives {
+    PostGameObjectives {
+        turrets: stat_u32(source, &["TURRETS_KILLED", "turretKills", "towerKills"]),
+        inhibitors: stat_u32(source, &["BARRACKS_KILLED", "inhibitorKills"]),
+        dragons: stat_u32(source, &["DRAGON_KILLS", "dragonKills"]),
+        barons: stat_u32(source, &["BARON_KILLS", "baronKills"]),
+        heralds: stat_u32(source, &["RIFT_HERALD_KILLS", "riftHeraldKills"]),
+    }
+}
+
+fn stat_u32(source: &Value, keys: &[&str]) -> u32 {
+    let stats = source.get("stats");
+    for key in keys {
+        if let Some(value) = source.get(*key).and_then(value_u32) {
+            return value;
+        }
+        if let Some(value) = stats.and_then(|stats| stats.get(*key)).and_then(value_u32) {
+            return value;
+        }
+    }
+    0
+}
+
+fn normalize_eog_teams(
+    mut teams: Vec<ParsedTeam>,
+    duration_secs: u32,
+    is_remake: bool,
+) -> Option<[PostGameTeam; 2]> {
+    if teams.is_empty() {
+        return None;
+    }
+    let mut order = take_team(&mut teams, 100);
+    if order.is_none() && !teams.is_empty() {
+        order = Some(teams.remove(0));
+    }
+    let mut chaos = take_team(&mut teams, 200);
+    if chaos.is_none() && !teams.is_empty() {
+        chaos = Some(teams.remove(0));
+    }
+    let order = order
+        .map(|team| materialize_team(team, 100, duration_secs, is_remake))
+        .unwrap_or_else(|| empty_eog_team(100));
+    let chaos = chaos
+        .map(|team| materialize_team(team, 200, duration_secs, is_remake))
+        .unwrap_or_else(|| empty_eog_team(200));
+    Some([order, chaos])
+}
+
+fn take_team(teams: &mut Vec<ParsedTeam>, team_id: u32) -> Option<ParsedTeam> {
+    let index = teams.iter().position(|team| team.team_id == team_id)?;
+    Some(teams.remove(index))
+}
+
+fn materialize_team(
+    parsed: ParsedTeam,
+    fallback_id: u32,
+    duration_secs: u32,
+    is_remake: bool,
+) -> PostGameTeam {
+    let team_id = if parsed.team_id == 100 || parsed.team_id == 200 {
+        parsed.team_id
+    } else {
+        fallback_id
+    };
+    let summed = sum_objectives(parsed.players.iter().map(|(_, objectives)| *objectives));
+    let objectives = if summed.points() > 0 {
+        summed
+    } else {
+        parsed.team_objectives
+    };
+    let kills = parsed.players.iter().map(|(player, _)| player.kills).sum();
+    let deaths = parsed.players.iter().map(|(player, _)| player.deaths).sum();
+    let assists = parsed
+        .players
+        .iter()
+        .map(|(player, _)| player.assists)
+        .sum();
+    let gold = parsed.players.iter().map(|(player, _)| player.gold).sum();
+    let damage_dealt = parsed
+        .players
+        .iter()
+        .map(|(player, _)| player.damage_dealt)
+        .sum();
+    let vision_score = parsed
+        .players
+        .iter()
+        .map(|(player, _)| player.vision_score)
+        .sum();
+    let team_objective_points = objectives.points();
+    let win = parsed.win;
+    let players = parsed
+        .players
+        .into_iter()
+        .map(|(mut player, personal)| {
+            player.carry_score = compute_carry_score(&CarryScoreInput {
+                kills: player.kills,
+                deaths: player.deaths,
+                assists: player.assists,
+                cs: player.cs,
+                damage_dealt: player.damage_dealt,
+                vision_score: player.vision_score,
+                objective_points: personal.points(),
+                team_kills: kills,
+                team_damage: damage_dealt,
+                team_objective_points,
+                duration_secs,
+                win,
+                is_remake,
+            });
+            player
+        })
+        .collect();
+    PostGameTeam {
+        team_id,
+        win,
+        kills,
+        deaths,
+        assists,
+        gold,
+        damage_dealt,
+        vision_score,
+        objectives,
+        players,
+    }
+}
+
+fn sum_objectives(items: impl Iterator<Item = PostGameObjectives>) -> PostGameObjectives {
+    let mut total = PostGameObjectives::default();
+    for item in items {
+        total.turrets = total.turrets.saturating_add(item.turrets);
+        total.inhibitors = total.inhibitors.saturating_add(item.inhibitors);
+        total.dragons = total.dragons.saturating_add(item.dragons);
+        total.barons = total.barons.saturating_add(item.barons);
+        total.heralds = total.heralds.saturating_add(item.heralds);
+    }
+    total
+}
+
+fn empty_eog_team(team_id: u32) -> PostGameTeam {
+    PostGameTeam {
+        team_id,
+        win: false,
+        kills: 0,
+        deaths: 0,
+        assists: 0,
+        gold: 0,
+        damage_dealt: 0,
+        vision_score: 0,
+        objectives: PostGameObjectives::default(),
+        players: Vec::new(),
+    }
+}
+
+fn eog_duration_secs(payload: &Value) -> u32 {
+    let raw = payload
+        .get("gameLength")
+        .or_else(|| payload.get("gameDuration"))
+        .and_then(value_f64)
+        .unwrap_or(0.0);
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0;
+    }
+    let secs = if raw > 20_000.0 { raw / 1000.0 } else { raw };
+    secs.round().clamp(0.0, u32::MAX as f64) as u32
+}
+
+fn eog_flag(payload: &Value, key: &str) -> bool {
+    payload.get(key).and_then(value_bool).unwrap_or(false)
+}
+
+fn queue_from_eog(payload: &Value) -> QueueType {
+    if let Some(id) = payload.get("queueId").and_then(value_u32) {
+        return QueueType::from_queue_id(id);
+    }
+    let raw = payload
+        .get("queueType")
+        .or_else(|| payload.get("gameType"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    match raw.as_str() {
+        "RANKED_SOLO_5X5" | "RANKED_SOLO" => return QueueType::RankedSolo,
+        "RANKED_FLEX_SR" | "RANKED_FLEX" | "RANKED_FLEX_5X5" => return QueueType::RankedFlex,
+        "TEAM_BUILDER_DRAFT_UNRANKED_5X5" | "NORMAL" | "NORMAL_5X5" => {
+            return QueueType::NormalDraft;
+        }
+        "BLIND" | "NORMAL_BLIND" => return QueueType::NormalBlind,
+        "QUICKPLAY" => return QueueType::Quickplay,
+        "SWIFTPLAY" => return QueueType::Swiftplay,
+        "ARAM_UNRANKED_5X5" | "ARAM" => return QueueType::Aram,
+        "CHERRY" | "ARENA" => return QueueType::Arena,
+        "CLASH" => return QueueType::Clash,
+        "URF" | "URF_5X5" | "ARURF" => return QueueType::Urf,
+        "NEXUS_BLITZ" | "NEXUSBLITZ" => return QueueType::NexusBlitz,
+        "ONEFORALL_5X5" | "ONE_FOR_ALL" | "ONEFORALL" => return QueueType::OneForAll,
+        "ULTBOOK" | "ULTIMATE_SPELLBOOK" => return QueueType::UltimateSpellbook,
+        "RANKED_TFT" => return QueueType::TftRanked,
+        "RANKED_TFT_DOUBLE_UP" => return QueueType::TftDoubleUp,
+        _ => {}
+    }
+    let mode = payload
+        .get("gameMode")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    match mode.as_str() {
+        "ARAM" => QueueType::Aram,
+        "URF" => QueueType::Urf,
+        "CHERRY" => QueueType::Arena,
+        "SWIFTPLAY" => QueueType::Swiftplay,
+        "NEXUSBLITZ" => QueueType::NexusBlitz,
+        "ONEFORALL" => QueueType::OneForAll,
+        "ULTBOOK" => QueueType::UltimateSpellbook,
+        "CLASSIC" if eog_flag(payload, "ranked") || eog_flag(payload, "isRanked") => {
+            QueueType::RankedSolo
+        }
+        "CLASSIC" => QueueType::NormalDraft,
+        _ => QueueType::Other(0),
+    }
+}
+
+fn first_text(source: Option<&Value>, keys: &[&str]) -> String {
+    let Some(source) = source else {
+        return String::new();
+    };
+    for key in keys {
+        let text = text_field(source, key);
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn text_field(source: &Value, key: &str) -> String {
+    source
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn nonempty_owned(text: String) -> Option<String> {
+    (!text.is_empty()).then_some(text)
 }
 
 fn format_riot_name(game_name: &str, tag_line: &str, display_name: &str) -> String {
@@ -1616,9 +2157,8 @@ impl WsState {
                 self.after_flow_change(client, events, queue_tx).await
             }
             WsInterest::ChampSelect(data) => self.ingest_champ_payload(client, events, &data).await,
-            WsInterest::EndOfGame => {
-                self.spawn_lp_fetch(client, events);
-                Ok(())
+            WsInterest::EndOfGame(data) => {
+                self.publish_end_of_game(client, events, Some(&data)).await
             }
         }
     }
@@ -1640,6 +2180,9 @@ impl WsState {
         } else if self.phase != GameflowPhase::ChampSelect {
             self.in_champ_select = false;
             self.champ_sig = None;
+        }
+        if self.phase == GameflowPhase::EndOfGame {
+            self.publish_end_of_game(client, events, None).await?;
         }
         Ok(())
     }
@@ -1726,6 +2269,26 @@ impl WsState {
         emit(events, AppRuntimeEvent::ChampSelectUpdated(state)).await
     }
 
+    async fn publish_end_of_game(
+        &self,
+        client: &LcuClient,
+        events: &mpsc::Sender<AppRuntimeEvent>,
+        payload: Option<&Value>,
+    ) -> Result<()> {
+        self.spawn_lp_fetch(client, events);
+        if let Some(summary) = payload.and_then(parse_eog_stats_block) {
+            return emit(events, AppRuntimeEvent::PostGameReady(summary)).await;
+        }
+        match client.fetch_eog_stats_block().await {
+            Ok(Some(summary)) => emit(events, AppRuntimeEvent::PostGameReady(summary)).await,
+            Ok(None) => Ok(()),
+            Err(err) => {
+                tracing::debug!("end-of-game stats unavailable: {err:#}");
+                Ok(())
+            }
+        }
+    }
+
     fn spawn_lp_fetch(&self, client: &LcuClient, events: &mpsc::Sender<AppRuntimeEvent>) {
         if self
             .lp_pending
@@ -1763,7 +2326,7 @@ enum WsInterest {
     Phase(GameflowPhase),
     Session(Value),
     ChampSelect(Value),
-    EndOfGame,
+    EndOfGame(Value),
     Ignore,
 }
 
@@ -1801,7 +2364,7 @@ fn classify_lcu_message(text: &str) -> WsInterest {
                 WsInterest::Ignore
             }
         }
-        "/lol-end-of-game/v1/eog-stats-block" => WsInterest::EndOfGame,
+        "/lol-end-of-game/v1/eog-stats-block" => WsInterest::EndOfGame(data),
         _ => WsInterest::Ignore,
     }
 }
@@ -1846,6 +2409,30 @@ fn value_i64(value: &Value) -> Option<i64> {
             .or_else(|| number.as_u64().and_then(|value| i64::try_from(value).ok()))
             .or_else(|| number.as_f64().map(|value| value as i64)),
         Value::String(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+fn value_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+fn value_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::Number(number) => number
+            .as_i64()
+            .map(|value| value != 0)
+            .or_else(|| number.as_f64().map(|value| value != 0.0)),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "win" | "1" => Some(true),
+            "false" | "fail" | "loss" | "0" => Some(false),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -2380,12 +2967,290 @@ mod tests {
         ));
         assert!(matches!(
             classify_lcu_message(r#"{"uri":"/lol-end-of-game/v1/eog-stats-block","data":{}}"#),
-            WsInterest::EndOfGame
+            WsInterest::EndOfGame(_)
         ));
         assert!(matches!(
             classify_lcu_message(r#"{"uri":"/lol-chat/v1/conversations","data":{}}"#),
             WsInterest::Ignore
         ));
+    }
+
+    #[test]
+    fn parses_ranked_win_and_aram_remake_eog_blocks() {
+        assert!(parse_eog_stats_block(&json!({})).is_none());
+        assert!(parse_eog_stats_block(&Value::Null).is_none());
+
+        let ranked: Value = serde_json::from_str(
+            r#"{
+            "gameId": 7788123456,
+            "gameLength": 1834.4,
+            "gameMode": "CLASSIC",
+            "gameType": "MATCHED_GAME",
+            "queueType": "RANKED_SOLO_5x5",
+            "ranked": true,
+            "localPlayer": {
+                "puuid": "local-puuid",
+                "summonerId": 42,
+                "riotIdGameName": "Yuma",
+                "riotIdTagLine": "EUW"
+            },
+            "teams": [
+                {
+                    "teamId": 200,
+                    "isWinningTeam": false,
+                    "players": [
+                        {
+                            "championId": 238,
+                            "championName": "",
+                            "puuid": "zed-puuid",
+                            "summonerId": 7,
+                            "summonerName": "Ren",
+                            "riotIdGameName": "Ren",
+                            "riotIdTagLine": "EUW",
+                            "spell1Id": 4,
+                            "spell2Id": 14,
+                            "stats": {
+                                "CHAMPIONS_KILLED": 10,
+                                "NUM_DEATHS": 7,
+                                "ASSISTS": 3,
+                                "MINIONS_KILLED": 190,
+                                "NEUTRAL_MINIONS_KILLED": 18,
+                                "GOLD_EARNED": 14200,
+                                "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS": 27600,
+                                "TOTAL_DAMAGE_TAKEN": 21400,
+                                "VISION_SCORE": 14,
+                                "LEVEL": 16,
+                                "WIN": 0,
+                                "ITEM0": 6693,
+                                "ITEM1": 3142,
+                                "ITEM2": 0,
+                                "ITEM3": 0,
+                                "ITEM4": 0,
+                                "ITEM5": 0,
+                                "ITEM6": 3340,
+                                "TURRETS_KILLED": 1,
+                                "BARRACKS_KILLED": 0,
+                                "DRAGON_KILLS": 0,
+                                "BARON_KILLS": 0,
+                                "RIFT_HERALD_KILLS": 0
+                            }
+                        },
+                        {
+                            "championId": 51,
+                            "championName": "Caitlyn",
+                            "puuid": "cait-puuid",
+                            "summonerName": "Bea",
+                            "riotIdGameName": "Bea",
+                            "riotIdTagLine": "EUW",
+                            "spell1Id": 7,
+                            "spell2Id": 4,
+                            "items": [3031, 3006, 3094, 0, 0, 0, 3340],
+                            "stats": {
+                                "CHAMPIONS_KILLED": 4,
+                                "NUM_DEATHS": 5,
+                                "ASSISTS": 2,
+                                "MINIONS_KILLED": 210,
+                                "NEUTRAL_MINIONS_KILLED": 8,
+                                "GOLD_EARNED": 12000,
+                                "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS": 18000,
+                                "TOTAL_DAMAGE_TAKEN": 14000,
+                                "VISION_SCORE": 12,
+                                "LEVEL": 15,
+                                "WIN": false
+                            }
+                        }
+                    ]
+                },
+                {
+                    "teamId": 100,
+                    "isWinningTeam": true,
+                    "stats": { "DRAGON_KILLS": 99 },
+                    "players": [
+                        {
+                            "championId": 222,
+                            "championName": "Jinx",
+                            "puuid": "local-puuid",
+                            "summonerId": 42,
+                            "summonerName": "Yuma",
+                            "riotIdGameName": "Yuma",
+                            "riotIdTagLine": "EUW",
+                            "spell1Id": 4,
+                            "spell2Id": 7,
+                            "stats": {
+                                "CHAMPIONS_KILLED": 12,
+                                "NUM_DEATHS": 0,
+                                "ASSISTS": 6,
+                                "MINIONS_KILLED": 240,
+                                "NEUTRAL_MINIONS_KILLED": 12,
+                                "GOLD_EARNED": 16400,
+                                "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS": 33800,
+                                "TOTAL_DAMAGE_TAKEN": 16100,
+                                "VISION_SCORE": 18,
+                                "LEVEL": 17,
+                                "WIN": 1,
+                                "ITEM0": 3031,
+                                "ITEM1": 3006,
+                                "ITEM2": 3094,
+                                "ITEM3": 3036,
+                                "ITEM4": 3072,
+                                "ITEM5": 0,
+                                "ITEM6": 3340,
+                                "TURRETS_KILLED": 3,
+                                "BARRACKS_KILLED": 1,
+                                "DRAGON_KILLS": 1,
+                                "BARON_KILLS": 1,
+                                "RIFT_HERALD_KILLS": 1
+                            }
+                        },
+                        {
+                            "championId": 103,
+                            "riotId": "Mina#EUW",
+                            "spell1Id": 4,
+                            "spell2Id": 14,
+                            "stats": {
+                                "CHAMPIONS_KILLED": 5,
+                                "NUM_DEATHS": 2,
+                                "ASSISTS": 11,
+                                "MINIONS_KILLED": 180,
+                                "NEUTRAL_MINIONS_KILLED": 4,
+                                "GOLD_EARNED": 13000,
+                                "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS": 21000,
+                                "TOTAL_DAMAGE_TAKEN": 15000,
+                                "VISION_SCORE": 24,
+                                "LEVEL": 16,
+                                "WIN": true,
+                                "TURRETS_KILLED": 1
+                            }
+                        }
+                    ]
+                }
+            ]
+        }"#,
+        )
+        .expect("ranked json");
+        let summary = parse_eog_stats_block(&ranked).expect("ranked block");
+        assert_eq!(summary.game_id, 7_788_123_456);
+        assert_eq!(summary.queue, QueueType::RankedSolo);
+        assert!(summary.win);
+        assert!(!summary.is_remake);
+        assert!(summary.lp_pending);
+        assert_eq!(summary.lp_delta, None);
+        assert_eq!(summary.duration_secs, 1834);
+        assert_eq!(summary.teams[0].team_id, 100);
+        assert_eq!(summary.teams[1].team_id, 200);
+        assert!(summary.teams[0].win);
+        assert!(!summary.teams[1].win);
+        assert_eq!(summary.local_team_index, 0);
+        assert_eq!(summary.local_player_index, 0);
+        assert_eq!(summary.local_puuid.as_deref(), Some("local-puuid"));
+        assert_eq!(summary.local_summoner_id, Some(42));
+        assert_eq!(summary.local_riot_id.as_deref(), Some("Yuma#EUW"));
+        let local = summary.local_player().expect("local");
+        assert!(local.is_local);
+        assert_eq!(local.champion_name, "Jinx");
+        assert_eq!(local.deaths, 0);
+        assert_eq!(local.cs, 252);
+        assert_eq!(local.items[0], 3031);
+        assert_eq!(local.trinket, 3340);
+        assert_eq!(local.spell1_id, 4);
+        assert!(local.carry_score <= 100);
+        assert_eq!(summary.teams[0].kills, 17);
+        assert_eq!(summary.teams[0].objectives.turrets, 4);
+        assert_eq!(summary.teams[0].objectives.barons, 1);
+        assert_eq!(summary.teams[0].objectives.dragons, 1);
+        assert_ne!(summary.teams[0].objectives.dragons, 99);
+        let cait = &summary.teams[1].players[1];
+        assert_eq!(cait.champion_name, "Caitlyn");
+        assert_eq!(cait.items[0], 3031);
+        assert_eq!(cait.trinket, 3340);
+        assert_eq!(cait.riot_id, "Bea#EUW");
+        let ahri = &summary.teams[0].players[1];
+        assert_eq!(ahri.riot_id, "Mina#EUW");
+        assert_eq!(ahri.summoner_name, "Mina");
+        assert!(
+            summary.teams[0]
+                .players
+                .iter()
+                .any(|player| player.badge == Some(yumyum_core::PostGameBadge::Mvp))
+        );
+        assert!(
+            summary.teams[1]
+                .players
+                .iter()
+                .any(|player| player.badge == Some(yumyum_core::PostGameBadge::Ace))
+        );
+
+        let millis = json!({
+            "gameId": 9,
+            "gameLength": 1_834_000,
+            "queueId": 440,
+            "teams": [{
+                "teamId": 100,
+                "isWinningTeam": false,
+                "players": [{
+                    "championId": 1,
+                    "summonerName": "A",
+                    "stats": { "CHAMPIONS_KILLED": 1, "NUM_DEATHS": 1, "ASSISTS": 0, "WIN": false }
+                }]
+            }]
+        });
+        let flex = parse_eog_stats_block(&millis).expect("flex");
+        assert_eq!(flex.duration_secs, 1834);
+        assert_eq!(flex.queue, QueueType::RankedFlex);
+        assert!(!flex.win);
+        assert_eq!(flex.teams[1].players.len(), 0);
+
+        let remake = json!({
+            "gameId": 55,
+            "gameLength": 186,
+            "gameMode": "ARAM",
+            "queueType": "ARAM_UNRANKED_5x5",
+            "gameEndedInEarlySurrender": true,
+            "teams": [
+                {
+                    "teamId": 100,
+                    "isWinningTeam": false,
+                    "players": [{
+                        "championId": 99,
+                        "championName": "Lux",
+                        "summonerName": "Sol",
+                        "stats": {
+                            "CHAMPIONS_KILLED": 0,
+                            "NUM_DEATHS": 0,
+                            "ASSISTS": 0,
+                            "LEVEL": 3,
+                            "WIN": false,
+                            "MINIONS_KILLED": 4
+                        }
+                    }]
+                },
+                {
+                    "teamId": 200,
+                    "isWinningTeam": false,
+                    "players": [{
+                        "championId": 222,
+                        "championName": "Jinx",
+                        "summonerName": "Jules",
+                        "stats": { "LEVEL": 3, "WIN": false, "MINIONS_KILLED": 2 }
+                    }]
+                }
+            ]
+        });
+        let summary = parse_eog_stats_block(&remake).expect("remake");
+        assert!(summary.is_remake);
+        assert_eq!(summary.queue, QueueType::Aram);
+        assert!(!summary.queue.is_ranked());
+        assert!(!summary.lp_pending);
+        assert_eq!(summary.outcome_label(), "Remake");
+        assert_eq!(summary.duration_secs, 186);
+        assert!(summary.teams.iter().all(|team| !team.win));
+        assert!(
+            summary
+                .teams
+                .iter()
+                .flat_map(|team| team.players.iter())
+                .all(|player| player.badge.is_none() && player.carry_score <= 100)
+        );
     }
 
     #[test]

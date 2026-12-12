@@ -1,6 +1,6 @@
 use crate::{
     ChampionBuild, GameId, GameflowPhase, GoldDiffSnapshot, LiveGameScouting, LiveGameState,
-    PlayerProfile, QueueType, Region, RiotId, Role, TftComp,
+    PlayerProfile, PostGameSummary, QueueType, Region, RiotId, Role, TftComp,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -118,6 +118,7 @@ pub enum AppRuntimeEvent {
         gold_diff: Option<GoldDiffSnapshot>,
     },
     LiveGameEnded,
+    PostGameReady(PostGameSummary),
     RankedLpNotification {
         delta: i32,
     },

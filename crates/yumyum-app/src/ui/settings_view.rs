@@ -41,6 +41,7 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             flash_on_f: state.config.flash_on_f,
             draft_auto_switch: state.config.draft_auto_switch,
             draft_show_hovers: state.config.draft_show_hover_picks,
+            post_game_auto_switch: state.config.post_game_auto_switch,
             status: state.settings_status.clone(),
             update: state.update_phase.clone(),
         }
@@ -64,6 +65,7 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
         .child(overlay_card(&model, cx))
         .child(import_card(&model, cx))
         .child(draft_card(&model, cx))
+        .child(post_game_card(&model, cx))
         .into_any_element()
 }
 
@@ -95,6 +97,7 @@ struct SettingsModel {
     flash_on_f: bool,
     draft_auto_switch: bool,
     draft_show_hovers: bool,
+    post_game_auto_switch: bool,
     status: Option<String>,
     update: UpdatePhase,
 }
@@ -734,6 +737,25 @@ fn draft_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyEle
                     |state, on, cx| state.set_draft_show_hovers(on, cx),
                 )),
         )
+        .into_any_element()
+}
+
+fn post_game_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    card()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(section_label("POST-GAME"))
+        .child(muted(
+            "Opens the Post-Game tab when a League match ends, with the scoreboard and the ranked LP change.",
+        ))
+        .child(bool_toggle(
+            "post-game-auto-switch",
+            "Auto-open on End of Game",
+            model.post_game_auto_switch,
+            cx,
+            |state, on, cx| state.set_post_game_auto_switch(on, cx),
+        ))
         .into_any_element()
 }
 

@@ -474,7 +474,10 @@ mod tests {
             let light = light_surface(left.id);
             assert_eq!(light, left.id == ThemeId::Paper);
             assert_eq!(border_subtle_for(left.id).a, 0.08);
-            assert_eq!(image_outline_for(left.id).a, if light { 0.10 } else { 0.12 });
+            assert_eq!(
+                image_outline_for(left.id).a,
+                if light { 0.10 } else { 0.12 }
+            );
             let hairline = if light { 0.0 } else { 1.0 };
             assert_eq!(border_subtle_for(left.id).r, hairline);
             assert_eq!(image_outline_for(left.id).r, hairline);

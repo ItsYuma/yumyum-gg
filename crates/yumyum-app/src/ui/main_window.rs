@@ -13,6 +13,7 @@ use crate::ui::builds_view::builds_view;
 use crate::ui::draft_view::draft_view;
 use crate::ui::format::{data_source_label, phase_label};
 use crate::ui::live_view::live_view;
+use crate::ui::post_game_view::post_game_view;
 use crate::ui::profile_view::profile_view;
 use crate::ui::settings_view::settings_view;
 use crate::ui::text_input::TextInput;
@@ -167,6 +168,7 @@ impl Render for MainWindowView {
                 loading: state.profile_loading,
                 update_ready: update::phase_update_ready(&state.update_phase),
                 in_champ_select: state.gameflow_phase == GameflowPhase::ChampSelect,
+                post_game_ready: state.post_game_unseen(),
                 recent: state
                     .recent_searches
                     .iter()
@@ -217,6 +219,7 @@ struct TopSnapshot {
     loading: bool,
     update_ready: bool,
     in_champ_select: bool,
+    post_game_ready: bool,
     recent: Vec<yumyum_core::RiotId>,
 }
 
@@ -281,11 +284,7 @@ fn brand_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> im
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(
-                            img(brand_icon())
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        ),
+                        .child(img(brand_icon()).size_full().object_fit(ObjectFit::Contain)),
                 )
                 .child(
                     div()
@@ -796,6 +795,16 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             cx,
         ))
         .child(nav_button(
+            "nav-post-game",
+            "Post-Game",
+            AppTab::PostGame,
+            snapshot.tab,
+            snapshot.post_game_ready,
+            false,
+            false,
+            cx,
+        ))
+        .child(nav_button(
             "nav-builds",
             "Builds",
             AppTab::Builds,
@@ -933,6 +942,7 @@ fn body(
     if snapshot.game == GameId::Tft
         && snapshot.tab != AppTab::Settings
         && snapshot.tab != AppTab::Draft
+        && snapshot.tab != AppTab::PostGame
     {
         return tft_view(view, cx);
     }
@@ -940,6 +950,7 @@ fn body(
         AppTab::Profile => profile_view(view, window, cx),
         AppTab::Draft => draft_view(view, cx),
         AppTab::LiveGame => live_view(view, cx),
+        AppTab::PostGame => post_game_view(view, cx),
         AppTab::Builds => builds_view(view, cx),
         AppTab::Settings => settings_view(view, cx),
     }
