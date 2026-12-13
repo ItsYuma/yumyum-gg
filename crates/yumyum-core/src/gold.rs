@@ -25,6 +25,45 @@ pub struct LivePlayer {
     pub items: Vec<LiveItem>,
 }
 
+/// Ranks of the local player's basic abilities and ultimate.
+///
+/// Missing `abilities` on the Live Client payload stay at zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LiveAbilityLevels {
+    pub q: u32,
+    pub w: u32,
+    pub e: u32,
+    pub r: u32,
+}
+
+impl LiveAbilityLevels {
+    pub fn points_spent(self) -> u32 {
+        self.q
+            .saturating_add(self.w)
+            .saturating_add(self.e)
+            .saturating_add(self.r)
+    }
+}
+
+/// Objectives already taken by each side.
+///
+/// Counts come from completed Live Client events. Respawn clocks are not derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LiveObjectiveSummary {
+    pub order_turrets: u32,
+    pub chaos_turrets: u32,
+    pub order_inhibs: u32,
+    pub chaos_inhibs: u32,
+    pub order_dragons: u32,
+    pub chaos_dragons: u32,
+    pub order_barons: u32,
+    pub chaos_barons: u32,
+    pub order_heralds: u32,
+    pub chaos_heralds: u32,
+    pub order_grubs: u32,
+    pub chaos_grubs: u32,
+}
+
 /// Normalized snapshot from Riot's official Live Client Data API
 /// (`https://127.0.0.1:2999/liveclientdata/allgamedata`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,6 +75,10 @@ pub struct LiveGameState {
     pub active_player_level: u32,
     pub active_player_current_gold: f64,
     pub players: Vec<LivePlayer>,
+    #[serde(default)]
+    pub abilities: LiveAbilityLevels,
+    #[serde(default)]
+    pub objectives: LiveObjectiveSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,12 +137,7 @@ pub fn compute_gold_diff(
         return None;
     }
 
-    let active_norm = strip_riot_tag(&state.active_player_riot_id);
-    let local_player = state.players.iter().find(|p| {
-        p.riot_id.eq_ignore_ascii_case(&state.active_player_riot_id)
-            || strip_riot_tag(&p.riot_id).eq_ignore_ascii_case(active_norm)
-            || p.display_name.eq_ignore_ascii_case(active_norm)
-    });
+    let local_player = find_local_player(state);
     let local_team = local_player.map_or(TeamSide::Order, |p| p.team);
 
     let mut order_players: Vec<(&LivePlayer, u32)> = Vec::with_capacity(5);
@@ -244,6 +282,20 @@ pub fn strip_riot_tag(name: &str) -> &str {
     name.split('#').next().unwrap_or(name).trim()
 }
 
+/// The local player inside an `allgamedata` roster.
+///
+/// Matches the active Riot ID, the same name without a tag, or the display name.
+pub fn find_local_player(state: &LiveGameState) -> Option<&LivePlayer> {
+    let active_norm = strip_riot_tag(&state.active_player_riot_id);
+    state.players.iter().find(|player| {
+        player
+            .riot_id
+            .eq_ignore_ascii_case(&state.active_player_riot_id)
+            || strip_riot_tag(&player.riot_id).eq_ignore_ascii_case(active_norm)
+            || player.display_name.eq_ignore_ascii_case(active_norm)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +405,8 @@ mod tests {
                     }],
                 },
             ],
+            abilities: LiveAbilityLevels::default(),
+            objectives: LiveObjectiveSummary::default(),
         };
 
         let snap = compute_gold_diff(&state, &cat, &[]).unwrap();
@@ -364,5 +418,15 @@ mod tests {
         assert!(snap.lanes[0].is_local_lane);
         // Earned approx = 950 + 3700 - 500 = 4150 / 10min = 415.0 gpm
         assert!((snap.local_gold_per_min - 415.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn omitted_abilities_and_objectives_deserialize_as_zero() {
+        let state: LiveGameState = serde_json::from_str(
+            r#"{"game_time_secs":12.0,"game_mode":"CLASSIC","queue_type":"RankedSolo","active_player_riot_id":"A#B","active_player_level":4,"active_player_current_gold":100.0,"players":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(state.abilities, LiveAbilityLevels::default());
+        assert_eq!(state.objectives, LiveObjectiveSummary::default());
     }
 }

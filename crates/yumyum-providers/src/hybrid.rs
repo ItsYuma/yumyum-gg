@@ -182,6 +182,20 @@ pub fn route_builds(mode: DataSourceMode, yumyum_ready: bool) -> BuildRoute {
     }
 }
 
+fn draft_meta_cache_key(
+    route: BuildRoute,
+    queue: QueueType,
+    rank_bucket: u8,
+    region: Option<&str>,
+    patch: &str,
+) -> String {
+    format!(
+        "{route:?}|meta|{}|{rank_bucket}|{}|{patch}",
+        queue.queue_id(),
+        region.unwrap_or("world")
+    )
+}
+
 fn profile_block(route: ProfileRoute) -> Option<&'static str> {
     match route {
         ProfileRoute::MissingRiotKey => Some(MISSING_RIOT_KEY),
@@ -441,12 +455,26 @@ impl HybridProvider {
         queue: QueueType,
         rank_bucket: u8,
     ) -> Result<DraftMetaTable> {
+        self.fetch_draft_meta_scoped(queue, rank_bucket, None).await
+    }
+
+    /// Lane meta for one queue, rank bucket, and OP.GG region.
+    ///
+    /// `region` is a slug such as `kr`. [`None`] is the worldwide table. The cache
+    /// key includes the queue, rank, and region, so a filter change cannot reuse
+    /// another slice. The global SQLite row is only the worldwide emerald table.
+    pub async fn fetch_draft_meta_scoped(
+        &self,
+        queue: QueueType,
+        rank_bucket: u8,
+        region: Option<&str>,
+    ) -> Result<DraftMetaTable> {
         let route = route_builds(self.data_source_mode(), self.yumyum_builds_ready());
         match route {
-            BuildRoute::Opgg => self.fetch_draft_meta_opgg().await,
+            BuildRoute::Opgg => self.fetch_draft_meta_opgg(queue, rank_bucket, region).await,
             BuildRoute::MissingYumyum => anyhow::bail!(MISSING_YUMYUM_BUILDS),
             BuildRoute::Yumyum | BuildRoute::YumyumThenOpgg => {
-                self.fetch_draft_meta_yumyum(queue, rank_bucket, route)
+                self.fetch_draft_meta_yumyum(queue, rank_bucket, region, route)
                     .await
             }
         }
@@ -456,10 +484,11 @@ impl HybridProvider {
         &self,
         queue: QueueType,
         rank_bucket: u8,
+        region: Option<&str>,
         route: BuildRoute,
     ) -> Result<DraftMetaTable> {
         let patch = self.current_patch();
-        let key = format!("{route:?}|meta|{}|{rank_bucket}|{patch}", queue.queue_id());
+        let key = draft_meta_cache_key(route, queue, rank_bucket, region, &patch);
         if let Some(hit) = cache_lock(&self.meta_cache).get(&key, now_ms()) {
             return Ok(hit);
         }
@@ -471,7 +500,7 @@ impl HybridProvider {
                     key: key.clone(),
                 };
                 let result = self
-                    .load_draft_meta_yumyum(queue, rank_bucket, route, &key)
+                    .load_draft_meta_yumyum(queue, rank_bucket, region, route, &key)
                     .await;
                 let _ = tx.send(Some(share_result(&result)));
                 drop(guard);
@@ -484,6 +513,7 @@ impl HybridProvider {
         &self,
         queue: QueueType,
         rank_bucket: u8,
+        region: Option<&str>,
         route: BuildRoute,
         key: &str,
     ) -> Result<DraftMetaTable> {
@@ -495,31 +525,41 @@ impl HybridProvider {
             }
             Err(err) if route == BuildRoute::YumyumThenOpgg => {
                 tracing::warn!(error = %err, "yumyum meta failed; falling back to OP.GG");
-                self.fetch_draft_meta_opgg().await
+                self.fetch_draft_meta_opgg(queue, rank_bucket, region).await
             }
             Err(err) => Err(err),
         }
     }
 
-    async fn fetch_draft_meta_opgg(&self) -> Result<DraftMetaTable> {
+    async fn fetch_draft_meta_opgg(
+        &self,
+        queue: QueueType,
+        rank_bucket: u8,
+        region: Option<&str>,
+    ) -> Result<DraftMetaTable> {
         let patch = self.current_patch();
-        if let Some(hit) = cache_lock(&self.meta_cache).get(&patch, now_ms()) {
+        let key = draft_meta_cache_key(BuildRoute::Opgg, queue, rank_bucket, region, &patch);
+        if let Some(hit) = cache_lock(&self.meta_cache).get(&key, now_ms()) {
             return Ok(hit);
         }
-        if let Some(storage) = &self.storage
+        let global_disk = region.is_none() && rank_bucket == 17;
+        if global_disk
+            && let Some(storage) = &self.storage
             && let Ok(Some(table)) = storage.get_draft_meta(&patch, self.draft_disk_ttl)
         {
-            cache_lock(&self.meta_cache).insert(patch, table.clone(), now_ms());
+            cache_lock(&self.meta_cache).insert(key, table.clone(), now_ms());
             return Ok(table);
         }
-        match join_flight(self.meta_flights.as_ref(), &patch) {
+        match join_flight(self.meta_flights.as_ref(), &key) {
             FlightRole::Follower(rx) => wait_flight(rx).await,
             FlightRole::Leader(tx) => {
                 let guard = FlightGuard {
                     flights: Arc::clone(&self.meta_flights),
-                    key: patch.clone(),
+                    key: key.clone(),
                 };
-                let result = self.load_draft_meta(&patch).await;
+                let result = self
+                    .load_draft_meta(&key, rank_bucket, region, global_disk)
+                    .await;
                 let _ = tx.send(Some(share_result(&result)));
                 drop(guard);
                 result
@@ -565,23 +605,36 @@ impl HybridProvider {
         }
     }
 
-    async fn load_draft_meta(&self, patch: &str) -> Result<DraftMetaTable> {
-        match self.opgg.fetch_lane_meta_table().await {
+    async fn load_draft_meta(
+        &self,
+        key: &str,
+        rank_bucket: u8,
+        region: Option<&str>,
+        global_disk: bool,
+    ) -> Result<DraftMetaTable> {
+        let patch = self.current_patch();
+        match self
+            .opgg
+            .fetch_lane_meta_table_for(rank_bucket, region)
+            .await
+        {
             Ok(mut table) => {
                 if table.patch.is_empty() || table.patch == "latest" {
-                    table.patch = patch.to_string();
+                    table.patch = patch;
                 }
-                let stored_patch = table.patch.clone();
-                cache_lock(&self.meta_cache).insert(patch.to_string(), table.clone(), now_ms());
-                if stored_patch != patch {
-                    cache_lock(&self.meta_cache).insert(stored_patch, table.clone(), now_ms());
-                }
-                if let Some(storage) = &self.storage {
+                cache_lock(&self.meta_cache).insert(key.to_string(), table.clone(), now_ms());
+                if global_disk && let Some(storage) = &self.storage {
                     let _ = storage.upsert_draft_meta(&table);
                 }
                 Ok(table)
             }
-            Err(error) => self.stale_draft_meta(patch).ok_or(error),
+            Err(error) => {
+                if global_disk {
+                    self.stale_draft_meta(&patch).ok_or(error)
+                } else {
+                    Err(error)
+                }
+            }
         }
     }
 

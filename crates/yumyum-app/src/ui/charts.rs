@@ -295,6 +295,350 @@ fn trend_sparkline_canvas(
     .into_any_element()
 }
 
+const DETAIL_CHART_PAD: f32 = 8.0;
+
+/// Compact win-rate sparkline for a tier-list row. `win_rates` are percents.
+///
+/// A dashed line marks 50%. The stroke is green when the series rises by more
+/// than 0.25 points, or when the only point is at least 51.5%. It is red when
+/// the series falls by more than 0.25, or when the only point is below 48.5%.
+#[allow(dead_code)]
+pub fn patch_trend_sparkline(win_rates: Vec<f32>, width: f32, height: f32) -> AnyElement {
+    let width = finite_extent(width);
+    let height = finite_extent(height);
+    let line = patch_trend_color(&win_rates);
+    div()
+        .w(px(width))
+        .h(px(height))
+        .flex_shrink_0()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if w <= 2.0 || h <= 2.0 {
+                        return;
+                    }
+                    paint_rate_series(
+                        window,
+                        f32::from(bounds.origin.x),
+                        f32::from(bounds.origin.y),
+                        w,
+                        h,
+                        &win_rates,
+                        Some(50.0),
+                        SeriesStyle {
+                            line,
+                            fill: with_opacity(line, 0.2),
+                            pad: (h.min(w) * 0.16).clamp(1.5, 4.0),
+                            smooth: false,
+                            dot_radius: 2.2,
+                            stroke: 1.6,
+                        },
+                    );
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Full-width patch chart for the champion detail page.
+///
+/// `points` are `(patch label, value)` from oldest to newest. `height` is the
+/// plot, not the header or the patch labels underneath it.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn patch_trend_detail_chart(
+    title: &str,
+    points: Vec<(String, f32)>,
+    baseline: Option<f32>,
+    unit: &str,
+    line_color: Rgba,
+    fill_color: Rgba,
+    height: f32,
+) -> AnyElement {
+    let values: Vec<f32> = points.iter().map(|(_, value)| *value).collect();
+    let labels: Vec<String> = points.iter().map(|(label, _)| label.clone()).collect();
+    let latest = values.last().copied().filter(|value| value.is_finite());
+    let delta = latest_delta(&values);
+    let title = title.to_string();
+    let unit = unit.to_string();
+    let style = SeriesStyle {
+        line: line_color,
+        fill: fill_color,
+        pad: DETAIL_CHART_PAD,
+        smooth: true,
+        dot_radius: 3.25,
+        stroke: 2.0,
+    };
+
+    let mut column = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(detail_chart_header(&title, latest, delta, &unit))
+        .child(
+            div().w_full().h(px(finite_extent(height))).child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        if w <= 2.0 || h <= 2.0 {
+                            return;
+                        }
+                        paint_rate_series(
+                            window,
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            w,
+                            h,
+                            &values,
+                            baseline,
+                            style,
+                        );
+                    },
+                )
+                .size_full(),
+            ),
+        );
+    if !labels.is_empty() {
+        column = column.child(detail_axis(&labels));
+    }
+    column.into_any_element()
+}
+
+/// Horizontal matchup bar around a 50% tick.
+///
+/// Win rates of at least 50% fill green to the right of center. Lower rates
+/// fill red to the left. `win_rate_pct` is a percent.
+#[allow(dead_code)]
+pub fn matchup_winrate_bar(win_rate_pct: f32) -> AnyElement {
+    let (deficit, surplus) = matchup_bar_spans(win_rate_pct);
+    div()
+        .w_full()
+        .h(px(8.))
+        .rounded(px(999.))
+        .overflow_hidden()
+        .flex()
+        .bg(theme::secondary())
+        .child(center_anchored_half(deficit, theme::red_chaos(), false))
+        .child(
+            div()
+                .w(px(1.))
+                .h_full()
+                .flex_shrink_0()
+                .bg(theme::foreground()),
+        )
+        .child(center_anchored_half(surplus, theme::green_win(), true))
+        .into_any_element()
+}
+
+fn patch_trend_color(win_rates: &[f32]) -> Rgba {
+    let (Some(&first), Some(&last)) = (win_rates.first(), win_rates.last()) else {
+        return theme::blue_order();
+    };
+    if !first.is_finite() || !last.is_finite() {
+        return theme::blue_order();
+    }
+    if win_rates.len() == 1 {
+        if first >= 51.5 {
+            theme::green_win()
+        } else if first < 48.5 {
+            theme::red_chaos()
+        } else {
+            theme::blue_order()
+        }
+    } else if last > first + 0.25 {
+        theme::green_win()
+    } else if last < first - 0.25 {
+        theme::red_chaos()
+    } else {
+        theme::blue_order()
+    }
+}
+
+/// Left-of-center and right-of-center spans, each in `0..=50`.
+fn matchup_bar_spans(win_rate_pct: f32) -> (f32, f32) {
+    let win_rate = if win_rate_pct.is_finite() {
+        win_rate_pct.clamp(0.0, 100.0)
+    } else {
+        50.0
+    };
+    ((50.0 - win_rate).max(0.0), (win_rate - 50.0).max(0.0))
+}
+
+fn center_anchored_half(amount: f32, color: Rgba, fill_starts_at_center: bool) -> AnyElement {
+    let empty = (50.0 - amount).max(0.01);
+    let mut track = div().flex_1().h_full().flex();
+    let spacer = div().h_full().flex_grow(empty);
+    if fill_starts_at_center {
+        if amount > 0.0 {
+            track = track.child(div().h_full().flex_grow(amount).bg(color));
+        }
+        track = track.child(spacer);
+    } else {
+        track = track.child(spacer);
+        if amount > 0.0 {
+            track = track.child(div().h_full().flex_grow(amount).bg(color));
+        }
+    }
+    track.into_any_element()
+}
+
+fn detail_chart_header(
+    title: &str,
+    latest: Option<f32>,
+    delta: Option<f32>,
+    unit: &str,
+) -> AnyElement {
+    let latest_text = match latest {
+        Some(value) => format_stat(value, unit),
+        None => "—".to_string(),
+    };
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .child(t(title.to_string())),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
+                        .child(t(latest_text)),
+                )
+                .when_some(delta, |row, delta| row.child(delta_badge(delta, unit))),
+        )
+        .into_any_element()
+}
+
+fn delta_badge(delta: f32, unit: &str) -> AnyElement {
+    let shown = rounded_tenth(delta);
+    let (bg, fg, border) = if shown > 0.0 {
+        let hex = theme::palette().positive;
+        (
+            theme::with_alpha(hex, 0.12),
+            theme::green_win(),
+            theme::with_alpha(hex, 0.28),
+        )
+    } else if shown < 0.0 {
+        let hex = theme::red_chaos_hex();
+        (
+            theme::with_alpha(hex, 0.12),
+            theme::red_chaos(),
+            theme::with_alpha(hex, 0.28),
+        )
+    } else {
+        (theme::secondary(), theme::muted_fg(), theme::border())
+    };
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(999.))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(11.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(t(format_signed_value(shown, unit)))
+        .into_any_element()
+}
+
+fn detail_axis(labels: &[String]) -> AnyElement {
+    let mut row = div()
+        .w_full()
+        .px(px(DETAIL_CHART_PAD))
+        .flex()
+        .items_center()
+        .text_size(px(10.))
+        .text_color(theme::muted_fg());
+    if labels.len() <= 1 {
+        row = row.justify_center();
+    } else {
+        row = row.justify_between();
+    }
+    for label in labels {
+        row = row.child(div().child(t(label.clone())));
+    }
+    row.into_any_element()
+}
+
+fn format_stat(value: f32, unit: &str) -> String {
+    format!("{:.1}{unit}", rounded_tenth(value))
+}
+
+fn format_signed_value(value: f32, unit: &str) -> String {
+    let value = rounded_tenth(value);
+    if value > 0.0 {
+        format!("+{value:.1}{unit}")
+    } else if value < 0.0 {
+        format!("{value:.1}{unit}")
+    } else {
+        format!("0.0{unit}")
+    }
+}
+
+fn rounded_tenth(value: f32) -> f32 {
+    (value * 10.0).round() / 10.0
+}
+
+fn latest_delta(values: &[f32]) -> Option<f32> {
+    if values.len() < 2 {
+        return None;
+    }
+    let latest = values[values.len() - 1];
+    let previous = values[values.len() - 2];
+    if latest.is_finite() && previous.is_finite() {
+        Some(latest - previous)
+    } else {
+        None
+    }
+}
+
+fn finite_extent(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn with_opacity(color: Rgba, opacity: f32) -> Rgba {
+    let mut color = color;
+    color.a = opacity.clamp(0.0, 1.0);
+    color
+}
+
+#[derive(Clone, Copy)]
+struct SeriesStyle {
+    line: Rgba,
+    fill: Rgba,
+    pad: f32,
+    smooth: bool,
+    dot_radius: f32,
+    stroke: f32,
+}
+
 /// Renders a compact U.GG/OP.GG-style score pill with bold score + MVP/ACE label on the left
 /// and a GPU-drawn circular ring gauge on the right.
 pub fn score_ring_badge(score: u32, is_win: bool) -> AnyElement {
@@ -1086,6 +1430,114 @@ fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
         + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
 }
 
+fn smooth_curve(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let steps = 8usize;
+    let count = points.len();
+    let mut smooth = Vec::with_capacity((count - 1) * steps + 1);
+    for index in 0..count - 1 {
+        let p0 = if index == 0 {
+            points[0]
+        } else {
+            points[index - 1]
+        };
+        let p1 = points[index];
+        let p2 = points[index + 1];
+        let p3 = if index + 2 < count {
+            points[index + 2]
+        } else {
+            points[count - 1]
+        };
+        let y_lo = p1.1.min(p2.1);
+        let y_hi = p1.1.max(p2.1);
+        for step in 0..steps {
+            let t = step as f32 / steps as f32;
+            let x = p1.0 + (p2.0 - p1.0) * t;
+            let y = catmull_rom(p0.1, p1.1, p2.1, p3.1, t).clamp(y_lo - 3.0, y_hi + 3.0);
+            smooth.push((x, y));
+        }
+    }
+    if let Some(&last) = points.last() {
+        smooth.push(last);
+    }
+    smooth
+}
+
+fn paint_rate_series(
+    window: &mut gpui::Window,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    values: &[f32],
+    baseline: Option<f32>,
+    style: SeriesStyle,
+) {
+    let series: Vec<(f32, bool)> = values.iter().copied().map(|value| (value, false)).collect();
+    let (points, base_y) = normalize_series(&series, baseline, width, height, style.pad);
+    let plot: Vec<(f32, f32)> = points.iter().map(|(x, y, _)| (*x, *y)).collect();
+    let curve = if style.smooth {
+        smooth_curve(&plot)
+    } else {
+        plot.clone()
+    };
+
+    if curve.len() >= 2 {
+        let bottom = height - style.pad;
+        let mut area = PathBuilder::fill();
+        area.move_to(point(px(origin_x + curve[0].0), px(origin_y + bottom)));
+        for &(x, y) in &curve {
+            area.line_to(point(px(origin_x + x), px(origin_y + y)));
+        }
+        if let Some(&(last_x, _)) = curve.last() {
+            area.line_to(point(px(origin_x + last_x), px(origin_y + bottom)));
+        }
+        area.close();
+        if let Ok(path) = area.build() {
+            window.paint_path(path, style.fill);
+        }
+    }
+
+    if let Some(y_baseline) = base_y {
+        paint_dashed_hline(
+            window,
+            origin_x + style.pad,
+            origin_x + width - style.pad,
+            origin_y + y_baseline,
+            3.0,
+            3.0,
+            theme::with_alpha(theme::palette().border, 0.55),
+        );
+    }
+
+    if curve.len() >= 2 {
+        let mut line = PathBuilder::stroke(px(style.stroke));
+        for (index, &(x, y)) in curve.iter().enumerate() {
+            let point = point(px(origin_x + x), px(origin_y + y));
+            if index == 0 {
+                line.move_to(point);
+            } else {
+                line.line_to(point);
+            }
+        }
+        if let Ok(path) = line.build() {
+            window.paint_path(path, style.line);
+        }
+    }
+
+    for &(x, y) in &plot {
+        paint_circle(
+            window,
+            origin_x + x,
+            origin_y + y,
+            style.dot_radius,
+            style.line,
+        );
+    }
+}
+
 fn paint_dashed_hline(
     window: &mut gpui::Window,
     x_start: f32,
@@ -1715,5 +2167,74 @@ mod tests {
         bh: f32,
     ) -> bool {
         ax < bx + bw - 1.0 && ax + aw > bx + 1.0 && ay < by + bh - 1.0 && ay + ah > by + 1.0
+    }
+
+    #[test]
+    fn patch_trend_color_tracks_direction_and_single_points() {
+        assert_eq!(patch_trend_color(&[]), theme::blue_order());
+        assert_eq!(patch_trend_color(&[51.5]), theme::green_win());
+        assert_eq!(patch_trend_color(&[51.49]), theme::blue_order());
+        assert_eq!(patch_trend_color(&[48.5]), theme::blue_order());
+        assert_eq!(patch_trend_color(&[48.49]), theme::red_chaos());
+        assert_eq!(patch_trend_color(&[50.0, 50.3]), theme::green_win());
+        assert_eq!(patch_trend_color(&[50.0, 50.25]), theme::blue_order());
+        assert_eq!(patch_trend_color(&[50.0, 49.7]), theme::red_chaos());
+        assert_eq!(patch_trend_color(&[50.0, 49.75]), theme::blue_order());
+        assert_eq!(patch_trend_color(&[40.0, 60.0, 40.3]), theme::green_win());
+        assert_eq!(patch_trend_color(&[60.0, 50.0, 59.7]), theme::red_chaos());
+        assert_eq!(patch_trend_color(&[f32::NAN, 60.0]), theme::blue_order());
+    }
+
+    #[test]
+    fn matchup_bar_splits_around_fifty() {
+        assert_eq!(matchup_bar_spans(50.0), (0.0, 0.0));
+        assert_eq!(matchup_bar_spans(75.0), (0.0, 25.0));
+        assert_eq!(matchup_bar_spans(100.0), (0.0, 50.0));
+        assert_eq!(matchup_bar_spans(25.0), (25.0, 0.0));
+        assert_eq!(matchup_bar_spans(0.0), (50.0, 0.0));
+        assert_eq!(matchup_bar_spans(f32::NAN), (0.0, 0.0));
+        assert_eq!(matchup_bar_spans(140.0), (0.0, 50.0));
+        assert_eq!(matchup_bar_spans(-5.0), (50.0, 0.0));
+    }
+
+    #[test]
+    fn detail_chart_formats_latest_value_and_last_step_delta() {
+        assert_eq!(format_stat(52.4, "%"), "52.4%");
+        assert_eq!(format_signed_value(1.4, "%"), "+1.4%");
+        assert_eq!(format_signed_value(-0.8, "%"), "-0.8%");
+        assert_eq!(format_signed_value(0.0, "%"), "0.0%");
+        assert_eq!(latest_delta(&[50.0, 60.0, 55.0]), Some(-5.0));
+        assert_eq!(latest_delta(&[51.0]), None);
+        assert_eq!(latest_delta(&[]), None);
+    }
+
+    #[test]
+    fn trend_charts_build_without_a_window() {
+        let _spark = patch_trend_sparkline(vec![48.0, 51.0, 52.0], 72.0, 22.0);
+        let _empty = patch_trend_sparkline(vec![], 40.0, 16.0);
+        let _detail = patch_trend_detail_chart(
+            "Win rate",
+            vec![
+                ("15.22".into(), 50.0),
+                ("15.23".into(), 51.4),
+                ("15.24".into(), 52.1),
+            ],
+            Some(50.0),
+            "%",
+            theme::green_win(),
+            theme::with_alpha(0x34D399, 0.2),
+            120.0,
+        );
+        let _flat = patch_trend_detail_chart(
+            "KDA",
+            vec![],
+            None,
+            "",
+            theme::blue_order(),
+            theme::with_alpha(0x60A5FA, 0.16),
+            80.0,
+        );
+        let _ahead = matchup_winrate_bar(56.0);
+        let _behind = matchup_winrate_bar(44.0);
     }
 }

@@ -1,12 +1,18 @@
-use gpui::{AnyElement, Context, CursorStyle, div, prelude::*, px};
+use gpui::{AnyElement, Context, CursorStyle, Rgba, div, prelude::*, px};
 use yumyum_core::{
-    GoldDiffSnapshot, LiveGameScouting, LivePlayer, LiveScoutingPlayer, RankedEntry, Role,
-    compute_head_to_head_score, strip_riot_tag, tier_elo_score,
+    DraftEdge, GoldDiffSnapshot, LiveBenchmark, LiveGameScouting, LivePlayer, LiveScoutingPlayer,
+    LiveWinProbability, RankedEntry, Role, SkillAndTrinketAdvice, compute_head_to_head_score,
+    strip_riot_tag, tier_elo_score,
 };
 
 use crate::theme;
-use crate::ui::format::{format_gold, format_one_decimal, format_percent, format_signed};
+use crate::ui::charts::win_probability_track;
+use crate::ui::format::{
+    format_gold, format_one_decimal, format_percent, format_signed, format_signed_one,
+    skill_priority,
+};
 use crate::ui::main_window::MainWindowView;
+use crate::ui::shadcn;
 use crate::ui::widgets::{card, muted, pill_button, section_label, sentiment_color, t};
 
 pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
@@ -18,6 +24,9 @@ pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> Any
             loading: state.scouting_loading,
             error: state.scouting_error.clone(),
             gold: state.gold_diff.clone(),
+            benchmark: state.live_benchmark.clone(),
+            skill: state.live_skill_trinket.clone(),
+            win: state.live_win_prob.clone(),
             players: state
                 .live_state
                 .as_ref()
@@ -34,6 +43,10 @@ pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> Any
         .size_full()
         .gap(px(12.))
         .child(header(&model, cx))
+        .when(
+            model.in_game || model.win.is_some() || model.benchmark.is_some(),
+            |column| column.child(intel_card(&model)),
+        )
         .child(match model.gold.clone() {
             Some(snapshot) => gold_panel(snapshot, &model.players, cx),
             None => card()
@@ -53,6 +66,9 @@ struct LiveModel {
     loading: bool,
     error: Option<String>,
     gold: Option<GoldDiffSnapshot>,
+    benchmark: Option<LiveBenchmark>,
+    skill: Option<SkillAndTrinketAdvice>,
+    win: Option<LiveWinProbability>,
     players: Vec<LivePlayer>,
     scouting: Option<LiveGameScouting>,
     preview: bool,
@@ -88,6 +104,305 @@ fn header(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement {
             }),
         ))
         .into_any_element()
+}
+
+fn intel_card(model: &LiveModel) -> AnyElement {
+    let summary = model
+        .win
+        .as_ref()
+        .map(|prob| prob.summary.clone())
+        .or_else(|| {
+            model
+                .benchmark
+                .as_ref()
+                .map(|bench| bench.pace_label.clone())
+        });
+    shadcn::card()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .child(
+            shadcn::card_header()
+                .child(shadcn::card_title("Live read"))
+                .when_some(summary, |header, summary| {
+                    header.child(shadcn::card_description(summary))
+                }),
+        )
+        .child(
+            shadcn::card_content()
+                .when_some(model.win.as_ref(), |content, prob| {
+                    content.child(win_block(prob))
+                })
+                .when_some(model.benchmark.as_ref(), |content, bench| {
+                    content.child(benchmark_block(bench))
+                })
+                .when_some(model.skill.as_ref(), |content, advice| {
+                    content.child(skill_block(advice))
+                })
+                .when(
+                    model.win.is_none() && model.benchmark.is_none() && model.skill.is_none(),
+                    |content| {
+                        content.child(muted(
+                            "The live read appears once the match client sends a scoreboard.",
+                        ))
+                    },
+                ),
+        )
+        .into_any_element()
+}
+
+fn win_block(prob: &LiveWinProbability) -> AnyElement {
+    let share = prob.ally_share.clamp(0.0, 1.0);
+    let blue = (share * 100.0).round() as i32;
+    let red = 100 - blue;
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .min_w(px(0.))
+                .child(side_percent(blue, "Blue", theme::blue_order()))
+                .child(edge_word(prob.edge))
+                .child(side_percent(red, "Red", theme::red_chaos())),
+        )
+        .child(win_probability_track(share))
+        .into_any_element()
+}
+
+fn side_percent(percent: i32, side: &str, color: Rgba) -> AnyElement {
+    div()
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(color)
+        .child(t(format!("{percent}% {side}")))
+        .into_any_element()
+}
+
+fn edge_word(edge: DraftEdge) -> AnyElement {
+    let color = match edge {
+        DraftEdge::Blue => theme::blue_order(),
+        DraftEdge::Red => theme::red_chaos(),
+        DraftEdge::Even => theme::text_muted(),
+    };
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .text_center()
+        .text_xs()
+        .text_color(color)
+        .child(t(edge.label()))
+        .into_any_element()
+}
+
+fn benchmark_block(bench: &LiveBenchmark) -> AnyElement {
+    let vs = if bench.comparing_opponent {
+        bench
+            .opponent_champion
+            .as_deref()
+            .unwrap_or("lane")
+            .to_string()
+    } else {
+        "role".to_string()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(section_label("PACE"))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pace_color(&bench.pace_label))
+                        .child(t(bench.pace_label.clone())),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .w_full()
+                .min_w(px(0.))
+                .child(stat_cell(
+                    "CS/min",
+                    format_one_decimal(bench.cs_per_min),
+                    format!("{} vs {vs}", format_signed_one(bench.cs_per_min_delta)),
+                    delta_color(bench.cs_per_min_delta),
+                ))
+                .child(stat_cell(
+                    "GPM",
+                    format!("{:.0}", bench.gold_per_min),
+                    format!("{} vs role", format_signed_gpm(bench.gpm_delta)),
+                    delta_color(bench.gpm_delta),
+                ))
+                .child(stat_cell(
+                    "KP",
+                    format_percent(bench.kill_participation),
+                    "of team".to_string(),
+                    theme::text_muted(),
+                ))
+                .child(stat_cell(
+                    "Vision",
+                    format!("{}/m", format_one_decimal(bench.vision_per_min)),
+                    format!("{} vs role", format_signed_one(bench.vision_delta)),
+                    delta_color(bench.vision_delta),
+                )),
+        )
+        .into_any_element()
+}
+
+fn stat_cell(label: &str, value: String, detail: String, detail_color: Rgba) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(t(label.to_string())),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child(t(value)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(detail_color)
+                .truncate()
+                .child(t(detail)),
+        )
+        .into_any_element()
+}
+
+fn skill_block(advice: &SkillAndTrinketAdvice) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(desktop_skill_pill(advice))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(t(format!(
+                            "{} · {}",
+                            ranks_label(advice.current_ranks),
+                            skill_priority(&advice.priority)
+                        ))),
+                ),
+        )
+        .when_some(advice.trinket.as_ref(), |column, hint| {
+            column.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(desktop_trinket_pill(hint))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(t(hint.reason.clone())),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn desktop_skill_pill(advice: &SkillAndTrinketAdvice) -> AnyElement {
+    match advice.next_skill {
+        Some(skill) if advice.level_up_now => div()
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(999.))
+            .bg(theme::primary())
+            .text_color(theme::primary_fg())
+            .text_xs()
+            .font_weight(gpui::FontWeight::BOLD)
+            .child(t(format!("LEVEL UP {skill}")))
+            .into_any_element(),
+        Some(skill) => div()
+            .text_xs()
+            .text_color(theme::text_muted())
+            .child(t(format!("Next: {skill}")))
+            .into_any_element(),
+        None => div()
+            .text_xs()
+            .text_color(theme::text_muted())
+            .child(t("Skills maxed"))
+            .into_any_element(),
+    }
+}
+
+fn desktop_trinket_pill(hint: &yumyum_core::TrinketSwapHint) -> AnyElement {
+    div()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(999.))
+        .bg(theme::secondary())
+        .border_1()
+        .border_color(theme::border())
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme::text_primary())
+        .child(t(format!("Swap to {}", hint.suggested_name)))
+        .into_any_element()
+}
+
+fn ranks_label(ranks: yumyum_core::LiveAbilityLevels) -> String {
+    format!("Q{} W{} E{} R{}", ranks.q, ranks.w, ranks.e, ranks.r)
+}
+
+fn pace_color(label: &str) -> Rgba {
+    match label {
+        "Ahead" => theme::green_win(),
+        "Behind" => theme::red_chaos(),
+        _ => theme::text_muted(),
+    }
+}
+
+fn delta_color(value: f32) -> Rgba {
+    if value > 0.05 {
+        theme::green_win()
+    } else if value < -0.05 {
+        theme::red_chaos()
+    } else {
+        theme::text_muted()
+    }
+}
+
+fn format_signed_gpm(value: f32) -> String {
+    let rounded = value.round() as i32;
+    if rounded > 0 {
+        format!("+{rounded}")
+    } else {
+        rounded.to_string()
+    }
 }
 
 fn gold_panel(

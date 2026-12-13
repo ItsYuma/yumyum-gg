@@ -62,6 +62,17 @@ pub fn format_one_decimal(value: f32) -> String {
     format!("{value:.1}")
 }
 
+pub fn format_signed_one(value: f32) -> String {
+    if !value.is_finite() || value.abs() < 0.05 {
+        return "0.0".to_string();
+    }
+    if value > 0.0 {
+        format!("+{value:.1}")
+    } else {
+        format!("{value:.1}")
+    }
+}
+
 pub fn skill_priority(raw: &str) -> String {
     let letters: Vec<String> = raw
         .chars()

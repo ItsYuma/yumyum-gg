@@ -2,15 +2,17 @@
 //!
 //! `item.json` and `champion.json` are parsed with the same fields the gold and
 //! build engines expect: prices, recipe trees, Boots / Consumable tags, `consumed`,
-//! `specialRecipe`, and Ornn masterwork markers.
+//! `specialRecipe`, and Ornn masterwork markers. `runesReforged.json` feeds the
+//! in-place rune editor.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
-use yumyum_core::{ChampionCatalog, ChampionInfo, ItemCatalog, ItemEntry};
+use yumyum_core::{ChampionCatalog, ChampionInfo, ItemCatalog, ItemEntry, RuneTreeCatalog};
 
 const VERSIONS_URL: &str = "https://ddragon.leagueoflegends.com/api/versions.json";
+const DDRAGON_CDN: &str = "https://ddragon.leagueoflegends.com/cdn";
 
 /// HTTP client for `ddragon.leagueoflegends.com`.
 #[derive(Clone)]
@@ -68,6 +70,33 @@ impl DataDragonClient {
             .await?;
         let catalog = parse_champion_catalog_json(&raw)?;
         Ok((catalog, raw))
+    }
+
+    /// Downloads `runesReforged.json`. Network and parse failures return the built-in trees.
+    pub async fn fetch_rune_catalog(&self, patch: &str) -> Result<RuneTreeCatalog> {
+        Ok(self.fetch_rune_catalog_with_raw(patch).await.0)
+    }
+
+    /// Same fetch as [`Self::fetch_rune_catalog`], plus the raw body when parsing succeeded.
+    pub async fn fetch_rune_catalog_with_raw(
+        &self,
+        patch: &str,
+    ) -> (RuneTreeCatalog, Option<String>) {
+        let url = rune_reforged_url(patch);
+        let raw = match self.get_text(&url).await {
+            Ok(raw) => raw,
+            Err(err) => {
+                tracing::warn!("rune catalog download failed, using built-in trees: {err:#}");
+                return (RuneTreeCatalog::builtin(), None);
+            }
+        };
+        match RuneTreeCatalog::from_ddragon_json(&raw) {
+            Ok(catalog) => (catalog, Some(raw)),
+            Err(err) => {
+                tracing::warn!("rune catalog parse failed, using built-in trees: {err:#}");
+                (RuneTreeCatalog::builtin(), None)
+            }
+        }
     }
 
     async fn get_text(&self, url: &str) -> Result<String> {
@@ -249,6 +278,10 @@ impl FlexId {
     }
 }
 
+fn rune_reforged_url(patch: &str) -> String {
+    format!("{DDRAGON_CDN}/{patch}/data/en_US/runesReforged.json")
+}
+
 fn parse_id_list<'de, D>(deserializer: D) -> Result<Vec<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -399,6 +432,14 @@ mod tests {
         assert_eq!(catalog.by_id[&222].difficulty, 6);
         assert!(catalog.by_id[&62].tags.is_empty());
         assert_eq!(catalog.find_id_loose("Kai'Sa"), None);
+    }
+
+    #[test]
+    fn rune_catalog_url_points_at_runes_reforged() {
+        assert_eq!(
+            rune_reforged_url("16.24.1"),
+            "https://ddragon.leagueoflegends.com/cdn/16.24.1/data/en_US/runesReforged.json"
+        );
     }
 
     #[test]

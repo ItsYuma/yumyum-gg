@@ -819,11 +819,42 @@ impl OpggMcpProvider {
         effective_patch(&patch).to_string()
     }
 
-    /// One OP.GG call for every lane's meta champions.
+    /// One OP.GG call for every lane's meta champions at emerald+, worldwide.
     pub async fn fetch_lane_meta_table(&self) -> Result<DraftMetaTable> {
-        let parsed = self
-            .tools_call("lol_list_lane_meta_champions", lane_meta_arguments())
-            .await?;
+        self.fetch_lane_meta_table_for(17, None).await
+    }
+
+    /// Lane meta for one rank bucket and OP.GG region.
+    ///
+    /// `region` is a slug such as `kr`. Blank and [`None`] stay worldwide.
+    /// A rejected tier or region retries the global table so the page still loads.
+    pub async fn fetch_lane_meta_table_for(
+        &self,
+        rank_bucket: u8,
+        region: Option<&str>,
+    ) -> Result<DraftMetaTable> {
+        let region = region.map(str::trim).filter(|value| !value.is_empty());
+        let scoped = opgg_tier(rank_bucket).is_some() || region.is_some();
+        let parsed = match self
+            .tools_call(
+                "lol_list_lane_meta_champions",
+                lane_meta_arguments_for(rank_bucket, region),
+            )
+            .await
+        {
+            Ok(parsed) => parsed,
+            Err(err) if scoped => {
+                tracing::warn!(
+                    error = %err,
+                    rank_bucket,
+                    region = region.unwrap_or(""),
+                    "OP.GG lane meta rejected region or tier; retrying the global table"
+                );
+                self.tools_call("lol_list_lane_meta_champions", lane_meta_arguments())
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
         let catalog = self.champions.read().unwrap_or_else(|err| err.into_inner());
         map_lane_meta(&parsed, &catalog, &self.patch_label())
     }
@@ -1118,6 +1149,20 @@ fn lane_meta_arguments() -> Value {
     })
 }
 
+fn lane_meta_arguments_for(rank_bucket: u8, region: Option<&str>) -> Value {
+    let mut args = match lane_meta_arguments() {
+        Value::Object(map) => map,
+        other => return other,
+    };
+    if let Some(tier) = opgg_tier(rank_bucket) {
+        args.insert("tier".into(), Value::String(tier.into()));
+    }
+    if let Some(region) = region.map(str::trim).filter(|region| !region.is_empty()) {
+        args.insert("region".into(), Value::String(region.into()));
+    }
+    Value::Object(args)
+}
+
 fn matchup_arguments(
     champion_id: u32,
     role: Role,
@@ -1142,7 +1187,12 @@ fn matchup_arguments(
 
 fn opgg_tier(rank_bucket: u8) -> Option<&'static str> {
     match rank_bucket {
+        8 => None,
+        14 => Some("gold_plus"),
+        15 => Some("platinum_plus"),
         17 => Some("emerald_plus"),
+        18 => Some("diamond_plus"),
+        20 => Some("master_plus"),
         _ => None,
     }
 }
@@ -2610,8 +2660,9 @@ mod tests {
         spawn_test_mcp,
     };
     use super::{
-        RateDecision, RatePolicy, RateState, analysis_arguments, decide, map_champion_analysis,
-        map_summoner_profile, parse_retry_after, should_open_cooldown,
+        RateDecision, RatePolicy, RateState, analysis_arguments, decide, lane_meta_arguments,
+        lane_meta_arguments_for, map_champion_analysis, map_summoner_profile, opgg_tier,
+        parse_retry_after, should_open_cooldown,
     };
     use crate::util::{json_f64, json_str, json_u32};
     use std::sync::{Arc, RwLock};
@@ -2918,6 +2969,56 @@ Wrap(Data([CoreItems([1],10,1),CoreItems([2,3],50,25)]))"#;
         assert_eq!(json_str(overall.get("game_mode")), "ranked");
         assert!(overall.get("tier").is_none());
         assert!(analysis_arguments(404, Role::Mid, QueueType::RankedSolo, 8, &champions).is_err());
+    }
+
+    #[test]
+    fn opgg_tier_maps_every_bucket_and_lane_meta_arguments_include_scope() {
+        assert_eq!(opgg_tier(8), None);
+        assert_eq!(opgg_tier(14), Some("gold_plus"));
+        assert_eq!(opgg_tier(15), Some("platinum_plus"));
+        assert_eq!(opgg_tier(17), Some("emerald_plus"));
+        assert_eq!(opgg_tier(18), Some("diamond_plus"));
+        assert_eq!(opgg_tier(20), Some("master_plus"));
+        assert_eq!(opgg_tier(0), None);
+        assert_eq!(opgg_tier(99), None);
+
+        let defaults = lane_meta_arguments();
+        assert_eq!(json_str(defaults.get("position")), "all");
+        assert_eq!(json_str(defaults.get("lang")), "en_US");
+        assert_eq!(json_str(defaults.get("client_app")), "YumYumGG/0.1");
+        assert!(defaults.get("tier").is_none());
+        assert!(defaults.get("region").is_none());
+        assert!(defaults.get("desired_output_fields").is_some());
+
+        let scoped = lane_meta_arguments_for(20, Some("kr"));
+        assert_eq!(json_str(scoped.get("position")), "all");
+        assert_eq!(json_str(scoped.get("lang")), "en_US");
+        assert_eq!(json_str(scoped.get("client_app")), "YumYumGG/0.1");
+        assert_eq!(json_str(scoped.get("tier")), "master_plus");
+        assert_eq!(json_str(scoped.get("region")), "kr");
+        assert_eq!(
+            scoped.get("desired_output_fields"),
+            defaults.get("desired_output_fields")
+        );
+
+        let worldwide = lane_meta_arguments_for(8, None);
+        assert!(worldwide.get("tier").is_none());
+        assert!(worldwide.get("region").is_none());
+        let blank = lane_meta_arguments_for(14, Some("  "));
+        assert_eq!(json_str(blank.get("tier")), "gold_plus");
+        assert!(blank.get("region").is_none());
+        assert_eq!(
+            json_str(lane_meta_arguments_for(18, Some("na")).get("tier")),
+            "diamond_plus"
+        );
+        assert_eq!(
+            json_str(lane_meta_arguments_for(15, Some("euw")).get("region")),
+            "euw"
+        );
+        assert_eq!(
+            json_str(lane_meta_arguments_for(17, Some("eune")).get("tier")),
+            "emerald_plus"
+        );
     }
 
     #[test]

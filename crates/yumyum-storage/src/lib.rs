@@ -279,6 +279,29 @@ impl Storage {
         }
     }
 
+    /// Up to `limit` cached lane tables, oldest patch first.
+    ///
+    /// The query reads the newest rows. Each stored JSON value is decoded, then
+    /// the `Vec` is reversed so index 0 is the oldest table in the window.
+    pub fn list_recent_draft_meta(&self, limit: usize) -> Result<Vec<DraftMetaTable>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT json FROM draft_meta_cache ORDER BY updated_at DESC LIMIT ?1")
+            .context("prepare recent draft meta query")?;
+        let rows = stmt
+            .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+                row.get::<_, String>(0)
+            })
+            .context("read recent draft meta")?;
+        let mut newest_first = Vec::new();
+        for row in rows {
+            let json = row.context("read draft meta json")?;
+            newest_first.push(decode_draft_meta(&json)?);
+        }
+        newest_first.reverse();
+        Ok(newest_first)
+    }
+
     /// Inserts or replaces the lane meta table for its patch.
     pub fn upsert_draft_meta(&self, table: &DraftMetaTable) -> Result<()> {
         let json = serde_json::to_string(table).context("encode draft meta")?;
@@ -1745,5 +1768,52 @@ mod tests {
             storage.get_latest_draft_meta().unwrap().unwrap().patch,
             "15.24.1"
         );
+    }
+
+    #[test]
+    fn list_recent_draft_meta_returns_up_to_limit_patches_oldest_first() {
+        use yumyum_core::{DraftMetaTable, LaneMetaChampion, Role};
+
+        let storage = memory();
+        let snapshots = [
+            ("15.1", 100, 1u32),
+            ("15.3", 300, 3),
+            ("15.2", 200, 2),
+            ("15.4", 400, 4),
+        ];
+        for (patch, updated_at_epoch, champion_id) in snapshots {
+            storage
+                .upsert_draft_meta(&DraftMetaTable {
+                    patch: patch.into(),
+                    updated_at_epoch,
+                    lanes: vec![LaneMetaChampion {
+                        champion_id,
+                        champion_name: patch.into(),
+                        role: Role::Mid,
+                        win_rate: 0.5,
+                        pick_rate: 0.1,
+                        ban_rate: 0.05,
+                        role_rate: 0.9,
+                        kda: 2.0,
+                        play: 100,
+                        wins: 50,
+                        tier: 3,
+                        rank: 1,
+                        is_rip: false,
+                    }],
+                })
+                .unwrap();
+        }
+
+        let recent = storage.list_recent_draft_meta(3).unwrap();
+        let patches: Vec<&str> = recent.iter().map(|table| table.patch.as_str()).collect();
+        assert_eq!(patches, vec!["15.2", "15.3", "15.4"]);
+        assert_eq!(recent[0].lanes[0].champion_id, 2);
+        assert_eq!(recent[2].lanes[0].champion_id, 4);
+
+        let all = storage.list_recent_draft_meta(10).unwrap();
+        let all_patches: Vec<&str> = all.iter().map(|table| table.patch.as_str()).collect();
+        assert_eq!(all_patches, vec!["15.1", "15.2", "15.3", "15.4"]);
+        assert!(storage.list_recent_draft_meta(0).unwrap().is_empty());
     }
 }

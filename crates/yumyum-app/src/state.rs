@@ -12,15 +12,19 @@ use tokio::sync::{RwLock, mpsc, watch};
 use yumyum_core::{
     AppConfig, AppHotkey, AppRuntimeEvent, BuildProgress, BuildProvider, ChampSelectState,
     ChampionBuild, ChampionCatalog, ChampionMatchupIntel, ChampionPoolEntry, DataSourceMode,
-    DraftMatrixIndex, DraftMetaTable, DraftQuestion, GameId, GameflowPhase, GoldDiffPoint,
-    GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect, LiveGameScouting,
-    LiveGameState, LiveItem, LivePlayer, LocalMasteryEntry, LocalSummoner, LpSnapshot, MatchDetail,
-    MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode, PlayerProfile,
-    PlayerTag, PostGameSummary, ProfileLossColor, ProfileProvider, ProfileWinColor, QueueType,
-    RankedEntry, Region, RiotId, Role, TagSentiment, TeamObjectives, TeamSide, ThemeId,
-    apply_sandbox_bench_swap, apply_sandbox_champion, compute_build_progress, compute_cs_per_min,
-    compute_gold_diff, default_draft_matrix_url, draft_stage, next_lane, patch_family, same_patch,
-    sample_draft_state, sample_post_game_summary, strip_riot_tag,
+    DraftMatrixIndex, DraftMetaTable, DraftQuestion, EditableRunePage, GameId, GameflowPhase,
+    GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect,
+    LiveAbilityLevels, LiveBenchmark, LiveGameScouting, LiveGameState, LiveItem,
+    LiveObjectiveSummary, LivePlayer, LiveWinProbability, LocalMasteryEntry, LocalSummoner,
+    LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode,
+    PlayerProfile, PlayerTag, PostGameSummary, ProfileLossColor, ProfileProvider, ProfileWinColor,
+    QueueType, RankBucket, RankedEntry, Region, RiotId, Role, RuneTreeCatalog,
+    SkillAndTrinketAdvice, TagSentiment, TeamObjectives, TeamSide, ThemeId, TierGrade,
+    TierListFilter, TierListRegion, TierListSort, apply_sandbox_bench_swap, apply_sandbox_champion,
+    build_tier_list, compute_build_progress, compute_cs_per_min, compute_gold_diff,
+    compute_player_inventory_gold, default_draft_matrix_url, draft_stage, find_local_player,
+    live_benchmark, live_win_input, live_win_probability, next_lane, patch_family, same_patch,
+    sample_draft_state, sample_post_game_summary, skill_and_trinket_advice, strip_riot_tag,
 };
 use yumyum_providers::HybridProvider;
 use yumyum_riot::LcuClient;
@@ -29,6 +33,7 @@ use yumyum_storage::Storage;
 use crate::icons::{IconKey, IconStore, resolve_champion_key};
 use crate::update::{self, UpdateOffer, UpdatePhase};
 
+#[allow(dead_code)]
 const POPULAR_CHAMPIONS: &[&str] = &[
     "Ahri", "Jinx", "Yasuo", "Lee Sin", "Thresh", "Kai'Sa", "Ezreal", "Jhin", "Lux", "Zed",
     "Darius", "Vayne", "Caitlyn", "Syndra", "Vi",
@@ -135,6 +140,79 @@ impl ProfileQueueFilter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum BuildsDetailTab {
+    #[default]
+    Overview,
+    Matchups,
+    Stats,
+}
+
+impl BuildsDetailTab {
+    pub const ALL: &'static [Self] = &[Self::Overview, Self::Matchups, Self::Stats];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Build",
+            Self::Matchups => "Matchups",
+            Self::Stats => "Stats & Trends",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum BuildsMatchupFilter {
+    #[default]
+    All,
+    HardCounters,
+    EasyMatchups,
+    Synergies,
+}
+
+impl BuildsMatchupFilter {
+    pub const ALL: &'static [Self] = &[
+        Self::All,
+        Self::HardCounters,
+        Self::EasyMatchups,
+        Self::Synergies,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::HardCounters => "Hard Counters",
+            Self::EasyMatchups => "Easy Matchups",
+            Self::Synergies => "Duo Synergies",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum BuildsMatchupSort {
+    #[default]
+    WinRate,
+    Games,
+}
+
+impl BuildsMatchupSort {
+    pub const ALL: &'static [Self] = &[Self::WinRate, Self::Games];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WinRate => "Win rate",
+            Self::Games => "Games",
+        }
+    }
+}
+
+/// Which compact builds filter popover is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildsFilterMenu {
+    Rank,
+    Queue,
+    Region,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ImportRequest {
     pub runes: bool,
@@ -211,6 +289,12 @@ pub(crate) enum AppEvent {
         request: u64,
         result: std::result::Result<Vec<ChampionBuild>, String>,
     },
+    TierListMetaReady {
+        request: u64,
+        queue: QueueType,
+        rank: RankBucket,
+        result: std::result::Result<DraftMetaTable, String>,
+    },
     DraftMetaReady {
         request: u64,
         result: std::result::Result<DraftMetaTable, String>,
@@ -225,6 +309,12 @@ pub(crate) enum AppEvent {
         role: Role,
         result: std::result::Result<ChampionMatchupIntel, String>,
     },
+    BuildsMatchupReady {
+        request: u64,
+        champion_id: u32,
+        role: Role,
+        result: std::result::Result<ChampionMatchupIntel, String>,
+    },
     DraftRosterReady {
         request: u64,
         owned: std::result::Result<Vec<u32>, String>,
@@ -232,7 +322,10 @@ pub(crate) enum AppEvent {
     },
     DraftActionReady(String),
     ImportReady(ImportOutcome),
-    CatalogReady(String),
+    CatalogReady {
+        patch: String,
+        runes: RuneTreeCatalog,
+    },
     IconsReady,
     UpdateChecked {
         request: u64,
@@ -276,6 +369,7 @@ pub(crate) struct AppDeps {
     pub lcu_slot: Arc<RwLock<Option<LcuClient>>>,
     pub item_catalog: Arc<RwLock<ItemCatalog>>,
     pub champ_catalog: Arc<StdRwLock<ChampionCatalog>>,
+    pub rune_catalog: RuneTreeCatalog,
     pub lane_swaps: Arc<RwLock<Vec<(usize, usize)>>>,
     pub config_tx: watch::Sender<AppConfig>,
     pub ui_tx: mpsc::Sender<AppEvent>,
@@ -292,6 +386,7 @@ pub(crate) struct AppState {
     pub lcu_slot: Arc<RwLock<Option<LcuClient>>>,
     pub item_catalog: Arc<RwLock<ItemCatalog>>,
     pub champ_catalog: Arc<StdRwLock<ChampionCatalog>>,
+    pub rune_catalog: Arc<RuneTreeCatalog>,
     pub lane_swaps: Arc<RwLock<Vec<(usize, usize)>>>,
     pub config_tx: watch::Sender<AppConfig>,
     rt: Handle,
@@ -354,6 +449,11 @@ pub(crate) struct AppState {
 
     pub live_state: Option<LiveGameState>,
     pub gold_diff: Option<GoldDiffSnapshot>,
+    pub live_benchmark: Option<LiveBenchmark>,
+    pub live_skill_trinket: Option<SkillAndTrinketAdvice>,
+    pub live_win_prob: Option<LiveWinProbability>,
+    /// Draft win share captured when champ select becomes a live game.
+    pub draft_win_prob_for_match: Option<f32>,
     pub live_scouting: Option<LiveGameScouting>,
     pub scouting_loading: bool,
     pub scouting_error: Option<String>,
@@ -361,6 +461,8 @@ pub(crate) struct AppState {
 
     pub available_builds: Vec<ChampionBuild>,
     pub selected_build_idx: usize,
+    /// Edited page keyed by the base build's `import_key`. A mismatch means the edit is stale.
+    pub edited_runes: Option<(String, EditableRunePage)>,
     pub build_progress: Option<BuildProgress>,
     pub build_loading: bool,
     pub build_error: Option<String>,
@@ -370,6 +472,19 @@ pub(crate) struct AppState {
     pub manual_role: Role,
     pub manual_champion_id: Option<u32>,
     pub manual_opponent_id: Option<u32>,
+    pub tier_list_filter: TierListFilter,
+    pub tier_list_meta: Option<DraftMetaTable>,
+    pub tier_list_history: Vec<DraftMetaTable>,
+    pub tier_list_loading: bool,
+    pub tier_list_error: Option<String>,
+    pub builds_selected_champion: Option<(u32, Role)>,
+    pub builds_open_menu: Option<BuildsFilterMenu>,
+    pub builds_detail_tab: BuildsDetailTab,
+    pub builds_matchup_filter: BuildsMatchupFilter,
+    pub builds_matchup_sort: BuildsMatchupSort,
+    pub builds_matchup_intel: Option<ChampionMatchupIntel>,
+    pub builds_matchup_loading: bool,
+    pub builds_matchup_error: Option<String>,
 
     pub gold_overlay_visible: bool,
     pub build_overlay_visible: bool,
@@ -391,6 +506,8 @@ pub(crate) struct AppState {
     profile_request: u64,
     scouting_request: u64,
     build_request: u64,
+    tier_list_request: u64,
+    builds_matchup_request: u64,
     last_auto_import_key: Option<String>,
     using_preview_samples: bool,
     draft_meta_request: u64,
@@ -411,6 +528,7 @@ impl AppState {
             lcu_slot,
             item_catalog,
             champ_catalog,
+            rune_catalog,
             lane_swaps,
             config_tx,
             ui_tx,
@@ -421,6 +539,7 @@ impl AppState {
         let recent_searches = storage
             .get_recent_searches(config.active_game, 8)
             .unwrap_or_default();
+        let tier_list_history = storage.list_recent_draft_meta(3).unwrap_or_default();
         let search_text = match (&config.last_riot_name, &config.last_riot_tag) {
             (Some(name), Some(tag)) if !name.is_empty() && !tag.is_empty() => {
                 format!("{name}#{tag}")
@@ -440,6 +559,7 @@ impl AppState {
             lcu_slot,
             item_catalog,
             champ_catalog,
+            rune_catalog: Arc::new(rune_catalog),
             lane_swaps,
             config_tx,
             rt,
@@ -498,12 +618,17 @@ impl AppState {
             hold_post_game_tab: false,
             live_state: None,
             gold_diff: None,
+            live_benchmark: None,
+            live_skill_trinket: None,
+            live_win_prob: None,
+            draft_win_prob_for_match: None,
             live_scouting: None,
             scouting_loading: false,
             scouting_error: None,
             preview_overlay_mode: false,
             available_builds: Vec::new(),
             selected_build_idx: 0,
+            edited_runes: None,
             build_progress: None,
             build_loading: false,
             build_error: None,
@@ -513,6 +638,19 @@ impl AppState {
             manual_role: Role::Mid,
             manual_champion_id: None,
             manual_opponent_id: None,
+            tier_list_filter: TierListFilter::default(),
+            tier_list_meta: None,
+            tier_list_history,
+            tier_list_loading: false,
+            tier_list_error: None,
+            builds_selected_champion: None,
+            builds_open_menu: None,
+            builds_detail_tab: BuildsDetailTab::Overview,
+            builds_matchup_filter: BuildsMatchupFilter::All,
+            builds_matchup_sort: BuildsMatchupSort::WinRate,
+            builds_matchup_intel: None,
+            builds_matchup_loading: false,
+            builds_matchup_error: None,
             gold_overlay_visible: false,
             build_overlay_visible: false,
             tab_held: false,
@@ -531,6 +669,8 @@ impl AppState {
             profile_request: 0,
             scouting_request: 0,
             build_request: 0,
+            tier_list_request: 0,
+            builds_matchup_request: 0,
             last_auto_import_key: None,
             using_preview_samples: false,
             draft_meta_request: 0,
@@ -556,6 +696,12 @@ impl AppState {
             }
             AppEvent::ScoutingReady { request, result } => self.apply_scouting(request, result),
             AppEvent::BuildsReady { request, result } => self.apply_builds(request, result),
+            AppEvent::TierListMetaReady {
+                request,
+                queue,
+                rank,
+                result,
+            } => self.apply_tier_list_meta(request, queue, rank, result),
             AppEvent::DraftMetaReady { request, result } => self.apply_draft_meta(request, result),
             AppEvent::DraftMatrixReady {
                 request,
@@ -567,6 +713,12 @@ impl AppState {
                 role,
                 result,
             } => self.apply_draft_matchup(champion_id, role, result),
+            AppEvent::BuildsMatchupReady {
+                request,
+                champion_id,
+                role,
+                result,
+            } => self.apply_builds_matchup(request, champion_id, role, result),
             AppEvent::DraftRosterReady {
                 request,
                 owned,
@@ -577,7 +729,7 @@ impl AppState {
                 Change::Desktop
             }
             AppEvent::ImportReady(outcome) => self.apply_import(outcome),
-            AppEvent::CatalogReady(patch) => self.apply_catalog(patch),
+            AppEvent::CatalogReady { patch, runes } => self.apply_catalog(patch, runes),
             AppEvent::IconsReady => Change::Desktop,
             AppEvent::UpdateChecked { request, result } => {
                 self.apply_update_checked(request, result)
@@ -634,6 +786,12 @@ impl AppState {
             self.queue_draft_meta(false);
             self.queue_relevant_matchups();
             self.prefetch_draft_icons();
+            self.finish(Change::Desktop, cx);
+            return;
+        }
+        if tab == AppTab::Builds {
+            self.ensure_tier_list_meta(false);
+            self.prefetch_builds_icons();
             self.finish(Change::Desktop, cx);
             return;
         }
@@ -762,12 +920,239 @@ impl AppState {
     }
 
     pub fn set_champion_query(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        self.manual_champion_query = text.into();
+        let text = text.into();
+        self.manual_champion_query = text.clone();
+        self.tier_list_filter.search = text;
         self.finish(Change::Desktop, cx);
     }
 
     pub fn set_opponent_query(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.manual_opponent_query = text.into();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn toggle_builds_menu(&mut self, menu: BuildsFilterMenu, cx: &mut Context<Self>) {
+        self.builds_open_menu = if self.builds_open_menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn close_builds_menu(&mut self, cx: &mut Context<Self>) {
+        if self.builds_open_menu.is_none() {
+            return;
+        }
+        self.builds_open_menu = None;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_tier_list_role(&mut self, role: Role, cx: &mut Context<Self>) {
+        self.builds_open_menu = None;
+        if self.tier_list_filter.role != role {
+            self.tier_list_filter.role = role;
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_tier_list_rank(&mut self, rank: RankBucket, cx: &mut Context<Self>) {
+        self.builds_open_menu = None;
+        if self.tier_list_filter.rank_bucket != rank {
+            self.tier_list_filter.rank_bucket = rank;
+            self.ensure_tier_list_meta(true);
+            if let Some((champion_id, role)) = self.builds_selected_champion {
+                self.queue_filtered_build(champion_id, role, self.manual_opponent_id);
+                self.queue_builds_matchup(champion_id, role);
+            }
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_tier_list_queue(&mut self, queue: QueueType, cx: &mut Context<Self>) {
+        self.builds_open_menu = None;
+        if self.tier_list_filter.queue != queue {
+            self.tier_list_filter.queue = queue;
+            self.ensure_tier_list_meta(true);
+            if let Some((champion_id, role)) = self.builds_selected_champion {
+                self.queue_filtered_build(champion_id, role, self.manual_opponent_id);
+                self.queue_builds_matchup(champion_id, role);
+            }
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_tier_list_region(&mut self, region: TierListRegion, cx: &mut Context<Self>) {
+        self.builds_open_menu = None;
+        if self.tier_list_filter.region != region {
+            self.tier_list_filter.region = region;
+            self.ensure_tier_list_meta(true);
+            if let Some((champion_id, role)) = self.builds_selected_champion {
+                self.queue_filtered_build(champion_id, role, self.manual_opponent_id);
+                self.queue_builds_matchup(champion_id, role);
+            }
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    /// Sets the tier pill. Passing the active grade again clears it.
+    pub fn set_tier_list_tier(&mut self, tier: Option<TierGrade>, cx: &mut Context<Self>) {
+        let next = if tier.is_some() && self.tier_list_filter.tier == tier {
+            None
+        } else {
+            tier
+        };
+        if self.tier_list_filter.tier == next {
+            return;
+        }
+        self.tier_list_filter.tier = next;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn toggle_tier_list_off_meta(&mut self, cx: &mut Context<Self>) {
+        self.tier_list_filter.off_meta = !self.tier_list_filter.off_meta;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_tier_list_sort(&mut self, sort: TierListSort, cx: &mut Context<Self>) {
+        if self.tier_list_filter.sort == sort {
+            self.tier_list_filter.sort_asc = !self.tier_list_filter.sort_asc;
+        } else {
+            self.tier_list_filter.sort = sort;
+            // `sort_asc` reverses the comparator. Champion's base order is A–Z,
+            // so the first click stores `true` and lists Z–A until toggled.
+            // Every other column is highest-first when the flag is false.
+            self.tier_list_filter.sort_asc = sort == TierListSort::Champion;
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn reset_tier_list_filters(&mut self, cx: &mut Context<Self>) {
+        self.tier_list_filter.role = Role::All;
+        self.tier_list_filter.tier = None;
+        self.tier_list_filter.off_meta = false;
+        self.tier_list_filter.search.clear();
+        self.manual_champion_query.clear();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn refresh_tier_list(&mut self, cx: &mut Context<Self>) {
+        self.ensure_tier_list_meta(true);
+        self.prefetch_builds_icons();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn open_champion_detail(&mut self, champion_id: u32, role: Role, cx: &mut Context<Self>) {
+        let role = if Role::LANES.contains(&role) {
+            role
+        } else {
+            Role::Mid
+        };
+        self.builds_selected_champion = Some((champion_id, role));
+        self.builds_open_menu = None;
+        self.builds_detail_tab = BuildsDetailTab::Overview;
+        self.manual_champion_id = Some(champion_id);
+        self.manual_role = role;
+        self.manual_opponent_id = None;
+        self.manual_opponent_query.clear();
+        self.import_status = None;
+        self.builds_matchup_intel = None;
+        self.builds_matchup_error = None;
+        self.available_builds.clear();
+        self.selected_build_idx = 0;
+        self.build_progress = None;
+        self.queue_filtered_build(champion_id, role, None);
+        self.queue_builds_matchup(champion_id, role);
+        self.prefetch_builds_icons();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn back_to_tier_list(&mut self, cx: &mut Context<Self>) {
+        self.builds_selected_champion = None;
+        self.builds_open_menu = None;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_builds_detail_tab(&mut self, tab: BuildsDetailTab, cx: &mut Context<Self>) {
+        if self.builds_detail_tab == tab {
+            return;
+        }
+        self.builds_detail_tab = tab;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_builds_detail_role(&mut self, role: Role, cx: &mut Context<Self>) {
+        let Some((champion_id, current)) = self.builds_selected_champion else {
+            return;
+        };
+        if !Role::LANES.contains(&role) || current == role {
+            return;
+        }
+        self.builds_selected_champion = Some((champion_id, role));
+        self.manual_role = role;
+        self.import_status = None;
+        self.available_builds.clear();
+        self.selected_build_idx = 0;
+        self.build_progress = None;
+        self.queue_filtered_build(champion_id, role, self.manual_opponent_id);
+        self.queue_builds_matchup(champion_id, role);
+        self.prefetch_builds_icons();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn select_builds_opponent(&mut self, opponent_id: Option<u32>, cx: &mut Context<Self>) {
+        self.manual_opponent_id = opponent_id;
+        self.manual_opponent_query = match opponent_id {
+            Some(id) => self.champion_name(id),
+            None => String::new(),
+        };
+        if let Some((champion_id, role)) = self.builds_selected_champion {
+            self.available_builds.clear();
+            self.selected_build_idx = 0;
+            self.build_progress = None;
+            self.queue_filtered_build(champion_id, role, opponent_id);
+        }
+        if opponent_id.is_some() {
+            self.builds_detail_tab = BuildsDetailTab::Overview;
+        }
+        self.prefetch_builds_icons();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_builds_matchup_filter(
+        &mut self,
+        filter: BuildsMatchupFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.builds_matchup_filter == filter {
+            return;
+        }
+        self.builds_matchup_filter = filter;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_builds_matchup_sort(&mut self, sort: BuildsMatchupSort, cx: &mut Context<Self>) {
+        if self.builds_matchup_sort == sort {
+            return;
+        }
+        self.builds_matchup_sort = sort;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn retry_builds_champion(&mut self, cx: &mut Context<Self>) {
+        let Some((champion_id, role)) = self.builds_selected_champion else {
+            self.refresh_tier_list(cx);
+            return;
+        };
+        self.queue_filtered_build(champion_id, role, self.manual_opponent_id);
+        self.queue_builds_matchup(champion_id, role);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn reset_builds_matchup_filters(&mut self, cx: &mut Context<Self>) {
+        self.builds_matchup_filter = BuildsMatchupFilter::All;
+        self.builds_matchup_sort = BuildsMatchupSort::WinRate;
+        self.manual_opponent_query.clear();
         self.finish(Change::Desktop, cx);
     }
 
@@ -997,6 +1382,7 @@ impl AppState {
         self.finish(Change::Desktop, cx);
     }
 
+    #[allow(dead_code)]
     pub fn set_manual_role(&mut self, role: Role, cx: &mut Context<Self>) {
         self.manual_role = role;
         if let Some(champion_id) = self.manual_champion_id {
@@ -1006,6 +1392,7 @@ impl AppState {
         self.finish(Change::Desktop, cx);
     }
 
+    #[allow(dead_code)]
     pub fn select_champion(&mut self, champion_id: u32, cx: &mut Context<Self>) {
         self.manual_champion_id = Some(champion_id);
         self.manual_champion_query = self.champion_name(champion_id);
@@ -1015,6 +1402,7 @@ impl AppState {
         self.finish(Change::Desktop, cx);
     }
 
+    #[allow(dead_code)]
     pub fn load_manual_build(&mut self, cx: &mut Context<Self>) {
         let Some(champion_id) = self.find_champion_id(&self.manual_champion_query) else {
             self.build_error = Some("Pick a champion from the list.".into());
@@ -1043,12 +1431,15 @@ impl AppState {
             return;
         }
         self.selected_build_idx = index;
+        self.drop_stale_rune_edits();
         self.recompute_build_progress();
+        self.recompute_live_intel();
+        self.prefetch_builds_icons();
         self.finish(Change::Overlay, cx);
     }
 
     pub fn import_now(&mut self, mut request: ImportRequest, cx: &mut Context<Self>) {
-        let Some(build) = self.available_builds.get(self.selected_build_idx).cloned() else {
+        let Some(build) = self.effective_selected_build() else {
             self.import_status = Some("Select a build first.".into());
             self.finish(Change::Desktop, cx);
             return;
@@ -1058,9 +1449,119 @@ impl AppState {
         self.finish(Change::Desktop, cx);
     }
 
+    /// Selected build with the in-progress rune edit applied when that edit still matches.
+    pub(crate) fn effective_selected_build(&self) -> Option<ChampionBuild> {
+        let build = self.available_builds.get(self.selected_build_idx)?.clone();
+        let key = build.import_key();
+        if let Some((stored, page)) = &self.edited_runes
+            && stored == &key
+            && page.is_valid(&self.rune_catalog)
+        {
+            return Some(page.apply_to_build(&build));
+        }
+        Some(build)
+    }
+
+    /// Current editor page and whether it differs from the selected build.
+    pub(crate) fn current_rune_page(&self) -> Option<(EditableRunePage, bool)> {
+        let build = self.available_builds.get(self.selected_build_idx)?;
+        let key = build.import_key();
+        if let Some((stored, page)) = &self.edited_runes
+            && stored == &key
+        {
+            let modified = page.differs_from_build(build, &self.rune_catalog);
+            return Some((page.clone(), modified));
+        }
+        Some((
+            EditableRunePage::from_build(build, &self.rune_catalog),
+            false,
+        ))
+    }
+
+    pub(crate) fn edit_primary_tree(&mut self, style_id: u32, cx: &mut Context<Self>) {
+        self.mutate_runes(cx, |page, catalog| {
+            page.select_primary_tree(style_id, catalog);
+        });
+    }
+
+    pub(crate) fn edit_primary_perk(&mut self, row: usize, perk_id: u32, cx: &mut Context<Self>) {
+        self.mutate_runes(cx, |page, catalog| {
+            page.select_primary_perk(row, perk_id, catalog);
+        });
+    }
+
+    pub(crate) fn edit_secondary_tree(&mut self, style_id: u32, cx: &mut Context<Self>) {
+        self.mutate_runes(cx, |page, catalog| {
+            page.select_secondary_tree(style_id, catalog);
+        });
+    }
+
+    pub(crate) fn edit_secondary_perk(&mut self, row: usize, perk_id: u32, cx: &mut Context<Self>) {
+        self.mutate_runes(cx, |page, catalog| {
+            page.select_secondary_perk(row, perk_id, catalog);
+        });
+    }
+
+    pub(crate) fn edit_stat_shard(&mut self, row: usize, shard_id: u32, cx: &mut Context<Self>) {
+        self.mutate_runes(cx, |page, _catalog| {
+            page.select_stat_shard(row, shard_id);
+        });
+    }
+
+    pub(crate) fn reset_edited_runes(&mut self, cx: &mut Context<Self>) {
+        if self.edited_runes.is_none() {
+            return;
+        }
+        self.edited_runes = None;
+        self.finish(Change::Desktop, cx);
+    }
+
+    fn mutate_runes(
+        &mut self,
+        cx: &mut Context<Self>,
+        mutate: impl FnOnce(&mut EditableRunePage, &RuneTreeCatalog),
+    ) {
+        let Some(build) = self.available_builds.get(self.selected_build_idx).cloned() else {
+            return;
+        };
+        let key = build.import_key();
+        let catalog = Arc::clone(&self.rune_catalog);
+        let mut page = match &self.edited_runes {
+            Some((stored, page)) if stored == &key => page.clone(),
+            _ => EditableRunePage::from_build(&build, &catalog),
+        };
+        let before = page.clone();
+        mutate(&mut page, &catalog);
+        if page == before {
+            return;
+        }
+        if page.differs_from_build(&build, &catalog) {
+            self.edited_runes = Some((key, page));
+        } else {
+            self.edited_runes = None;
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    fn drop_stale_rune_edits(&mut self) {
+        let current = self
+            .available_builds
+            .get(self.selected_build_idx)
+            .map(|build| build.import_key());
+        let stale = match (&self.edited_runes, &current) {
+            (None, _) => false,
+            (Some((stored, _)), Some(key)) => stored != key,
+            (Some(_), None) => true,
+        };
+        if stale {
+            self.edited_runes = None;
+        }
+    }
+
     pub fn toggle_lane_swap(&mut self, index: usize, cx: &mut Context<Self>) {
         let swaps = self.mutate_lane_swaps(index);
         self.recompute_gold_with(&swaps);
+        self.recompute_live_intel_with(&swaps);
         self.finish(Change::Overlay, cx);
     }
 
@@ -1072,6 +1573,7 @@ impl AppState {
             }
         } else if self.using_preview_samples {
             self.clear_live_session();
+            self.draft_win_prob_for_match = None;
         }
         self.finish(Change::Overlay, cx);
     }
@@ -1189,6 +1691,27 @@ impl AppState {
 
     pub fn set_build_overlay_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.build_overlay_enabled = enabled;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_live_win_prob_overlay(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.show_live_win_prob_overlay = enabled;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_live_benchmark_overlay(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.show_live_benchmark_overlay = enabled;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_skill_trinket_overlay(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.show_skill_trinket_overlay = enabled;
         let saved = self.persist_config();
         self.note_settings(saved);
         self.finish(Change::Overlay, cx);
@@ -1982,6 +2505,7 @@ impl AppState {
             .to_string()
     }
 
+    #[allow(dead_code)]
     pub fn find_champion_id(&self, query: &str) -> Option<u32> {
         let catalog = self
             .champ_catalog
@@ -2006,6 +2530,7 @@ impl AppState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn champion_choices(&self, query: &str) -> Vec<(u32, String)> {
         let catalog = self
             .champ_catalog
@@ -2221,6 +2746,16 @@ impl AppState {
                     }
                     self.draft_roster_attempted = false;
                 }
+                if phase == GameflowPhase::ChampSelect && previous != GameflowPhase::ChampSelect {
+                    self.draft_win_prob_for_match = None;
+                }
+                if matches!(phase, GameflowPhase::GameStart | GameflowPhase::InProgress)
+                    && previous == GameflowPhase::ChampSelect
+                {
+                    self.draft_win_prob_for_match = self
+                        .current_draft_analysis()
+                        .map(|analysis| analysis.win_probability);
+                }
                 if self.config.draft_auto_switch && phase == GameflowPhase::ChampSelect && supported
                 {
                     if self.active_tab != AppTab::Draft {
@@ -2312,6 +2847,7 @@ impl AppState {
                 self.live_state = Some(state);
                 self.gold_diff = gold_diff;
                 self.recompute_build_progress();
+                self.recompute_live_intel();
                 Change::Overlay
             }
             AppRuntimeEvent::LiveGameEnded => {
@@ -2320,6 +2856,7 @@ impl AppState {
                 } else {
                     self.clear_live_session();
                     self.live_scouting = None;
+                    self.draft_win_prob_for_match = None;
                 }
                 Change::Overlay
             }
@@ -2597,10 +3134,13 @@ impl AppState {
                 if self.selected_build_idx >= self.available_builds.len() {
                     self.selected_build_idx = 0;
                 }
+                self.drop_stale_rune_edits();
                 self.build_error = None;
                 self.recompute_build_progress();
+                self.recompute_live_intel();
                 self.maybe_auto_import();
                 self.prefetch_draft_icons();
+                self.prefetch_builds_icons();
                 Change::Overlay
             }
             Err(err) => {
@@ -2618,7 +3158,15 @@ impl AppState {
         Change::Desktop
     }
 
-    fn apply_catalog(&mut self, patch: String) -> Change {
+    fn apply_catalog(&mut self, patch: String, runes: RuneTreeCatalog) -> Change {
+        let invalid = self
+            .edited_runes
+            .as_ref()
+            .is_some_and(|(_, page)| !page.is_valid(&runes));
+        self.rune_catalog = Arc::new(runes);
+        if invalid {
+            self.edited_runes = None;
+        }
         self.provider.set_ddragon_patch(patch.clone());
         self.ddragon_patch = patch;
         self.icons.clear_failed();
@@ -2637,6 +3185,7 @@ impl AppState {
         }
         self.recompute_gold();
         self.recompute_build_progress();
+        self.recompute_live_intel();
         if self.session_active() {
             Change::Overlay
         } else {
@@ -3070,21 +3619,301 @@ impl AppState {
     }
 
     fn queue_build_fetch(&mut self, champion_id: u32, role: Role, opponent: Option<u32>) {
+        let (queue, rank_bucket) = if self.active_tab == AppTab::Builds {
+            (
+                self.tier_list_filter.queue,
+                self.tier_list_filter.rank_bucket.to_u8(),
+            )
+        } else {
+            (self.build_queue(), self.config.build_rank_bucket)
+        };
+        self.queue_build_fetch_for(champion_id, role, queue, opponent, rank_bucket);
+    }
+
+    fn queue_build_fetch_for(
+        &mut self,
+        champion_id: u32,
+        role: Role,
+        queue: QueueType,
+        opponent: Option<u32>,
+        rank_bucket: u8,
+    ) {
         self.build_request = self.build_request.wrapping_add(1);
         let request = self.build_request;
         self.build_loading = true;
         self.build_error = None;
         let provider = Arc::clone(&self.provider);
-        let queue = self.build_queue();
-        let rank = self.config.build_rank_bucket;
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
             let result = provider
-                .fetch_builds(champion_id, role, queue, opponent, rank)
+                .fetch_builds(champion_id, role, queue, opponent, rank_bucket)
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx.send(AppEvent::BuildsReady { request, result }).await;
         });
+    }
+
+    fn queue_filtered_build(&mut self, champion_id: u32, role: Role, opponent: Option<u32>) {
+        let queue = self.tier_list_filter.queue;
+        let rank_bucket = self.tier_list_filter.rank_bucket.to_u8();
+        self.queue_build_fetch_for(champion_id, role, queue, opponent, rank_bucket);
+    }
+
+    fn ensure_tier_list_meta(&mut self, force: bool) {
+        self.tier_list_history = self.storage.list_recent_draft_meta(3).unwrap_or_default();
+        if !force && (self.tier_list_meta.is_some() || self.tier_list_loading) {
+            return;
+        }
+        self.tier_list_request = self.tier_list_request.wrapping_add(1);
+        let request = self.tier_list_request;
+        let queue = self.tier_list_filter.queue;
+        let rank = self.tier_list_filter.rank_bucket;
+        let region = self.tier_list_filter.region.opgg_region();
+        self.tier_list_loading = true;
+        self.tier_list_error = None;
+        let provider = Arc::clone(&self.provider);
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = provider
+                .fetch_draft_meta_scoped(queue, rank.to_u8(), region)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(AppEvent::TierListMetaReady {
+                    request,
+                    queue,
+                    rank,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    fn apply_tier_list_meta(
+        &mut self,
+        request: u64,
+        queue: QueueType,
+        rank: RankBucket,
+        result: std::result::Result<DraftMetaTable, String>,
+    ) -> Change {
+        if request != self.tier_list_request {
+            return Change::Silent;
+        }
+        self.tier_list_loading = false;
+        if self.tier_list_filter.queue != queue || self.tier_list_filter.rank_bucket != rank {
+            return Change::Desktop;
+        }
+        match result {
+            Ok(table) => {
+                self.tier_list_meta = Some(table);
+                self.tier_list_error = None;
+                self.tier_list_history = self.storage.list_recent_draft_meta(3).unwrap_or_default();
+                self.prefetch_builds_icons();
+            }
+            Err(err) => self.tier_list_error = Some(err),
+        }
+        Change::Desktop
+    }
+
+    fn queue_builds_matchup(&mut self, champion_id: u32, role: Role) {
+        self.builds_matchup_request = self.builds_matchup_request.wrapping_add(1);
+        let request = self.builds_matchup_request;
+        self.builds_matchup_loading = true;
+        self.builds_matchup_error = None;
+        self.builds_matchup_intel = None;
+        let provider = Arc::clone(&self.provider);
+        let queue = self.tier_list_filter.queue;
+        let rank = self.tier_list_filter.rank_bucket.to_u8();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = provider
+                .fetch_draft_matchup_intel(champion_id, role, queue, rank)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(AppEvent::BuildsMatchupReady {
+                    request,
+                    champion_id,
+                    role,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    fn apply_builds_matchup(
+        &mut self,
+        request: u64,
+        champion_id: u32,
+        role: Role,
+        result: std::result::Result<ChampionMatchupIntel, String>,
+    ) -> Change {
+        if request != self.builds_matchup_request {
+            return Change::Silent;
+        }
+        self.builds_matchup_loading = false;
+        if self.builds_selected_champion != Some((champion_id, role)) {
+            return Change::Desktop;
+        }
+        match result {
+            Ok(intel) => {
+                self.builds_matchup_intel = Some(intel);
+                self.builds_matchup_error = None;
+                self.prefetch_builds_icons();
+            }
+            Err(err) => {
+                self.builds_matchup_intel = None;
+                self.builds_matchup_error = Some(err);
+            }
+        }
+        Change::Desktop
+    }
+
+    fn prefetch_builds_icons(&self) {
+        fn push(
+            keys: &mut Vec<IconKey>,
+            catalog: &ChampionCatalog,
+            id: u32,
+            name: &str,
+            loading: bool,
+        ) {
+            if id == 0 {
+                return;
+            }
+            let Some(key) = resolve_champion_key(catalog, id, name) else {
+                return;
+            };
+            if loading {
+                keys.push(IconKey::Champion(key.clone()));
+                keys.push(IconKey::ChampionLoading(key));
+            } else {
+                keys.push(IconKey::Champion(key));
+            }
+        }
+
+        let catalog = self
+            .champ_catalog
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut keys = Vec::new();
+        if let Some(table) = &self.tier_list_meta {
+            let mut seen = FxHashSet::default();
+            for row in &table.lanes {
+                if seen.insert(row.champion_id) {
+                    push(
+                        &mut keys,
+                        &catalog,
+                        row.champion_id,
+                        &row.champion_name,
+                        false,
+                    );
+                }
+            }
+            let entries = build_tier_list(table, &self.tier_list_history, &self.tier_list_filter);
+            let spotlight: Vec<_> = if entries.iter().any(|entry| entry.grade == TierGrade::Z) {
+                entries
+                    .iter()
+                    .filter(|entry| entry.grade == TierGrade::Z)
+                    .take(4)
+                    .collect()
+            } else {
+                entries.iter().take(4).collect()
+            };
+            for entry in spotlight {
+                push(
+                    &mut keys,
+                    &catalog,
+                    entry.champion_id,
+                    &entry.champion_name,
+                    true,
+                );
+            }
+        }
+        if let Some((id, _)) = self.builds_selected_champion {
+            let name = catalog.name(id).to_string();
+            push(&mut keys, &catalog, id, &name, true);
+        }
+        if let Some(id) = self.manual_opponent_id {
+            let name = catalog.name(id).to_string();
+            push(&mut keys, &catalog, id, &name, false);
+        }
+        if self.gameflow_phase == GameflowPhase::ChampSelect
+            && let Some(select) = &self.champ_select
+        {
+            if let Some(id) = select.local_champion_id {
+                let name = catalog.name(id).to_string();
+                push(&mut keys, &catalog, id, &name, true);
+            }
+            if let Some(id) = select.opponent_champion_id {
+                let name = catalog.name(id).to_string();
+                push(&mut keys, &catalog, id, &name, false);
+            }
+        }
+        if let Some(build) = self.available_builds.get(self.selected_build_idx) {
+            for id in build
+                .starting_items
+                .iter()
+                .copied()
+                .chain(build.core_items.iter().copied())
+                .chain(build.fourth_options.iter().map(|option| option.item_id))
+                .chain(build.fifth_options.iter().map(|option| option.item_id))
+                .chain(build.sixth_options.iter().map(|option| option.item_id))
+            {
+                if id > 0 {
+                    keys.push(IconKey::Item(id));
+                }
+            }
+            for spell in build.summoner_spells {
+                if spell > 0 {
+                    keys.push(IconKey::Spell(spell));
+                }
+            }
+            for rune in [build.primary_style_id, build.sub_style_id]
+                .into_iter()
+                .chain(build.perk_ids.iter().copied())
+                .chain(build.stat_shards.iter().copied())
+            {
+                if rune > 0 {
+                    keys.push(IconKey::Rune(rune));
+                }
+            }
+        }
+        if let Some(intel) = &self.builds_matchup_intel {
+            let mut strong: Vec<_> = intel.strong_counters.iter().collect();
+            strong.sort_by(|left, right| right.my_win_rate.total_cmp(&left.my_win_rate));
+            let mut tough: Vec<_> = intel.weak_counters.iter().collect();
+            tough.sort_by(|left, right| left.my_win_rate.total_cmp(&right.my_win_rate));
+            for row in strong.into_iter().take(5).chain(tough.into_iter().take(5)) {
+                push(
+                    &mut keys,
+                    &catalog,
+                    row.champion_id,
+                    &row.champion_name,
+                    true,
+                );
+            }
+            for row in intel.weak_counters.iter().chain(&intel.strong_counters) {
+                push(
+                    &mut keys,
+                    &catalog,
+                    row.champion_id,
+                    &row.champion_name,
+                    false,
+                );
+            }
+            for row in &intel.synergies {
+                push(
+                    &mut keys,
+                    &catalog,
+                    row.champion_id,
+                    &row.champion_name,
+                    false,
+                );
+            }
+        }
+        drop(catalog);
+        self.icons
+            .ensure_batch(keys, &self.ddragon_patch, &self.rt, self.ui_tx.clone());
     }
 
     fn queue_import(&mut self, request: ImportRequest, build: ChampionBuild) {
@@ -3122,13 +3951,16 @@ impl AppState {
         if !request.runes && !request.items && !request.spells {
             return;
         }
-        let Some(build) = self.available_builds.get(self.selected_build_idx).cloned() else {
+        let Some(base) = self.available_builds.get(self.selected_build_idx) else {
             return;
         };
-        let key = build.import_key();
+        let key = base.import_key();
         if self.last_auto_import_key.as_deref() == Some(key.as_str()) {
             return;
         }
+        let Some(build) = self.effective_selected_build() else {
+            return;
+        };
         self.last_auto_import_key = Some(key);
         self.queue_import(request, build);
     }
@@ -3270,10 +4102,57 @@ impl AppState {
     }
 
     fn clear_live_session(&mut self) {
+        let preview = self.using_preview_samples;
         self.live_state = None;
         self.gold_diff = None;
         self.build_progress = None;
+        self.live_benchmark = None;
+        self.live_skill_trinket = None;
+        self.live_win_prob = None;
+        if preview {
+            self.draft_win_prob_for_match = None;
+        }
         self.using_preview_samples = false;
+    }
+
+    fn recompute_live_intel(&mut self) {
+        let swaps = self
+            .lane_swaps
+            .try_read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        self.recompute_live_intel_with(&swaps);
+    }
+
+    fn recompute_live_intel_with(&mut self, swaps: &[(usize, usize)]) {
+        let Some(state) = self.live_state.clone() else {
+            self.live_benchmark = None;
+            self.live_skill_trinket = None;
+            self.live_win_prob = None;
+            return;
+        };
+        let inventory = self.local_inventory_gold(&state);
+        self.live_benchmark = Some(live_benchmark(&state, swaps, inventory));
+        let build = self.available_builds.get(self.selected_build_idx);
+        self.live_skill_trinket = Some(skill_and_trinket_advice(&state, build));
+        let gold_diff = self
+            .gold_diff
+            .as_ref()
+            .map(|snapshot| snapshot.team_gold_diff)
+            .unwrap_or(0);
+        self.live_win_prob = Some(live_win_probability(live_win_input(
+            &state,
+            gold_diff,
+            self.draft_win_prob_for_match,
+        )));
+    }
+
+    fn local_inventory_gold(&self, state: &LiveGameState) -> u32 {
+        let Some(player) = find_local_player(state) else {
+            return 0;
+        };
+        self.with_catalog(|catalog| compute_player_inventory_gold(&player.items, catalog))
+            .unwrap_or(0)
     }
 
     fn install_preview_samples(&mut self) {
@@ -3281,14 +4160,17 @@ impl AppState {
         self.live_state = Some(preview_live_state());
         self.available_builds = vec![preview_build()];
         self.selected_build_idx = 0;
+        self.drop_stale_rune_edits();
         self.manual_champion_query = "Jinx".into();
         self.manual_champion_id = Some(222);
         self.manual_role = Role::Adc;
         self.manual_opponent_query.clear();
         self.manual_opponent_id = None;
         self.build_error = None;
+        self.draft_win_prob_for_match = Some(0.57);
         self.recompute_gold();
         self.recompute_build_progress();
+        self.recompute_live_intel();
     }
 
     fn persist_config(&mut self) -> std::result::Result<(), String> {
@@ -4648,7 +5530,7 @@ pub(crate) fn preview_live_state() -> LiveGameState {
                 6,
                 168,
                 18.0,
-                &[(1038, 1)],
+                &[(1038, 1), (3340, 1)],
             ),
             preview_player(
                 "Thresh#NA1",
@@ -4723,6 +5605,22 @@ pub(crate) fn preview_live_state() -> LiveGameState {
                 &[(2003, 2)],
             ),
         ],
+        abilities: LiveAbilityLevels {
+            q: 5,
+            w: 3,
+            e: 1,
+            r: 2,
+        },
+        objectives: LiveObjectiveSummary {
+            order_turrets: 3,
+            chaos_turrets: 1,
+            order_dragons: 2,
+            chaos_dragons: 1,
+            order_grubs: 2,
+            chaos_grubs: 1,
+            order_heralds: 1,
+            ..LiveObjectiveSummary::default()
+        },
     }
 }
 
@@ -5005,5 +5903,36 @@ mod tests {
         assert!(seat.score.is_none());
         let bot = RiotId::new("Bot", "NA1", Region::Na1);
         assert!(scouting_seat_for_profile(&bot, &scouting, false).is_none());
+    }
+
+    #[test]
+    fn builds_page_tabs_and_matchup_filters_have_stable_labels() {
+        assert_eq!(BuildsDetailTab::default(), BuildsDetailTab::Overview);
+        assert_eq!(
+            BuildsDetailTab::ALL
+                .iter()
+                .copied()
+                .map(BuildsDetailTab::label)
+                .collect::<Vec<_>>(),
+            ["Build", "Matchups", "Stats & Trends"]
+        );
+        assert_eq!(BuildsMatchupFilter::default(), BuildsMatchupFilter::All);
+        assert_eq!(
+            BuildsMatchupFilter::ALL
+                .iter()
+                .copied()
+                .map(BuildsMatchupFilter::label)
+                .collect::<Vec<_>>(),
+            ["All", "Hard Counters", "Easy Matchups", "Duo Synergies"]
+        );
+        assert_eq!(BuildsMatchupSort::default(), BuildsMatchupSort::WinRate);
+        assert_eq!(
+            BuildsMatchupSort::ALL
+                .iter()
+                .copied()
+                .map(BuildsMatchupSort::label)
+                .collect::<Vec<_>>(),
+            ["Win rate", "Games"]
+        );
     }
 }

@@ -5,14 +5,15 @@
 //! without a game.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, Entity, ObjectFit, Window, div, img, prelude::*,
     px, rgb,
 };
 use yumyum_core::{
-    ChampionBuild, DraftAnalysis, DraftEdge, DraftQuestion, DraftSeatView, DraftSuggestion, Role,
-    draft_edge,
+    ChampionBuild, DraftAnalysis, DraftEdge, DraftQuestion, DraftSeatView, DraftSuggestion,
+    EditableRunePage, Role, RuneTreeCatalog, draft_edge,
 };
 
 use crate::icons::{IconKey, IconStore};
@@ -21,7 +22,8 @@ use crate::theme;
 use crate::ui::charts::{draft_radar_chart, win_probability_track};
 use crate::ui::format::skill_priority;
 use crate::ui::main_window::MainWindowView;
-use crate::ui::names::{rune_name, rune_style_name, summoner_spell_name};
+use crate::ui::names::summoner_spell_name;
+use crate::ui::rune_editor;
 use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
 use crate::ui::text_input::TextInput;
 use crate::ui::widgets::t;
@@ -29,7 +31,7 @@ use crate::ui::widgets::t;
 pub fn draft_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
     let model = {
         let state = view.state.read(cx);
-        DraftModel::from_state(&state)
+        DraftModel::from_state(state)
     };
     let search = view.draft_search_input.clone();
     div()
@@ -79,6 +81,8 @@ struct DraftModel {
     pool_only: bool,
     min_mastery: u8,
     build: Option<ChampionBuild>,
+    rune_page: Option<(EditableRunePage, bool)>,
+    rune_catalog: Arc<RuneTreeCatalog>,
     build_loading: bool,
     build_error: Option<String>,
     bench: Vec<Face>,
@@ -193,6 +197,8 @@ impl DraftModel {
                 .available_builds
                 .get(state.selected_build_idx)
                 .cloned(),
+            rune_page: state.current_rune_page(),
+            rune_catalog: Arc::clone(&state.rune_catalog),
             build_loading: state.build_loading,
             build_error: state.build_error.clone(),
             bench,
@@ -1633,23 +1639,15 @@ fn build_panel(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEleme
                 .take(3)
                 .collect::<Vec<_>>(),
         ))
-        .child(line(
-            "Runes",
-            &format!(
-                "{} / {}",
-                rune_style_name(build.primary_style_id),
-                rune_style_name(build.sub_style_id)
-            ),
-        ))
-        .child(line(
-            "Shards",
-            &build
-                .perk_ids
-                .iter()
-                .map(|id| rune_name(*id))
-                .collect::<Vec<_>>()
-                .join(" · "),
-        ))
+        .when_some(model.rune_page.as_ref(), |card, page| {
+            card.child(rune_editor::render(
+                "draft",
+                &page.0,
+                page.1,
+                &model.rune_catalog,
+                cx,
+            ))
+        })
         .child(line(
             "Spells",
             &format!(

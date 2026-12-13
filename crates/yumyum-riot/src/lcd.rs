@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc, watch};
 use yumyum_core::{
-    AppConfig, AppRuntimeEvent, ItemCatalog, LiveGameState, LiveItem, LivePlayer, QueueType, Role,
-    TeamSide, compute_gold_diff,
+    AppConfig, AppRuntimeEvent, ItemCatalog, LiveAbilityLevels, LiveGameState, LiveItem,
+    LiveObjectiveSummary, LivePlayer, QueueType, Role, TeamSide, compute_gold_diff, strip_riot_tag,
 };
 
 const LCD_URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
@@ -227,6 +227,8 @@ pub fn parse_allgamedata_bytes(bytes: &[u8], queue_hint: QueueType) -> Result<Li
             .map(|player| player.level)
             .unwrap_or(1);
     }
+    let abilities = ability_levels(&raw.active_player.abilities);
+    let objectives = summarize_objectives(&raw.events, &players);
 
     Ok(LiveGameState {
         game_time_secs: if raw.game_data.game_time.is_finite() {
@@ -244,6 +246,8 @@ pub fn parse_allgamedata_bytes(bytes: &[u8], queue_hint: QueueType) -> Result<Li
             0.0
         },
         players,
+        abilities,
+        objectives,
     })
 }
 
@@ -298,6 +302,213 @@ fn default_item_count() -> u32 {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct RawAbilities {
+    #[serde(default, rename = "Q")]
+    q: RawAbility,
+    #[serde(default, rename = "W")]
+    w: RawAbility,
+    #[serde(default, rename = "E")]
+    e: RawAbility,
+    #[serde(default, rename = "R")]
+    r: RawAbility,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawAbility {
+    #[serde(default, rename = "abilityLevel")]
+    ability_level: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawGameEvent {
+    #[serde(default, rename = "EventName")]
+    event_name: String,
+    #[serde(default, rename = "EventTime")]
+    event_time: f64,
+    #[serde(default, rename = "KillerName")]
+    killer_name: String,
+    #[serde(default, rename = "Assisters")]
+    assisters: Vec<String>,
+    /// Accepted from the payload. Dragon type never becomes a soul or respawn timer.
+    #[serde(default, rename = "DragonType")]
+    #[allow(dead_code)]
+    dragon_type: String,
+    #[serde(default, rename = "TurretKilled")]
+    turret_killed: String,
+    #[serde(default, rename = "InhibKilled", alias = "InhibitorKilled")]
+    inhib_killed: String,
+}
+
+#[derive(Clone, Copy)]
+enum ObjectiveKind {
+    Turret,
+    Inhib,
+    Dragon,
+    Baron,
+    Herald,
+    Grub,
+}
+
+fn deserialize_events<'de, D>(deserializer: D) -> Result<Vec<RawGameEvent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(events_from_value(value))
+}
+
+fn events_from_value(value: serde_json::Value) -> Vec<RawGameEvent> {
+    let items = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(mut map) => {
+            let Some(inner) = map.remove("Events").or_else(|| map.remove("events")) else {
+                return Vec::new();
+            };
+            match inner {
+                serde_json::Value::Array(items) => items,
+                _ => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect()
+}
+
+fn ability_levels(abilities: &RawAbilities) -> LiveAbilityLevels {
+    LiveAbilityLevels {
+        q: ability_rank(&abilities.q),
+        w: ability_rank(&abilities.w),
+        e: ability_rank(&abilities.e),
+        r: ability_rank(&abilities.r),
+    }
+}
+
+fn ability_rank(ability: &RawAbility) -> u32 {
+    ability.ability_level.map(finite_u32).unwrap_or(0)
+}
+
+fn summarize_objectives(events: &[RawGameEvent], players: &[LivePlayer]) -> LiveObjectiveSummary {
+    let mut summary = LiveObjectiveSummary::default();
+    for event in events {
+        if !event.event_time.is_finite() {
+            continue;
+        }
+        let Some(kind) = objective_kind(&event.event_name) else {
+            continue;
+        };
+        let Some(team) = objective_team(kind, event, players) else {
+            continue;
+        };
+        add_objective(&mut summary, kind, team);
+    }
+    summary
+}
+
+fn objective_kind(name: &str) -> Option<ObjectiveKind> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "TURRETKILLED" | "TURRET_KILLED" => Some(ObjectiveKind::Turret),
+        "INHIBKILLED" | "INHIBITORKILLED" | "INHIBITOR_KILLED" => Some(ObjectiveKind::Inhib),
+        "DRAGONKILL" | "DRAGON_KILL" => Some(ObjectiveKind::Dragon),
+        "BARONKILL" | "BARON_KILL" => Some(ObjectiveKind::Baron),
+        "HERALDKILL" | "HERALD_KILL" | "RIFTHERALDKILL" => Some(ObjectiveKind::Herald),
+        "HORDEKILL" | "HORDE_KILL" | "VOIDGRUBKILL" | "GRUBKILL" => Some(ObjectiveKind::Grub),
+        _ => None,
+    }
+}
+
+fn objective_team(
+    kind: ObjectiveKind,
+    event: &RawGameEvent,
+    players: &[LivePlayer],
+) -> Option<TeamSide> {
+    match kind {
+        ObjectiveKind::Turret => structure_taker(&event.turret_killed, &event.killer_name, players),
+        ObjectiveKind::Inhib => structure_taker(&event.inhib_killed, &event.killer_name, players),
+        ObjectiveKind::Dragon
+        | ObjectiveKind::Baron
+        | ObjectiveKind::Herald
+        | ObjectiveKind::Grub => killer_team(&event.killer_name, &event.assisters, players),
+    }
+}
+
+fn structure_taker(structure: &str, killer: &str, players: &[LivePlayer]) -> Option<TeamSide> {
+    if let Some(team) = player_team(players, killer) {
+        return Some(team);
+    }
+    // A minion or empty killer leaves the plate name as the team signal.
+    // `Turret_T1_*` and `Barracks_T1_*` belong to Order, so Chaos took them.
+    if let Some(owner) = team_token(structure) {
+        return Some(owner.opposite());
+    }
+    team_token(killer)
+}
+
+fn killer_team(killer: &str, assisters: &[String], players: &[LivePlayer]) -> Option<TeamSide> {
+    if let Some(team) = player_team(players, killer).or_else(|| team_token(killer)) {
+        return Some(team);
+    }
+    assisters.iter().find_map(|name| player_team(players, name))
+}
+
+fn player_team(players: &[LivePlayer], name: &str) -> Option<TeamSide> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let bare = strip_riot_tag(name);
+    players
+        .iter()
+        .find(|player| {
+            player.riot_id.eq_ignore_ascii_case(name)
+                || player.display_name.eq_ignore_ascii_case(name)
+                || strip_riot_tag(&player.riot_id).eq_ignore_ascii_case(bare)
+                || player.display_name.eq_ignore_ascii_case(bare)
+        })
+        .map(|player| player.team)
+}
+
+fn team_token(name: &str) -> Option<TeamSide> {
+    let upper = name.to_ascii_uppercase();
+    let order = has_team_code(&upper, "T1");
+    let chaos = has_team_code(&upper, "T2");
+    match (order, chaos) {
+        (true, false) => Some(TeamSide::Order),
+        (false, true) => Some(TeamSide::Chaos),
+        _ => None,
+    }
+}
+
+fn has_team_code(upper: &str, code: &str) -> bool {
+    upper.match_indices(code).any(|(index, _)| {
+        let before_ok = index == 0 || !upper.as_bytes()[index - 1].is_ascii_alphanumeric();
+        let after = index + code.len();
+        let after_ok = after >= upper.len() || !upper.as_bytes()[after].is_ascii_alphanumeric();
+        before_ok && after_ok
+    })
+}
+
+fn add_objective(summary: &mut LiveObjectiveSummary, kind: ObjectiveKind, team: TeamSide) {
+    let slot = match (kind, team) {
+        (ObjectiveKind::Turret, TeamSide::Order) => &mut summary.order_turrets,
+        (ObjectiveKind::Turret, TeamSide::Chaos) => &mut summary.chaos_turrets,
+        (ObjectiveKind::Inhib, TeamSide::Order) => &mut summary.order_inhibs,
+        (ObjectiveKind::Inhib, TeamSide::Chaos) => &mut summary.chaos_inhibs,
+        (ObjectiveKind::Dragon, TeamSide::Order) => &mut summary.order_dragons,
+        (ObjectiveKind::Dragon, TeamSide::Chaos) => &mut summary.chaos_dragons,
+        (ObjectiveKind::Baron, TeamSide::Order) => &mut summary.order_barons,
+        (ObjectiveKind::Baron, TeamSide::Chaos) => &mut summary.chaos_barons,
+        (ObjectiveKind::Herald, TeamSide::Order) => &mut summary.order_heralds,
+        (ObjectiveKind::Herald, TeamSide::Chaos) => &mut summary.chaos_heralds,
+        (ObjectiveKind::Grub, TeamSide::Order) => &mut summary.order_grubs,
+        (ObjectiveKind::Grub, TeamSide::Chaos) => &mut summary.chaos_grubs,
+    };
+    *slot = slot.saturating_add(1);
+}
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawAllGameData {
     #[serde(default)]
@@ -306,6 +517,8 @@ struct RawAllGameData {
     all_players: Vec<RawPlayer>,
     #[serde(default)]
     game_data: RawGameData,
+    #[serde(default, deserialize_with = "deserialize_events")]
+    events: Vec<RawGameEvent>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -323,6 +536,8 @@ struct RawActivePlayer {
     level: f64,
     #[serde(default)]
     current_gold: f64,
+    #[serde(default)]
+    abilities: RawAbilities,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -391,7 +606,7 @@ struct RawItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yumyum_core::{ItemEntry, Role, TeamSide};
+    use yumyum_core::{ItemEntry, LiveAbilityLevels, LiveObjectiveSummary, Role, TeamSide};
 
     fn ranked_fixture() -> &'static str {
         r#"{
@@ -496,6 +711,8 @@ mod tests {
         assert_eq!(state.active_player_riot_id, "Faker#KR1");
         assert_eq!(state.active_player_level, 10);
         assert_eq!(state.active_player_current_gold, 950.0);
+        assert_eq!(state.abilities, LiveAbilityLevels::default());
+        assert_eq!(state.objectives, LiveObjectiveSummary::default());
         assert_eq!(state.players.len(), 2);
 
         let faker = &state.players[0];
@@ -530,6 +747,95 @@ mod tests {
         assert_eq!(state.game_mode, "ARAM");
         assert_eq!(state.active_player_riot_id, "A#B");
         assert!(state.players.is_empty());
+        assert_eq!(state.abilities, LiveAbilityLevels::default());
+        assert_eq!(state.objectives, LiveObjectiveSummary::default());
+    }
+
+    #[test]
+    fn parses_active_player_ability_levels() {
+        let raw = br#"{
+            "activePlayer": {
+                "summonerName": "A#B",
+                "level": 7,
+                "abilities": {
+                    "Passive": {"displayName": "Essence Theft"},
+                    "Q": {"abilityLevel": 3, "displayName": "Orb of Deception"},
+                    "W": {"abilityLevel": 1},
+                    "E": {"abilityLevel": 2},
+                    "R": {"abilityLevel": 1}
+                }
+            },
+            "allPlayers": [],
+            "gameData": {"gameTime": 400, "gameMode": "CLASSIC"}
+        }"#;
+        let state = parse_allgamedata_bytes(raw, QueueType::RankedSolo).unwrap();
+        assert_eq!(
+            state.abilities,
+            LiveAbilityLevels {
+                q: 3,
+                w: 1,
+                e: 2,
+                r: 1
+            }
+        );
+        assert_eq!(state.objectives, LiveObjectiveSummary::default());
+    }
+
+    #[test]
+    fn counts_completed_objectives_without_respawn_timers() {
+        let raw = br#"{
+            "activePlayer": {"summonerName": "Faker#KR1", "level": 11, "currentGold": 400},
+            "allPlayers": [
+                {
+                    "riotId": "Faker#KR1",
+                    "riotIdGameName": "Faker",
+                    "championName": "Ahri",
+                    "team": "ORDER",
+                    "position": "MIDDLE",
+                    "level": 11,
+                    "scores": {"kills": 2, "deaths": 0, "assists": 1, "creepScore": 90, "wardScore": 8},
+                    "items": []
+                },
+                {
+                    "riotId": "Chovy#KR1",
+                    "riotIdGameName": "Chovy",
+                    "championName": "Orianna",
+                    "team": "CHAOS",
+                    "position": "MIDDLE",
+                    "level": 11,
+                    "scores": {"kills": 1, "deaths": 2, "assists": 0, "creepScore": 80, "wardScore": 6},
+                    "items": []
+                }
+            ],
+            "events": {"Events": [
+                {"EventName": "GameStart", "EventTime": 0.0},
+                {"EventName": "ChampionKill", "EventTime": 180.0, "KillerName": "Faker", "Assisters": ["Chovy"]},
+                {"EventName": "TurretKilled", "EventTime": 600.0, "KillerName": "Faker", "TurretKilled": "Turret_T2_C_05_A", "Assisters": []},
+                {"EventName": "TurretKilled", "EventTime": 700.0, "KillerName": "Minion_T1_R_03", "TurretKilled": "Turret_T2_L_03_A", "Assisters": []},
+                {"EventName": "TurretKilled", "EventTime": 740.0, "KillerName": "Chovy", "TurretKilled": "Turret_T1_R_03_A", "Assisters": []},
+                {"EventName": "InhibKilled", "EventTime": 900.0, "KillerName": "Minion_T2_C_02", "InhibKilled": "Barracks_T1_C1", "Assisters": ["Chovy"]},
+                {"EventName": "DragonKill", "EventTime": 360.0, "KillerName": "Chovy", "DragonType": "Fire", "Assisters": []},
+                {"EventName": "BaronKill", "EventTime": 1200.0, "KillerName": "Faker", "Assisters": []},
+                {"EventName": "HeraldKill", "EventTime": 480.0, "KillerName": "", "Assisters": ["Faker"]},
+                {"EventName": "HordeKill", "EventTime": 300.0, "KillerName": "Chovy", "Assisters": []},
+                {"EventName": "HordeKill", "EventTime": 301.0, "KillerName": "Chovy", "Assisters": []}
+            ]},
+            "gameData": {"gameTime": 800.0, "gameMode": "CLASSIC"}
+        }"#;
+        let state = parse_allgamedata_bytes(raw, QueueType::RankedSolo).unwrap();
+        assert_eq!(state.objectives.order_turrets, 2);
+        assert_eq!(state.objectives.chaos_turrets, 1);
+        assert_eq!(state.objectives.order_inhibs, 0);
+        assert_eq!(state.objectives.chaos_inhibs, 1);
+        assert_eq!(state.objectives.order_dragons, 0);
+        assert_eq!(state.objectives.chaos_dragons, 1);
+        assert_eq!(state.objectives.order_barons, 1);
+        assert_eq!(state.objectives.chaos_barons, 0);
+        assert_eq!(state.objectives.order_heralds, 1);
+        assert_eq!(state.objectives.chaos_heralds, 0);
+        assert_eq!(state.objectives.order_grubs, 0);
+        assert_eq!(state.objectives.chaos_grubs, 2);
+        assert_eq!(state.abilities, LiveAbilityLevels::default());
     }
 
     #[test]

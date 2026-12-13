@@ -1,17 +1,20 @@
 //! Transparent click-through HUD strips. They repaint only when `AppState` notifies.
 
 use gpui::{Context, Entity, Render, Rgba, Subscription, Window, div, prelude::*, px, rgb};
-use yumyum_core::{AppConfig, BuildRowHighlight, GoldDiffSnapshot};
+use yumyum_core::{
+    AppConfig, BuildRowHighlight, GoldDiffSnapshot, LiveBenchmark, LiveWinProbability,
+    SkillAndTrinketAdvice, TrinketSwapHint,
+};
 
 use crate::state::AppState;
 use crate::theme;
-use crate::ui::format::format_signed;
+use crate::ui::format::{format_one_decimal, format_percent, format_signed, format_signed_one};
 use crate::ui::widgets::t;
 
 pub const GOLD_BASE_WIDTH: f32 = 1040.0;
 pub const GOLD_BASE_HEIGHT: f32 = 500.0;
 pub const BUILD_OVERLAY_WIDTH: f32 = 640.0;
-pub const BUILD_OVERLAY_HEIGHT: f32 = 150.0;
+pub const BUILD_OVERLAY_HEIGHT: f32 = 204.0;
 
 const UGG_COIN_GOLD: u32 = 0xF4C874;
 const UGG_BLUE_ARROW: u32 = 0x3273FA;
@@ -35,12 +38,18 @@ impl GoldDiffOverlayView {
 
 impl Render for GoldDiffOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (cfg, preview, snapshot) = {
+        let (cfg, preview, snapshot, win) = {
             let state = self.state.read(cx);
+            let win = if state.config.show_live_win_prob_overlay {
+                state.live_win_prob.clone()
+            } else {
+                None
+            };
             (
                 state.config.clone(),
                 state.preview_overlay_mode,
                 state.gold_diff.clone(),
+                win,
             )
         };
 
@@ -55,7 +64,9 @@ impl Render for GoldDiffOverlayView {
             .text_color(theme::text_primary());
 
         match snapshot {
-            Some(snapshot) => render_scoreboard_gold(root, &snapshot, &cfg, vw, s, preview),
+            Some(snapshot) => {
+                render_scoreboard_gold(root, &snapshot, &cfg, vw, s, preview, win.as_ref())
+            }
             None => {
                 let bar_w = 240.0 * s;
                 let bar_x = (vw - bar_w) * 0.5;
@@ -98,10 +109,20 @@ impl BuildOverlayView {
 
 impl Render for BuildOverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (opacity, preview, detail, progress) = {
+        let (opacity, preview, detail, progress, skill, benchmark) = {
             let state = self.state.read(cx);
             let opacity = state.config.overlay_opacity;
             let preview = state.preview_overlay_mode;
+            let skill = if state.config.show_skill_trinket_overlay {
+                state.live_skill_trinket.clone()
+            } else {
+                None
+            };
+            let benchmark = if state.config.show_live_benchmark_overlay {
+                state.live_benchmark.clone()
+            } else {
+                None
+            };
             let detail = state
                 .available_builds
                 .get(state.selected_build_idx)
@@ -130,13 +151,23 @@ impl Render for BuildOverlayView {
                     )
                 });
             let progress = state.build_progress.clone();
-            (opacity, preview, detail, progress)
+            (opacity, preview, detail, progress, skill, benchmark)
         };
 
         div().size_full().p(px(6.)).child(match detail {
-            Some((champion, label, starting, core)) => {
-                build_card(champion, label, starting, core, progress, opacity, preview)
-            }
+            Some((champion, label, starting, core)) => build_card(
+                champion,
+                label,
+                starting,
+                core,
+                BuildCardExtras {
+                    progress,
+                    skill,
+                    benchmark,
+                },
+                opacity,
+                preview,
+            ),
             None => hud_shell(opacity)
                 .justify_center()
                 .child(t("Build advisor appears with a selected build"))
@@ -152,6 +183,7 @@ fn render_scoreboard_gold(
     vw: f32,
     s: f32,
     preview: bool,
+    win: Option<&LiveWinProbability>,
 ) -> gpui::AnyElement {
     let badge_h = 22.0 * s;
 
@@ -259,6 +291,9 @@ fn render_scoreboard_gold(
                     )
                     .child(team_gold_readout(s, chaos_gold)),
             )
+            .when_some(win, |column, prob| {
+                column.child(win_prob_pill(s, cfg.overlay_opacity, prob))
+            })
             .child(
                 div()
                     .text_size(px(10.0 * s))
@@ -365,7 +400,7 @@ fn alpha_hex(hex: u32, opacity: f32) -> Rgba {
 
 fn hud_shell(opacity: f32) -> gpui::Div {
     div()
-        .size_full()
+        .w_full()
         .px(px(12.))
         .py(px(8.))
         .flex()
@@ -378,15 +413,26 @@ fn hud_shell(opacity: f32) -> gpui::Div {
         .text_color(theme::text_primary())
 }
 
+struct BuildCardExtras {
+    progress: Option<yumyum_core::BuildProgress>,
+    skill: Option<SkillAndTrinketAdvice>,
+    benchmark: Option<LiveBenchmark>,
+}
+
 fn build_card(
     champion: String,
     label: String,
     starting: Vec<(String, bool)>,
     core: Vec<(String, bool)>,
-    progress: Option<yumyum_core::BuildProgress>,
+    extras: BuildCardExtras,
     opacity: f32,
     preview: bool,
 ) -> gpui::AnyElement {
+    let BuildCardExtras {
+        progress,
+        skill,
+        benchmark,
+    } = extras;
     let highlight = progress
         .as_ref()
         .map(|progress| progress.highlight)
@@ -447,6 +493,154 @@ fn build_card(
                 .text_color(theme::text_muted())
                 .child(t("Build complete")),
         })
+        .when(skill.is_some() || benchmark.is_some(), |shell| {
+            shell.child(advisor_pills(skill.as_ref(), benchmark.as_ref()))
+        })
+        .into_any_element()
+}
+
+fn win_prob_pill(s: f32, opacity: f32, prob: &LiveWinProbability) -> gpui::Div {
+    let share = prob.ally_share.clamp(0.0, 1.0);
+    let blue = (share * 100.0).round() as i32;
+    let red = 100 - blue;
+    div()
+        .w_full()
+        .px(px(8.0 * s))
+        .py(px(4.0 * s))
+        .rounded(px(999.))
+        .bg(theme::overlay_fill(opacity))
+        .border_1()
+        .border_color(theme::border())
+        .flex()
+        .flex_col()
+        .gap(px(3.0 * s))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0 * s))
+                .text_size(px(11.0 * s))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(
+                    div()
+                        .text_color(theme::blue_order())
+                        .child(t(format!("{blue}% Blue"))),
+                )
+                .child(div().text_color(theme::text_muted()).child(t("·")))
+                .child(
+                    div()
+                        .text_color(theme::red_chaos())
+                        .child(t(format!("{red}% Red"))),
+                ),
+        )
+        .child(tiny_share_bar(s, share))
+}
+
+fn tiny_share_bar(s: f32, share: f32) -> gpui::Div {
+    let share = share.clamp(0.0, 1.0);
+    div()
+        .h(px((4.0 * s).max(3.0)))
+        .w_full()
+        .rounded(px(999.))
+        .overflow_hidden()
+        .flex()
+        .bg(theme::red_chaos())
+        .child(
+            div()
+                .h_full()
+                .flex_grow((share * 100.0).max(0.01))
+                .bg(theme::blue_order()),
+        )
+        .child(div().h_full().flex_grow(((1.0 - share) * 100.0).max(0.01)))
+}
+
+fn advisor_pills(
+    skill: Option<&SkillAndTrinketAdvice>,
+    benchmark: Option<&LiveBenchmark>,
+) -> gpui::AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .when_some(skill, |column, advice| column.child(skill_row(advice)))
+        .when_some(benchmark, |column, bench| {
+            column.child(benchmark_strip(bench))
+        })
+        .into_any_element()
+}
+
+fn skill_row(advice: &SkillAndTrinketAdvice) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .child(skill_pill(advice))
+        .when_some(advice.trinket.as_ref(), |row, hint| {
+            row.child(trinket_pill(hint))
+        })
+}
+
+fn skill_pill(advice: &SkillAndTrinketAdvice) -> gpui::AnyElement {
+    match advice.next_skill {
+        Some(skill) if advice.level_up_now => div()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(999.))
+            .bg(theme::primary())
+            .text_color(theme::primary_fg())
+            .text_xs()
+            .font_weight(gpui::FontWeight::BOLD)
+            .child(t(format!("LEVEL UP {skill}")))
+            .into_any_element(),
+        Some(skill) => div()
+            .text_xs()
+            .text_color(theme::text_muted())
+            .child(t(format!("Next: {skill}")))
+            .into_any_element(),
+        None => div()
+            .text_xs()
+            .text_color(theme::text_muted())
+            .child(t("Skills maxed"))
+            .into_any_element(),
+    }
+}
+
+fn trinket_pill(hint: &TrinketSwapHint) -> gpui::AnyElement {
+    div()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(999.))
+        .bg(theme::secondary())
+        .border_1()
+        .border_color(theme::border())
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme::text_primary())
+        .child(t(format!("Swap to {}", hint.suggested_name)))
+        .into_any_element()
+}
+
+fn benchmark_strip(bench: &LiveBenchmark) -> gpui::AnyElement {
+    let vs = if bench.comparing_opponent {
+        bench.opponent_champion.as_deref().unwrap_or("lane")
+    } else {
+        "role"
+    };
+    let line = format!(
+        "CS/m {} ({} vs {vs}) · GPM {:.0} · KP {} · Vis {}/m",
+        format_one_decimal(bench.cs_per_min),
+        format_signed_one(bench.cs_per_min_delta),
+        bench.gold_per_min,
+        format_percent(bench.kill_participation),
+        format_one_decimal(bench.vision_per_min),
+    );
+    div()
+        .text_xs()
+        .text_color(theme::text_primary())
+        .truncate()
+        .child(t(line))
         .into_any_element()
 }
 

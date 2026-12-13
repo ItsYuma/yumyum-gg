@@ -210,6 +210,15 @@ pub struct AppConfig {
     pub gold_diff_mode: OverlayDisplayMode,
     pub build_overlay_enabled: bool,
     pub build_overlay_mode: OverlayDisplayMode,
+    /// Win-probability pill on the gold diff overlay.
+    #[serde(default = "default_enabled")]
+    pub show_live_win_prob_overlay: bool,
+    /// CS, gold, kill participation, and vision strip on the build advisor.
+    #[serde(default = "default_enabled")]
+    pub show_live_benchmark_overlay: bool,
+    /// Skill-up and trinket swap pills on the build advisor.
+    #[serde(default = "default_enabled")]
+    pub show_skill_trinket_overlay: bool,
     pub overlay_opacity: f32,
     /// Scoreboard alignment calibration (reference 1080p coordinates scaled by game height).
     pub scoreboard_scale: f32,
@@ -285,6 +294,9 @@ impl Default for AppConfig {
             gold_diff_mode: OverlayDisplayMode::Hold,
             build_overlay_enabled: true,
             build_overlay_mode: OverlayDisplayMode::Hold,
+            show_live_win_prob_overlay: true,
+            show_live_benchmark_overlay: true,
+            show_skill_trinket_overlay: true,
             overlay_opacity: 0.92,
             scoreboard_scale: 1.0,
             scoreboard_offset_x: 0,
@@ -425,5 +437,26 @@ mod tests {
         );
         let encoded = serde_json::to_value(DataSourceMode::YumyumApiOnly).unwrap();
         assert_eq!(encoded, serde_json::json!("yumyum_api_only"));
+    }
+
+    #[test]
+    fn live_overlay_toggles_default_on_and_accept_explicit_false() {
+        let cfg = AppConfig::default();
+        assert!(cfg.show_live_win_prob_overlay);
+        assert!(cfg.show_live_benchmark_overlay);
+        assert!(cfg.show_skill_trinket_overlay);
+
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.show_live_win_prob_overlay);
+        assert!(legacy.show_live_benchmark_overlay);
+        assert!(legacy.show_skill_trinket_overlay);
+
+        let off: AppConfig = serde_json::from_str(
+            r#"{"show_live_win_prob_overlay":false,"show_live_benchmark_overlay":false,"show_skill_trinket_overlay":false}"#,
+        )
+        .unwrap();
+        assert!(!off.show_live_win_prob_overlay);
+        assert!(!off.show_live_benchmark_overlay);
+        assert!(!off.show_skill_trinket_overlay);
     }
 }

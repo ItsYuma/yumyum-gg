@@ -396,7 +396,9 @@ async fn walk_regions_concurrent(
     let stop_signal = Arc::clone(&stop);
     let signal_task = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("yumyum-collector: Ctrl+C received; finishing in-flight match and exporting snapshots...");
+            eprintln!(
+                "yumyum-collector: Ctrl+C received; finishing in-flight match and exporting snapshots..."
+            );
             stop_signal.store(true, Ordering::SeqCst);
         }
     });
@@ -495,9 +497,7 @@ async fn walk_cluster(
     while !stop.load(Ordering::Acquire) && collected.load(Ordering::Acquire) < target {
         let next = lock_db(db).next_puuid_for_regions(cluster_regions)?;
         let Some((puuid, region_id)) = next else {
-            println!(
-                "yumyum-collector: [{cluster}] stopped; no unexpanded players left"
-            );
+            println!("yumyum-collector: [{cluster}] stopped; no unexpanded players left");
             break;
         };
         let region = parse_region(&region_id)?;

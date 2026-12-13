@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use tokio::sync::{RwLock, mpsc, watch};
-use yumyum_core::{AppConfig, AppRuntimeEvent, ChampionCatalog, ItemCatalog, OverlayDisplayMode};
+use yumyum_core::{
+    AppConfig, AppRuntimeEvent, ChampionCatalog, ItemCatalog, OverlayDisplayMode, RuneTreeCatalog,
+};
 use yumyum_providers::HybridProvider;
 use yumyum_riot::{
     DataDragonClient, parse_champion_catalog_json, parse_item_catalog_json, spawn_riot_supervisor,
@@ -49,7 +51,7 @@ fn boot() -> anyhow::Result<()> {
     theme::set_profile_win_color(config.profile_win_color);
     theme::set_profile_loss_color(config.profile_loss_color);
     let icons = icons::IconStore::open_default();
-    let (items, champions, patch) = load_cached_catalogs(&storage);
+    let (items, champions, runes, patch) = load_cached_catalogs(&storage);
     let item_catalog = Arc::new(RwLock::new(items));
     let champ_catalog = Arc::new(std::sync::RwLock::new(champions));
     let provider = Arc::new(HybridProvider::with_storage(
@@ -119,6 +121,7 @@ fn boot() -> anyhow::Result<()> {
             lcu_slot,
             item_catalog,
             champ_catalog,
+            rune_catalog: runes,
             lane_swaps,
             config_tx,
             ui_tx,
@@ -154,9 +157,12 @@ fn initial_hold(config: &AppConfig) -> bool {
     gold || build
 }
 
-fn load_cached_catalogs(storage: &Storage) -> (ItemCatalog, ChampionCatalog, String) {
+fn load_cached_catalogs(
+    storage: &Storage,
+) -> (ItemCatalog, ChampionCatalog, RuneTreeCatalog, String) {
     let mut items = ItemCatalog::default();
     let mut champions = ChampionCatalog::default();
+    let mut runes = RuneTreeCatalog::builtin();
     let mut patch = "syncing".to_string();
     match storage.get_ddragon_cache("items", None) {
         Ok(Some((cached_patch, json))) => {
@@ -177,7 +183,21 @@ fn load_cached_catalogs(storage: &Storage) -> (ItemCatalog, ChampionCatalog, Str
         Ok(None) => {}
         Err(err) => tracing::warn!("champion cache read failed: {err:#}"),
     }
-    (items, champions, patch)
+    if let Some(catalog) = cached_rune_catalog(storage, None) {
+        runes = catalog;
+    }
+    (items, champions, runes, patch)
+}
+
+fn cached_rune_catalog(storage: &Storage, patch: Option<&str>) -> Option<RuneTreeCatalog> {
+    match storage.get_ddragon_cache("runes", patch) {
+        Ok(Some((_, json))) => RuneTreeCatalog::from_ddragon_json(&json).ok(),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!("rune cache read failed: {err:#}");
+            None
+        }
+    }
 }
 
 async fn sync_ddragon(
@@ -203,6 +223,7 @@ async fn sync_ddragon(
     };
     provider.set_ddragon_patch(latest.clone());
     let mut changed = false;
+    let mut runes_changed = false;
     match storage.get_ddragon_cache("items", Some(&latest)) {
         Ok(Some((_, json))) => {
             if let Ok(catalog) = parse_item_catalog_json(&latest, &json) {
@@ -239,7 +260,39 @@ async fn sync_ddragon(
             Err(err) => tracing::warn!("champion catalog download failed: {err:#}"),
         },
     }
-    if changed {
-        let _ = tx.send(AppEvent::CatalogReady(latest)).await;
+    let runes = resolve_rune_catalog(&storage, &client, &latest, &mut runes_changed).await;
+    if changed || runes_changed {
+        let _ = tx
+            .send(AppEvent::CatalogReady {
+                patch: latest,
+                runes,
+            })
+            .await;
     }
+}
+
+async fn resolve_rune_catalog(
+    storage: &Storage,
+    client: &DataDragonClient,
+    patch: &str,
+    changed: &mut bool,
+) -> RuneTreeCatalog {
+    if let Some(catalog) = cached_rune_catalog(storage, Some(patch)) {
+        *changed = true;
+        return catalog;
+    }
+    let (catalog, raw) = client.fetch_rune_catalog_with_raw(patch).await;
+    if let Some(raw) = raw {
+        if let Err(err) = storage.set_ddragon_cache("runes", patch, &raw) {
+            tracing::warn!("rune cache write failed: {err:#}");
+        }
+        *changed = true;
+        return catalog;
+    }
+    if let Some(catalog) = cached_rune_catalog(storage, None) {
+        *changed = true;
+        return catalog;
+    }
+    tracing::warn!("rune catalog unavailable, keeping built-in trees");
+    RuneTreeCatalog::builtin()
 }

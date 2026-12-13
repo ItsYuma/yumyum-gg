@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{Rgba, rgb};
-use yumyum_core::{ProfileLossColor, ProfileWinColor, ThemeId};
+use yumyum_core::{ProfileLossColor, ProfileWinColor, ThemeId, TierGrade};
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static PROFILE_WIN_COLOR: AtomicU8 = AtomicU8::new(0);
@@ -425,6 +425,43 @@ pub fn signed_delta_color(value: i32) -> Rgba {
     }
 }
 
+/// Badge fill, ink, and hairline for a tier grade.
+///
+/// `Z` is prestige violet, `S` gold, `A` emerald, `B` azure, `C` slate, and
+/// `D` coral. Paper uses darker inks so each grade stays at least 4.5:1 on
+/// both the alabaster page and the white card.
+#[allow(dead_code)]
+pub fn tier_grade_colors(grade: TierGrade) -> (Rgba, Rgba, Rgba) {
+    tier_grade_colors_for(active_theme(), grade)
+}
+
+fn tier_grade_colors_for(id: ThemeId, grade: TierGrade) -> (Rgba, Rgba, Rgba) {
+    let ink = tier_grade_ink_hex_for(id, grade);
+    (with_alpha(ink, 0.12), rgb(ink), with_alpha(ink, 0.38))
+}
+
+fn tier_grade_ink_hex_for(id: ThemeId, grade: TierGrade) -> u32 {
+    if light_surface(id) {
+        match grade {
+            TierGrade::Z => 0x6B21A8,
+            TierGrade::S => 0x92400E,
+            TierGrade::A => 0x065F46,
+            TierGrade::B => 0x1D4ED8,
+            TierGrade::C => 0x44403C,
+            TierGrade::D => 0xBE123C,
+        }
+    } else {
+        match grade {
+            TierGrade::Z => 0xC084FC,
+            TierGrade::S => 0xFBBF24,
+            TierGrade::A => 0x34D399,
+            TierGrade::B => 0x60A5FA,
+            TierGrade::C => 0xA8A29E,
+            TierGrade::D => 0xFB7185,
+        }
+    }
+}
+
 pub fn overlay_fill(opacity: f32) -> Rgba {
     with_alpha(palette().card, opacity)
 }
@@ -522,6 +559,56 @@ mod tests {
         assert_eq!(red_chaos_hex_for(ThemeId::Paper), RED_CHAOS_INK);
         assert_ne!(BLUE_ORDER_INK, BLUE_ORDER);
         assert_ne!(RED_CHAOS_INK, RED_CHAOS);
+    }
+
+    #[test]
+    fn tier_grade_ink_clears_card_and_background_on_every_theme() {
+        for id in ThemeId::ALL {
+            let palette = palette_for(*id);
+            let mut inks = [0u32; yumyum_core::TierGrade::ALL.len()];
+            for (index, grade) in yumyum_core::TierGrade::ALL.into_iter().enumerate() {
+                let ink = tier_grade_ink_hex_for(*id, grade);
+                assert!(
+                    contrast(ink, palette.background) >= 4.5,
+                    "{id:?} {grade:?} ink {ink:#08X} on background is below 4.5:1"
+                );
+                assert!(
+                    contrast(ink, palette.card) >= 4.5,
+                    "{id:?} {grade:?} ink {ink:#08X} on card is below 4.5:1"
+                );
+                let (bg, fg, border) = tier_grade_colors_for(*id, grade);
+                assert_eq!(fg, rgb(ink));
+                assert!((bg.a - 0.12).abs() < 1.0e-4);
+                assert!((border.a - 0.38).abs() < 1.0e-4);
+                inks[index] = ink;
+            }
+            for left in 0..inks.len() {
+                for right in (left + 1)..inks.len() {
+                    assert_ne!(inks[left], inks[right], "{id:?} tier inks must be distinct");
+                }
+            }
+        }
+        assert_eq!(
+            tier_grade_ink_hex_for(ThemeId::Graphite, yumyum_core::TierGrade::Z),
+            0xC084FC
+        );
+        assert_eq!(
+            tier_grade_ink_hex_for(ThemeId::Paper, yumyum_core::TierGrade::Z),
+            0x6B21A8
+        );
+        let active = tier_grade_colors(yumyum_core::TierGrade::A);
+        assert_eq!(
+            active,
+            tier_grade_colors_for(active_theme(), yumyum_core::TierGrade::A)
+        );
+        assert_eq!(
+            tier_grade_ink_hex_for(ThemeId::Atelier, yumyum_core::TierGrade::Z),
+            tier_grade_ink_hex_for(ThemeId::Nordic, yumyum_core::TierGrade::Z)
+        );
+        assert_ne!(
+            tier_grade_ink_hex_for(ThemeId::Paper, yumyum_core::TierGrade::S),
+            tier_grade_ink_hex_for(ThemeId::Graphite, yumyum_core::TierGrade::S)
+        );
     }
 
     fn contrast(a: u32, b: u32) -> f32 {

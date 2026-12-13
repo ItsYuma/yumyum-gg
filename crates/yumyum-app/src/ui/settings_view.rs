@@ -37,6 +37,9 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             scoreboard_right_col_x: state.config.scoreboard_right_col_x,
             gold_on_screen: state.gold_overlay_visible,
             build_on_screen: state.build_overlay_visible,
+            live_win: state.config.show_live_win_prob_overlay,
+            live_benchmark: state.config.show_live_benchmark_overlay,
+            skill_trinket: state.config.show_skill_trinket_overlay,
             auto_runes: state.config.auto_import_runes,
             auto_items: state.config.auto_import_items,
             auto_spells: state.config.auto_import_spells,
@@ -106,6 +109,9 @@ struct SettingsModel {
     scoreboard_right_col_x: f32,
     gold_on_screen: bool,
     build_on_screen: bool,
+    live_win: bool,
+    live_benchmark: bool,
+    skill_trinket: bool,
     auto_runes: bool,
     auto_items: bool,
     auto_spells: bool,
@@ -542,6 +548,27 @@ fn overlay_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyE
         } else {
             "Build advisor is hidden"
         }))
+        .child(toggle_line(
+            "live-win",
+            "Live win probability",
+            model.live_win,
+            cx,
+            |state, enabled, cx| state.set_live_win_prob_overlay(enabled, cx),
+        ))
+        .child(toggle_line(
+            "live-bench",
+            "Live perf benchmark",
+            model.live_benchmark,
+            cx,
+            |state, enabled, cx| state.set_live_benchmark_overlay(enabled, cx),
+        ))
+        .child(toggle_line(
+            "live-skill",
+            "Skill-up & trinket hints",
+            model.skill_trinket,
+            cx,
+            |state, enabled, cx| state.set_skill_trinket_overlay(enabled, cx),
+        ))
         .child(section_label("OPACITY"))
         .child(
             div()
