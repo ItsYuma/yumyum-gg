@@ -2338,7 +2338,7 @@ fn match_card(
         .child(champ_avatar)
         .child(rune_spell_grid);
 
-    // Zone 3: KDA (w136)
+    // Zone 3: KDA (w160)
     let secondary_stat = if summary.queue.is_aram() && summary.vision_score == 0 {
         format!("{} KP", format_percent(summary.kill_participation))
     } else {
@@ -2346,7 +2346,7 @@ fn match_card(
     };
 
     let zone_kda = div()
-        .w(px(136.))
+        .w(px(160.))
         .flex_shrink_0()
         .flex()
         .flex_col()
