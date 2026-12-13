@@ -368,22 +368,10 @@ fn brand_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> im
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(0.))
                         .text_size(px(13.))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::foreground())
-                                .child(t("Bao")),
-                        )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(theme::muted_fg())
-                                .child(t(".gg")),
-                        ),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
+                        .child(t("YumBao")),
                 ),
         )
         .child(

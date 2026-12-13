@@ -246,7 +246,7 @@ fn hero(
             outcome_color
         };
         div()
-            .w(px(96.))
+            .w(px(76.))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -263,7 +263,9 @@ fn hero(
                 .w_full()
                 .bg(tint)
                 .px(px(20.))
-                .when(!narrow, |row| row.h(px(88.)).flex().items_center())
+                .when(!narrow, |row| {
+                    row.min_h(px(88.)).py(px(12.)).flex().items_center()
+                })
                 .when(narrow, |row| {
                     row.py(px(14.)).flex().flex_wrap().items_center().gap(px(16.))
                 })
@@ -289,11 +291,11 @@ fn hero(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(240.))
+                        .min_w(px(0.))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(16.))
+                        .gap(px(12.))
                         .when_some(player, |row, p| {
                             row.child(stat_strip(p, summary.duration_secs))
                         })
@@ -305,7 +307,7 @@ fn hero(
 
 fn hero_divider() -> AnyElement {
     div()
-        .mx(px(20.))
+        .mx(px(14.))
         .w(px(1.))
         .h(px(48.))
         .bg(theme::border_subtle())
@@ -329,11 +331,11 @@ fn hero_identity(
     let badge = player.and_then(|p| p.badge);
 
     div()
-        .flex_1()
-        .min_w(px(240.))
+        .w(px(230.))
+        .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(14.))
+        .gap(px(12.))
         .child(
             div()
                 .relative()
@@ -419,7 +421,7 @@ fn hero_identity(
 fn lp_zone(model: &PostGameModel, summary: &PostGameSummary) -> AnyElement {
     if summary.lp_delta.is_none() && summary.lp_pending {
         return div()
-            .w(px(180.))
+            .w(px(148.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -449,7 +451,7 @@ fn lp_zone(model: &PostGameModel, summary: &PostGameSummary) -> AnyElement {
     };
 
     div()
-        .w(px(180.))
+        .w(px(148.))
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -506,12 +508,13 @@ fn stat_strip(player: &PostGamePlayer, duration_secs: u32) -> AnyElement {
         .flex()
         .items_start()
         .flex_wrap()
-        .gap(px(20.))
+        .gap(px(16.))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(stat_label("KDA"))
                 .child(stat_value(format!(
                     "{} / {} / {}",
@@ -522,14 +525,16 @@ fn stat_strip(player: &PostGamePlayer, duration_secs: u32) -> AnyElement {
                         .font_family(theme::mono())
                         .text_size(px(11.))
                         .text_color(theme::muted_fg())
-                        .child(t(format!("{kda_ratio:.2}"))),
+                        .whitespace_nowrap()
+                        .child(t(format!("{kda_ratio:.2} KDA"))),
                 ),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(stat_label("CS"))
                 .child(
                     div()
@@ -542,23 +547,26 @@ fn stat_strip(player: &PostGamePlayer, duration_secs: u32) -> AnyElement {
                                 .font_family(theme::mono())
                                 .text_size(px(12.))
                                 .text_color(theme::muted_fg())
+                                .whitespace_nowrap()
                                 .child(t(format!("({cs_per_min:.1}/m)"))),
                         ),
                 ),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(stat_label("DMG"))
                 .child(stat_value(format_gold(player.damage_dealt))),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(stat_label("Vision"))
                 .child(stat_value(player.vision_score.to_string())),
         )

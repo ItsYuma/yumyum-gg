@@ -98,7 +98,7 @@ fn normalize_sha(value: &str) -> Option<String> {
     }
 }
 
-/// Embeds `assets/icon.ico` as Win32 icon resource ID 1 so Explorer, the
+/// Embeds `assets/yumbao-icon.ico` as Win32 icon resource ID 1 so Explorer, the
 /// taskbar, and `gpui_platform_windows::load_icon()` all pick it up.
 fn embed_windows_icon() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
@@ -110,7 +110,7 @@ fn embed_windows_icon() {
     let manifest_dir = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by Cargo"),
     );
-    let ico_path = manifest_dir.join("../../assets/icon.ico");
+    let ico_path = manifest_dir.join("../../assets/yumbao-icon.ico");
     println!("cargo:rerun-if-changed={}", ico_path.display());
 
     let ico = std::fs::read(&ico_path)

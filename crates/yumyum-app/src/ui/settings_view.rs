@@ -229,7 +229,7 @@ fn updates_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> A
                                         .text_size(px(14.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::foreground())
-                                        .child(t(format!("Bao.gg v{}", update::version_label()))),
+                                        .child(t(format!("YumBao v{}", update::version_label()))),
                                 )
                                 .when(update_ready, |row| {
                                     row.child(shadcn::tag_pill(ready_pill_text, TagTone::Positive))
@@ -422,7 +422,7 @@ fn mini_window_preview(p: ThemePalette) -> AnyElement {
                                 .text_size(px(7.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.foreground))
-                                .child(t("Bao.gg")),
+                                .child(t("YumBao")),
                         ),
                 )
                 .child(
@@ -962,7 +962,7 @@ fn performance_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) 
             .child(shadcn::setting_row(
                 "LCD poll interval",
                 Some(t(
-                    "How often Bao.gg samples the local Live Client Data endpoint.",
+                    "How often YumBao samples the local Live Client Data endpoint.",
                 )),
                 poll_seg,
                 false,
@@ -1307,7 +1307,7 @@ fn auto_import_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) 
 
     shadcn::section(
         "Auto-import",
-        "When a champ-select build changes, Bao.gg writes only the pieces you enable: one rune page, the item set, and the current spell selection.",
+        "When a champ-select build changes, YumBao writes only the pieces you enable: one rune page, the item set, and the current spell selection.",
         div()
             .flex()
             .flex_col()
@@ -1556,7 +1556,7 @@ fn footer(connected: bool) -> AnyElement {
                 .py(px(16.))
                 .text_size(px(11.))
                 .text_color(theme::subtle_fg())
-                .child(t(format!("Bao.gg Desktop App · Windows x64 · {conn}"))),
+                .child(t(format!("YumBao Desktop App · Windows x64 · {conn}"))),
         )
         .into_any_element()
 }

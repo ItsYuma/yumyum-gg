@@ -2126,8 +2126,7 @@ fn match_card(
     let match_id_for_toggle = summary.match_id.clone();
 
     let compact = tier == LayoutTier::Compact;
-    let items_w = if tier == LayoutTier::Wide { 136.0 } else { 128.0 };
-    let roster_w = if tier == LayoutTier::Wide { 218.0 } else { 188.0 };
+    let items_w = 124.0;
 
     let champ_icon = model
         .icons
@@ -2167,9 +2166,9 @@ fn match_card(
         None
     };
 
-    // Zone 1: Meta (w112)
+    // Zone 1: Meta (w96)
     let zone_meta = div()
-        .w(px(112.))
+        .w(px(96.))
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -2331,15 +2330,15 @@ fn match_card(
         );
 
     let zone_champ = div()
-        .w(px(132.))
+        .w(px(110.))
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(6.))
         .child(champ_avatar)
         .child(rune_spell_grid);
 
-    // Zone 3: KDA (w156)
+    // Zone 3: KDA (w136)
     let secondary_stat = if summary.queue.is_aram() && summary.vision_score == 0 {
         format!("{} KP", format_percent(summary.kill_participation))
     } else {
@@ -2347,7 +2346,7 @@ fn match_card(
     };
 
     let zone_kda = div()
-        .w(px(156.))
+        .w(px(136.))
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -2404,13 +2403,13 @@ fn match_card(
             )
         });
 
-    // Zone 4: Items — 4x2 grid of 24x24 radius-5 gap 3 (row 1: 0..4 + trinket; row 2: 4..6 + 2 empty)
+    // Zone 4: Items — 4x2 grid of 22x22 radius-5 gap 3 (row 1: 0..4 + trinket; row 2: 4..6 + 2 empty)
     let item_slot = |slot_idx: usize| -> AnyElement {
         let item_id = summary.items.get(slot_idx).copied().unwrap_or(0);
         if item_id > 0 {
             framed_icon(
                 model.icons.as_ref().and_then(|icons| icons.item(item_id)),
-                24.,
+                22.,
                 5.,
                 theme::border(),
                 theme::secondary(),
@@ -2421,8 +2420,8 @@ fn match_card(
             )
         } else {
             div()
-                .w(px(24.))
-                .h(px(24.))
+                .w(px(22.))
+                .h(px(22.))
                 .rounded(px(5.))
                 .bg(theme::muted_bg())
                 .flex_shrink_0()
@@ -2436,7 +2435,7 @@ fn match_card(
                 .icons
                 .as_ref()
                 .and_then(|icons| icons.item(summary.trinket_id)),
-            24.,
+            22.,
             5.,
             theme::border(),
             theme::secondary(),
@@ -2447,8 +2446,8 @@ fn match_card(
         )
     } else {
         div()
-            .w(px(24.))
-            .h(px(24.))
+            .w(px(22.))
+            .h(px(22.))
             .rounded(px(5.))
             .bg(theme::muted_bg())
             .flex_shrink_0()
@@ -2457,8 +2456,8 @@ fn match_card(
 
     let empty_slot = || {
         div()
-            .w(px(24.))
-            .h(px(24.))
+            .w(px(22.))
+            .h(px(22.))
             .rounded(px(5.))
             .bg(theme::muted_bg())
             .flex_shrink_0()
@@ -2492,14 +2491,14 @@ fn match_card(
                 .child(empty_slot()),
         );
 
-    // Zone 5: Score ring (w44)
+    // Zone 5: Score ring (w40)
     let ring_col = if summary.is_remake {
         theme::muted_fg()
     } else {
         outcome_color
     };
     let zone_ring = div()
-        .w(px(44.))
+        .w(px(40.))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -2509,7 +2508,6 @@ fn match_card(
         });
 
     let chevron = div()
-        .ml_auto()
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -2550,10 +2548,10 @@ fn match_card(
     let row = if !compact {
         base_row
             .h(px(96.))
-            .px(px(16.))
+            .px(px(12.))
             .flex()
             .items_center()
-            .gap(px(16.))
+            .gap(px(10.))
             .child(zone_meta)
             .child(zone_champ)
             .child(zone_kda)
@@ -2565,14 +2563,13 @@ fn match_card(
                 sorted_roster,
                 model,
                 profile,
-                roster_w,
                 cx,
             ))
             .child(chevron)
     } else {
         base_row
             .min_h(px(96.))
-            .px(px(16.))
+            .px(px(12.))
             .py(px(10.))
             .flex()
             .flex_col()
@@ -2582,12 +2579,12 @@ fn match_card(
                     .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .child(zone_meta)
                     .child(zone_champ)
                     .child(zone_kda)
                     .child(zone_ring)
-                    .child(chevron),
+                    .child(div().ml_auto().child(chevron)),
             )
             .child(zone_items)
     };
@@ -2612,13 +2609,12 @@ fn participants_grid(
     sorted_roster: &(Vec<usize>, Vec<usize>),
     model: &ProfileModel,
     profile: &PlayerProfile,
-    width: f32,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     if summary.participants.is_empty() {
         return div()
-            .w(px(width))
-            .flex_shrink_0()
+            .flex_1()
+            .min_w(px(120.))
             .flex()
             .items_center()
             .justify_center()
@@ -2650,6 +2646,7 @@ fn participants_grid(
         div()
             .flex_1()
             .min_w(px(0.))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(1.))
@@ -2661,8 +2658,9 @@ fn participants_grid(
     let red_col = render_team(&sorted_roster.1, &mut row_counter);
 
     div()
-        .w(px(width))
-        .flex_shrink_0()
+        .flex_1()
+        .min_w(px(140.))
+        .overflow_hidden()
         .flex()
         .items_start()
         .gap(px(6.))
@@ -2725,6 +2723,9 @@ fn participant_chip(
         .child(t(display));
 
     let base = div()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
         .h(px(15.))
         .px(px(2.))
         .rounded(px(3.))

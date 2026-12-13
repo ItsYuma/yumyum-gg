@@ -110,7 +110,7 @@ pub(crate) fn phase_summary(phase: &UpdatePhase) -> String {
         UpdatePhase::Idle => "Check GitHub for a newer Windows build.".into(),
         UpdatePhase::Checking { .. } => "Checking GitHub…".into(),
         UpdatePhase::Downloading(_) => {
-            "Downloading the update. Bao.gg will restart when it finishes.".into()
+            "Downloading the update. YumBao will restart when it finishes.".into()
         }
         UpdatePhase::Failed { message, .. } => message.clone(),
         UpdatePhase::Ready(offer) => offer.summary.clone(),

@@ -1292,9 +1292,9 @@ fn radar_column(model: &DraftModel, analysis: &DraftAnalysis, content_w: f32) ->
         .map(|axis| (axis.label, axis.blue_share))
         .collect();
     let (col_w, radar_size) = if content_w >= 1180.0 {
-        (224.0, 176.0)
+        (264.0, 152.0)
     } else {
-        (196.0, 148.0)
+        (248.0, 136.0)
     };
     let mut column = div()
         .w(px(col_w))
@@ -1361,9 +1361,9 @@ fn lower_stage(
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let picking = model.picking();
-    let cols = if content_w >= 1180.0 {
+    let cols = if content_w >= 1080.0 {
         5
-    } else if content_w >= 900.0 {
+    } else if content_w >= 860.0 {
         4
     } else {
         3
@@ -1575,13 +1575,13 @@ fn suggestion_strip(
     }
 
     let inner_w = (content_w.min(1280.0) - 32.0).max(280.0);
-    let tile_w = ((inner_w - 10.0 * (cols.saturating_sub(1) as f32)) / cols as f32).max(176.0);
+    let tile_w = ((inner_w - 8.0 * (cols.saturating_sub(1) as f32)) / cols as f32).max(148.0);
 
     if model.meta_loading && analysis.suggestions.is_empty() {
         return div()
             .w_full()
             .flex()
-            .gap(px(10.))
+            .gap(px(8.))
             .children((0..cols).map(|i| shadcn::skeleton(("draft-skel", i), tile_w, 96., 10.)))
             .into_any_element();
     }
@@ -1612,8 +1612,8 @@ fn suggestion_strip(
         .w_full()
         .min_w(px(0.))
         .flex()
-        .flex_wrap()
-        .gap(px(10.))
+        .when(show_all, |row| row.flex_wrap())
+        .gap(px(8.))
         .children(shown.into_iter().enumerate().map(|(index, suggestion)| {
             suggestion_tile(model, suggestion, index, tile_w, !show_all, cx)
         }))
@@ -1690,10 +1690,10 @@ fn suggestion_tile(
 
     div()
         .id(("draft-pick-tile", index))
-        .when(single_row, |tile| tile.flex_1().min_w(px(160.)))
+        .when(single_row, |tile| tile.flex_1().min_w(px(148.)))
         .when(!single_row, |tile| tile.w(px(tile_w)).flex_shrink_0())
         .h(px(96.))
-        .p(px(12.))
+        .p(px(10.))
         .rounded(px(10.))
         .bg(theme::secondary())
         .hover(|style| style.bg(theme::accent()))
@@ -1704,8 +1704,8 @@ fn suggestion_tile(
         }))
         .flex()
         .items_center()
-        .gap(px(12.))
-        .child(square_portrait(&face, 60., 8.))
+        .gap(px(10.))
+        .child(square_portrait(&face, 52., 8.))
         .child(
             div()
                 .flex_1()

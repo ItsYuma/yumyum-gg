@@ -1539,7 +1539,7 @@ pub fn radar_vertex(share: f32, index: usize, count: usize) -> (f32, f32) {
     (50.0 + radius * angle.cos(), 50.0 + radius * angle.sin())
 }
 
-const RADAR_LABEL_W: f32 = 84.0;
+const RADAR_LABEL_W: f32 = 64.0;
 const RADAR_LABEL_H: f32 = 26.0;
 
 struct RadarFrame {
@@ -1558,7 +1558,7 @@ fn radar_frame(size: f32, count: usize) -> RadarFrame {
     for index in 0..count {
         let angle = -PI * 0.5 + TAU * (index as f32 / count as f32);
         let (cos, sin) = (angle.cos(), angle.sin());
-        let reach = size * 0.43 + 8.0;
+        let reach = size * 0.42 + 4.0;
         let ax = size * 0.5 + reach * cos;
         let ay = size * 0.5 + reach * sin;
         let left = if cos > 0.30 {

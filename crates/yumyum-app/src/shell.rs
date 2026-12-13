@@ -545,7 +545,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
         titlebar: Some(gpui::TitlebarOptions {
-            title: Some("Bao.gg".into()),
+            title: Some("YumBao".into()),
             appears_transparent: true,
             traffic_light_position: None,
         }),
