@@ -201,6 +201,8 @@ pub fn profile_view(
                 cache,
                 visible_matches,
                 show_all_pool,
+                view.profile_lp_timeframe,
+                view.profile_lp_hover_idx,
                 tier,
                 content_w,
                 cx,
@@ -582,6 +584,8 @@ fn loaded_profile(
     cache: &ProfileComputedCache,
     visible_matches: usize,
     show_all_pool: bool,
+    lp_timeframe: Option<charts::LpTimeframe>,
+    lp_hover_idx: Option<usize>,
     tier: LayoutTier,
     content_w: f32,
     cx: &mut Context<MainWindowView>,
@@ -635,7 +639,7 @@ fn loaded_profile(
                     .when_some(live_dashboard(model, cx), |col, card| col.child(card))
                     .when_some(error_banner, |col, el| col.child(el))
                     .child(solo_rank_card(model, solo))
-                    .child(lp_trend_card(model, cache))
+                    .child(lp_trend_card(model, cache, lp_timeframe, lp_hover_idx, cx))
                     .child(compact_rank_card(model, "Ranked Flex", flex))
                     .children(other.iter().map(|rank| {
                         compact_rank_card(model, rank.queue.label(), Some(*rank))
@@ -684,17 +688,19 @@ fn loaded_profile(
                         .flex()
                         .items_start()
                         .gap(px(16.))
-                        .child(left_sidebar(
-                            model,
-                            profile,
-                            cache,
-                            solo,
-                            flex,
-                            &other,
-                            sidebar_w,
-                            show_all_pool,
-                            cx,
-                        ))
+                    .child(left_sidebar(
+                        model,
+                        profile,
+                        cache,
+                        solo,
+                        flex,
+                        &other,
+                        sidebar_w,
+                        show_all_pool,
+                        lp_timeframe,
+                        lp_hover_idx,
+                        cx,
+                    ))
                         .child(match_history_column(
                             model,
                             profile,
@@ -1029,6 +1035,8 @@ fn left_sidebar(
     other: &[&RankedEntry],
     width: f32,
     show_all_pool: bool,
+    lp_timeframe: Option<charts::LpTimeframe>,
+    lp_hover_idx: Option<usize>,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     div()
@@ -1038,7 +1046,7 @@ fn left_sidebar(
         .flex_col()
         .gap(px(12.))
         .child(solo_rank_card(model, solo))
-        .child(lp_trend_card(model, cache))
+        .child(lp_trend_card(model, cache, lp_timeframe, lp_hover_idx, cx))
         .child(compact_rank_card(model, "Ranked Flex", flex))
         .children(
             other
@@ -1189,88 +1197,112 @@ fn solo_rank_card(model: &ProfileModel, rank: Option<&RankedEntry>) -> AnyElemen
         .into_any_element()
 }
 
-fn lp_trend_card(model: &ProfileModel, cache: &ProfileComputedCache) -> AnyElement {
+fn lp_trend_card(
+    model: &ProfileModel,
+    cache: &ProfileComputedCache,
+    lp_timeframe: Option<charts::LpTimeframe>,
+    lp_hover_idx: Option<usize>,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
     let series = &cache.rank_progression;
-    let has_curve = series.points.len() >= 2;
-    let delta_30d = series.delta_30d;
-    let delta_7d = series.delta_7d;
+    let active_tf = lp_timeframe.unwrap_or_else(|| charts::default_lp_timeframe(&series.points));
+    let filtered = charts::filter_lp_points_by_timeframe(&series.points, active_tf);
+    let has_curve = filtered.len() >= 2;
+    let net_delta = charts::series_net_delta(&filtered);
 
-    let rank_icons: Vec<(usize, Option<PathBuf>)> = series
-        .tier_bands
+    let now_epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let rank_icons: Vec<(usize, Option<PathBuf>)> = charts::RANK_TIERS
         .iter()
-        .map(|&(tier_idx, tier_name, _)| {
+        .enumerate()
+        .map(|(tier_idx, tier_name)| {
             let path = model.icons.as_ref().and_then(|icons| icons.rank(tier_name));
             (tier_idx, path)
         })
         .collect();
 
-    let delta_cell = |label: &'static str, delta: Option<i32>| -> AnyElement {
+    let mut tf_toggle = shadcn::segmented(false);
+    for (idx, tf) in charts::LpTimeframe::ALL.iter().copied().enumerate() {
+        tf_toggle = tf_toggle.child(shadcn::segment(
+            ("lp-tf", idx),
+            tf.label(),
+            tf == active_tf,
+            cx.listener(move |this, _, _, cx| {
+                this.profile_lp_timeframe = Some(tf);
+                this.profile_lp_hover_idx = None;
+                cx.notify();
+            }),
+        ));
+    }
+
+    let delta_pill = net_delta.map(|lp| {
+        let (arrow, col) = if lp >= 0 {
+            ("▲", theme::green_win())
+        } else {
+            ("▼", theme::red_chaos())
+        };
         div()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(1.))
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(theme::subtle_fg())
-                    .child(t(label)),
-            )
-            .child(match delta {
-                Some(lp) => {
-                    let (arrow, col) = if lp >= 0 {
-                        ("▲", theme::green_win())
-                    } else {
-                        ("▼", theme::destructive())
-                    };
-                    div()
-                        .font_family(theme::mono())
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(col)
-                        .child(t(format!("{arrow} {} LP", format_signed(lp))))
-                        .into_any_element()
-                }
-                None => div()
-                    .font_family(theme::mono())
-                    .text_size(px(12.))
-                    .text_color(theme::subtle_fg())
-                    .child(t("—"))
-                    .into_any_element(),
-            })
+            .font_family(theme::mono())
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(col)
+            .child(t(format!("{arrow} {} LP", format_signed(lp))))
             .into_any_element()
+    });
+
+    let view_weak = cx.weak_entity();
+    let on_hover = move |idx: Option<usize>, cx: &mut gpui::App| {
+        view_weak
+            .update(cx, |this, cx| {
+                if this.profile_lp_hover_idx != idx {
+                    this.profile_lp_hover_idx = idx;
+                    cx.notify();
+                }
+            })
+            .ok();
     };
 
     shadcn::card()
         .flex_shrink_0()
-        .p(px(16.))
+        .p(px(14.))
         .flex()
         .flex_col()
-        .gap(px(12.))
+        .gap(px(10.))
         .child(
             div()
+                .w_full()
                 .flex()
-                .items_start()
+                .items_center()
                 .justify_between()
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::foreground())
-                        .child(t("LP History")),
-                )
-                .child(
-                    div()
                         .flex()
-                        .items_center()
-                        .gap(px(16.))
-                        .child(delta_cell("30d", delta_30d))
-                        .child(delta_cell("7d", delta_7d)),
-                ),
+                        .items_baseline()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground())
+                                .child(t("LP History")),
+                        )
+                        .when_some(delta_pill, |row, pill| row.child(pill)),
+                )
+                .child(tf_toggle),
         )
         .child(if has_curve {
-            charts::rank_progression_chart(series.clone(), rank_icons, 150.)
+            charts::rank_progression_chart(
+                filtered,
+                rank_icons,
+                148.,
+                lp_hover_idx,
+                now_epoch_secs,
+                on_hover,
+            )
         } else {
             div()
                 .text_size(px(12.))
@@ -1654,22 +1686,21 @@ fn match_history_column(
         .flex_col()
         .child(
             div()
-                .min_h(px(52.))
-                .px(px(20.))
+                .h(px(36.))
+                .px(px(16.))
                 .flex()
                 .items_center()
                 .justify_between()
-                .flex_wrap()
-                .gap(px(12.))
+                .gap(px(10.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .flex_wrap()
                         .gap(px(8.))
+                        .min_w(px(0.))
                         .child(
                             div()
-                                .text_size(px(15.))
+                                .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::foreground())
                                 .child(t("Match History")),
@@ -1678,9 +1709,7 @@ fn match_history_column(
                             div()
                                 .text_size(px(11.))
                                 .text_color(theme::muted_fg())
-                                .child(t(format!(
-                                    "Showing {shown_count} of {total_matches} games"
-                                ))),
+                                .child(t(format!("Showing {shown_count} of {total_matches}"))),
                         )
                         .when_some(filtered_champ_name, |row, cname| {
                             row.child(
@@ -1901,83 +1930,75 @@ fn recent_summary_strip(
     let stats = &cache.recent_summary;
     let p = theme::palette();
 
-    let show_sparkline = tier == LayoutTier::Wide || avail_w >= 620.0;
+    let show_sparkline = tier == LayoutTier::Wide || avail_w >= 580.0;
     let max_champs = match tier {
         LayoutTier::Wide => 3,
-        LayoutTier::Medium => 2,
-        LayoutTier::Compact => 1,
+        LayoutTier::Medium => 3,
+        LayoutTier::Compact => 2,
     };
 
     let strip_divider = || {
         div()
             .w(px(1.))
-            .h(px(56.))
+            .h(px(40.))
             .bg(theme::border_subtle())
             .flex_shrink_0()
     };
 
     div()
         .w_full()
-        .min_h(px(112.))
+        .h(px(68.))
+        .px(px(16.))
         .flex()
         .items_center()
-        .flex_wrap()
-        // Col A: Donut + WR
+        .gap(px(12.))
+        // Segment 1: WR Donut (50px, 6px stroke) + 60% / 12W 8L
         .child(
             div()
-                .w(px(240.))
-                .px(px(20.))
-                .py(px(16.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(14.))
-                .child(charts::winrate_donut_chart(stats.wins, stats.losses, 72.))
+                .gap(px(10.))
+                .child(charts::winrate_donut_chart(stats.wins, stats.losses, 50.))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
+                        .gap(px(1.))
                         .child(
                             div()
                                 .font_family(theme::mono())
-                                .text_size(px(22.))
-                                .line_height(px(24.))
+                                .text_size(px(16.))
+                                .line_height(px(18.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::winrate_color(stats.win_rate))
                                 .child(t(format_percent(stats.win_rate))),
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .font_family(theme::mono())
+                                .text_size(px(11.))
                                 .text_color(theme::muted_fg())
-                                .child(t(format!(
-                                    "{} WR · {}W {}L",
-                                    format_percent(stats.win_rate),
-                                    stats.wins,
-                                    stats.losses
-                                ))),
+                                .child(t(format!("{}W {}L", stats.wins, stats.losses))),
                         ),
                 ),
         )
         .child(strip_divider())
-        // Col B: KDA
+        // Segment 2: KDA + compact K/D/A · CS/m line
         .child(
             div()
                 .flex_1()
                 .min_w(px(136.))
-                .px(px(12.))
-                .py(px(12.))
                 .flex()
                 .flex_col()
-                .items_center()
+                .items_start()
                 .justify_center()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(
                     div()
                         .font_family(theme::mono())
-                        .text_size(px(22.))
-                        .line_height(px(24.))
+                        .text_size(px(16.))
+                        .line_height(px(18.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::kda_color(stats.avg_kda))
                         .child(t(format!("{:.2} KDA", stats.avg_kda))),
@@ -1985,42 +2006,34 @@ fn recent_summary_strip(
                 .child(
                     div()
                         .font_family(theme::mono())
-                        .text_size(px(12.))
+                        .text_size(px(11.))
                         .text_color(theme::muted_fg())
+                        .truncate()
                         .child(t(format!(
-                            "{:.1} / {:.1} / {:.1}",
-                            stats.avg_k, stats.avg_d, stats.avg_a
-                        ))),
-                )
-                .child(
-                    div()
-                        .font_family(theme::mono())
-                        .text_size(px(12.))
-                        .text_color(theme::muted_fg())
-                        .child(t(format!(
-                            "{} CS/m",
+                            "{:.1} / {:.1} / {:.1} · {} CS/m",
+                            stats.avg_k,
+                            stats.avg_d,
+                            stats.avg_a,
                             format_one_decimal(stats.avg_cs_per_min)
                         ))),
                 ),
         )
-        // Col C: KDA Trend
+        // Segment 3: KDA Trend Sparkline (height 36px, inline mini-header tucked top-left)
         .when(show_sparkline, |row| {
             row.child(strip_divider()).child(
                 div()
-                    .flex_grow(1.4)
-                    .min_w(px(176.))
-                    .px(px(12.))
-                    .py(px(12.))
+                    .flex_grow(1.2)
+                    .min_w(px(148.))
                     .flex()
                     .flex_col()
-                    .items_center()
+                    .items_start()
                     .justify_center()
-                    .gap(px(6.))
+                    .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::foreground())
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::muted_fg())
                             .child(t("KDA Trend")),
                     )
                     .child(charts::trend_sparkline_chart(
@@ -2028,71 +2041,55 @@ fn recent_summary_strip(
                         Some(3.0),
                         theme::muted_fg(),
                         theme::with_alpha(p.muted_foreground, 0.12),
-                        160.,
-                        44.,
+                        144.,
+                        36.,
                     )),
             )
         })
-        // Col D: Top Champions
+        // Segment 4: Top Champions (3 circular 26px icons + crisp 11px WR% beneath)
         .when(!stats.top_champs.is_empty(), |row| {
             row.child(strip_divider()).child(
                 div()
-                    .flex_1()
-                    .min_w(px(136.))
-                    .px(px(12.))
-                    .py(px(12.))
+                    .flex_shrink_0()
                     .flex()
-                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.))
-                    .child(
+                    .gap(px(10.))
+                    .children(stats.top_champs.iter().take(max_champs).map(|agg| {
+                        let wr = agg.win_rate();
+                        let icon = model
+                            .icons
+                            .as_ref()
+                            .and_then(|icons| icons.champ(agg.champion_id, &agg.champion_name));
+                        let initials = summoner_initials(&agg.champion_name);
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::foreground())
-                            .child(t("Top Champions")),
-                    )
-                    .child(
-                        div()
+                            .flex_shrink_0()
                             .flex()
+                            .flex_col()
                             .items_center()
-                            .justify_center()
-                            .gap(px(10.))
-                            .children(stats.top_champs.iter().take(max_champs).map(|agg| {
-                                let wr = agg.win_rate();
-                                let icon = model.icons.as_ref().and_then(|icons| {
-                                    icons.champ(agg.champion_id, &agg.champion_name)
-                                });
-                                let initials = summoner_initials(&agg.champion_name);
+                            .gap(px(3.))
+                            .child(framed_icon(
+                                icon,
+                                26.,
+                                999.,
+                                theme::border(),
+                                theme::secondary(),
                                 div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(framed_icon(
-                                        icon,
-                                        32.,
-                                        999.,
-                                        theme::border(),
-                                        theme::secondary(),
-                                        div()
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::muted_fg())
-                                            .child(t(initials)),
-                                    ))
-                                    .child(
-                                        div()
-                                            .font_family(theme::mono())
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::winrate_color(wr))
-                                            .child(t(format_percent(wr))),
-                                    )
-                            })),
-                    ),
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::muted_fg())
+                                    .child(t(initials)),
+                            ))
+                            .child(
+                                div()
+                                    .font_family(theme::mono())
+                                    .text_size(px(11.))
+                                    .line_height(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::winrate_color(wr))
+                                    .child(t(format_percent(wr))),
+                            )
+                    })),
             )
         })
         .into_any_element()

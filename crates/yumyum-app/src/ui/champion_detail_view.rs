@@ -12,7 +12,7 @@ use yumyum_core::{
     TierListSort, build_tier_list, champion_roles_in_meta, lane_averages, order_summoner_spells,
 };
 
-use crate::icons::IconKey;
+use crate::icons::{IconKey, IconStore};
 use crate::state::{
     AppState, BuildsDetailTab, BuildsFilterMenu, BuildsMatchupFilter, BuildsMatchupSort,
     ImportRequest,
@@ -24,8 +24,9 @@ use crate::ui::builds_view::{
 };
 use crate::ui::charts;
 use crate::ui::main_window::MainWindowView;
-use crate::ui::names::{rune_name, rune_style_name, summoner_spell_name};
+use crate::ui::names::summoner_spell_name;
 use crate::ui::rune_editor;
+use crate::ui::rune_matrix::{self, RuneMatrixMode};
 use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
 use crate::ui::t;
 
@@ -91,6 +92,7 @@ struct DetailModel {
     rune_page: Option<(EditableRunePage, bool)>,
     rune_edit_open: bool,
     rune_catalog: Arc<RuneTreeCatalog>,
+    icons: IconStore,
     matchups: MatchupPanel,
     stats: Option<StatsPanel>,
 }
@@ -130,22 +132,18 @@ struct StylePill {
 struct MatchupQuickRow {
     champion_id: u32,
     name: String,
-    delta: f32,
+    win_rate: f32,
     games: u32,
     portrait: Option<std::path::PathBuf>,
 }
 
 struct BuildPanel {
-    primary_style_name: String,
-    primary_icon: Option<std::path::PathBuf>,
-    keystone: Option<RuneSlot>,
-    primary_minors: Vec<RuneSlot>,
-    sub_style_name: String,
-    sub_icon: Option<std::path::PathBuf>,
-    secondary_minors: Vec<RuneSlot>,
-    shards: Vec<RuneSlot>,
+    raw_build: yumyum_core::ChampionBuild,
+    build_win_rate: f32,
+    build_matches: u32,
     spells: [SpellSlot; 2],
     starting: Vec<ItemSlot>,
+    boots: Vec<ItemChoice>,
     core: Vec<ItemSlot>,
     fourth: Vec<ItemChoice>,
     fifth: Vec<ItemChoice>,
@@ -153,11 +151,6 @@ struct BuildPanel {
     priority: Vec<char>,
     skill_order: String,
     live: LiveFlags,
-}
-
-struct RuneSlot {
-    name: String,
-    icon: Option<std::path::PathBuf>,
 }
 
 struct SpellSlot {
@@ -284,12 +277,7 @@ impl DetailModel {
         let (good, tough) = state
             .builds_matchup_intel
             .as_ref()
-            .map(|intel| {
-                (
-                    matchup_quick_rows(state, &intel.strong_counters, false),
-                    matchup_quick_rows(state, &intel.weak_counters, true),
-                )
-            })
+            .map(|intel| split_matchup_quick_rows(state, intel))
             .unwrap_or_default();
         let entry = lane_entry(state, champion_id, role);
         let roles = role_shares(state, champion_id, role);
@@ -405,6 +393,7 @@ impl DetailModel {
             rune_page: state.current_rune_page(),
             rune_edit_open: state.builds_rune_edit_open,
             rune_catalog: Arc::clone(&state.rune_catalog),
+            icons: state.icons.clone(),
             matchups: MatchupPanel {
                 loading: state.builds_matchup_loading,
                 error: state.builds_matchup_error.clone(),
@@ -506,51 +495,156 @@ fn stats_from(state: &AppState, entry: &yumyum_core::TierListEntry) -> Option<St
     })
 }
 
+fn is_boot_item(id: u32, catalog: Option<&yumyum_core::ItemCatalog>) -> bool {
+    if catalog
+        .and_then(|cat| cat.items.get(&id))
+        .is_some_and(|item| item.is_boot)
+    {
+        return true;
+    }
+    matches!(
+        id,
+        1001 | 3006
+            | 3009
+            | 3010
+            | 3013
+            | 3020
+            | 3047
+            | 3111
+            | 3117
+            | 3158
+            | 3170
+            | 3171
+            | 3172
+            | 3173
+            | 3174
+            | 3175
+            | 3176
+    )
+}
+
+/// Deduplicates situational item candidates against `core_ids` and applies a
+/// minimum sample-size floor (`max(10, ceil(1% of total_champion_matches))`),
+/// falling back to highest-games items only when every candidate is below the floor.
+pub(crate) fn sanitize_item_options(
+    options: &[yumyum_core::ItemOption],
+    core_ids: &[u32],
+    total_champion_matches: u32,
+) -> Vec<yumyum_core::ItemOption> {
+    let mut deduped: Vec<yumyum_core::ItemOption> = Vec::new();
+    for option in options {
+        if option.item_id == 0 || core_ids.contains(&option.item_id) {
+            continue;
+        }
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|item| item.item_id == option.item_id)
+        {
+            if option.matches > existing.matches {
+                *existing = option.clone();
+            }
+        } else {
+            deduped.push(option.clone());
+        }
+    }
+
+    let pct_floor = ((total_champion_matches as f32) * 0.01).ceil() as u32;
+    let floor = 10u32.max(pct_floor);
+
+    let mut eligible: Vec<yumyum_core::ItemOption> = deduped
+        .iter()
+        .filter(|option| option.matches >= floor)
+        .cloned()
+        .collect();
+
+    if eligible.is_empty() {
+        deduped.sort_by(|a, b| {
+            b.matches
+                .cmp(&a.matches)
+                .then_with(|| b.win_rate().total_cmp(&a.win_rate()))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        deduped.truncate(3);
+        deduped
+    } else {
+        eligible.truncate(3);
+        eligible
+    }
+}
+
 fn build_panel(
     state: &AppState,
     build: &yumyum_core::ChampionBuild,
     highlight: Option<BuildRowHighlight>,
 ) -> BuildPanel {
-    let perks = build.perk_ids.as_slice();
     let (spell_d, spell_f) = order_summoner_spells(
         build.summoner_spells,
         state.config.flash_on_f,
         state.config.swap_other_spells,
     );
+    let item_catalog = state.item_catalog.try_read().ok();
+    let item_catalog_ref = item_catalog.as_deref();
+
+    let mut boots: Vec<ItemChoice> = Vec::new();
+    let mut core_ids: Vec<u32> = Vec::new();
+    for &id in &build.core_items {
+        if id == 0 {
+            continue;
+        }
+        if is_boot_item(id, item_catalog_ref) && boots.len() < 2 {
+            if !boots.iter().any(|b| b.item.name == state.item_label(id)) {
+                boots.push(ItemChoice {
+                    item: item_slot(state, id),
+                    win_rate: build.win_rate(),
+                    matches: build.matches,
+                });
+            }
+        } else {
+            core_ids.push(id);
+        }
+    }
+    if boots.is_empty() {
+        for option in build
+            .fourth_options
+            .iter()
+            .chain(build.fifth_options.iter())
+            .chain(build.sixth_options.iter())
+        {
+            if option.item_id > 0 && is_boot_item(option.item_id, item_catalog_ref) {
+                let label = state.item_label(option.item_id);
+                if !boots.iter().any(|b| b.item.name == label) {
+                    boots.push(ItemChoice {
+                        item: item_slot(state, option.item_id),
+                        win_rate: option.win_rate(),
+                        matches: option.matches,
+                    });
+                    if boots.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    drop(item_catalog);
+
+    let total_matches = build.matches;
+    let fourth = choice_slots(
+        state,
+        &sanitize_item_options(&build.fourth_options, &core_ids, total_matches),
+    );
+    let fifth = choice_slots(
+        state,
+        &sanitize_item_options(&build.fifth_options, &core_ids, total_matches),
+    );
+    let sixth = choice_slots(
+        state,
+        &sanitize_item_options(&build.sixth_options, &core_ids, total_matches),
+    );
+
     BuildPanel {
-        primary_style_name: rune_style_name(build.primary_style_id).to_string(),
-        primary_icon: rune_icon(state, build.primary_style_id),
-        keystone: perks
-            .first()
-            .copied()
-            .filter(|id| *id > 0)
-            .map(|id| rune_slot(state, id)),
-        primary_minors: perks
-            .iter()
-            .copied()
-            .skip(1)
-            .take(3)
-            .filter(|id| *id > 0)
-            .map(|id| rune_slot(state, id))
-            .collect(),
-        sub_style_name: rune_style_name(build.sub_style_id).to_string(),
-        sub_icon: rune_icon(state, build.sub_style_id),
-        secondary_minors: perks
-            .iter()
-            .copied()
-            .skip(4)
-            .take(2)
-            .filter(|id| *id > 0)
-            .map(|id| rune_slot(state, id))
-            .collect(),
-        shards: build
-            .stat_shards
-            .iter()
-            .copied()
-            .filter(|id| *id > 0)
-            .take(3)
-            .map(|id| rune_slot(state, id))
-            .collect(),
+        raw_build: build.clone(),
+        build_win_rate: build.win_rate(),
+        build_matches: build.matches,
         spells: [
             spell_slot(state, spell_d, "D"),
             spell_slot(state, spell_f, "F"),
@@ -562,16 +656,11 @@ fn build_panel(
             .filter(|id| *id > 0)
             .map(|id| item_slot(state, id))
             .collect(),
-        core: build
-            .core_items
-            .iter()
-            .copied()
-            .filter(|id| *id > 0)
-            .map(|id| item_slot(state, id))
-            .collect(),
-        fourth: choice_slots(state, &build.fourth_options),
-        fifth: choice_slots(state, &build.fifth_options),
-        sixth: choice_slots(state, &build.sixth_options),
+        boots,
+        core: core_ids.into_iter().map(|id| item_slot(state, id)).collect(),
+        fourth,
+        fifth,
+        sixth,
         priority: priority_letters(&build.skill_priority, &build.skill_order),
         skill_order: build.skill_order.to_ascii_uppercase(),
         live: LiveFlags::from_highlight(highlight),
@@ -589,21 +678,6 @@ fn choice_slots(state: &AppState, options: &[yumyum_core::ItemOption]) -> Vec<It
             matches: option.matches,
         })
         .collect()
-}
-
-fn rune_slot(state: &AppState, id: u32) -> RuneSlot {
-    RuneSlot {
-        name: rune_name(id),
-        icon: rune_icon(state, id),
-    }
-}
-
-fn rune_icon(state: &AppState, id: u32) -> Option<std::path::PathBuf> {
-    if id == 0 {
-        None
-    } else {
-        state.icons.path(&IconKey::Rune(id))
-    }
 }
 
 fn spell_slot(state: &AppState, id: u32, key: &'static str) -> SpellSlot {
@@ -644,30 +718,113 @@ fn lane_population(state: &AppState, role: Role) -> usize {
         .count()
 }
 
-fn matchup_quick_rows(
+fn split_matchup_quick_rows(
     state: &AppState,
-    rows: &[DraftCounterEntry],
-    tough: bool,
-) -> Vec<MatchupQuickRow> {
-    let mut rows = rows.to_vec();
-    if tough {
-        rows.sort_by(|left, right| left.my_win_rate.total_cmp(&right.my_win_rate));
-    } else {
-        rows.sort_by(|left, right| right.my_win_rate.total_cmp(&left.my_win_rate));
-    }
-    rows.into_iter()
-        .take(5)
-        .map(|entry| {
-            let (portrait, _) = champion_paths(state, entry.champion_id, &entry.champion_name);
-            MatchupQuickRow {
-                champion_id: entry.champion_id,
-                name: entry.champion_name,
-                delta: unit_percent(entry.my_win_rate) - 50.0,
-                games: entry.play,
-                portrait,
+    intel: &ChampionMatchupIntel,
+) -> (Vec<MatchupQuickRow>, Vec<MatchupQuickRow>) {
+    let mut pool: Vec<DraftCounterEntry> = Vec::new();
+    for entry in intel
+        .weak_counters
+        .iter()
+        .chain(intel.strong_counters.iter())
+    {
+        if let Some(existing) = pool
+            .iter_mut()
+            .find(|row| row.champion_id == entry.champion_id)
+        {
+            if entry.play > existing.play {
+                *existing = entry.clone();
             }
-        })
-        .collect()
+        } else {
+            pool.push(entry.clone());
+        }
+    }
+
+    let mut tough_entries = intel.weak_counters.clone();
+    tough_entries.sort_by(|a, b| {
+        a.my_win_rate
+            .total_cmp(&b.my_win_rate)
+            .then_with(|| b.play.cmp(&a.play))
+    });
+    let mut strong_entries = intel.strong_counters.clone();
+    strong_entries.sort_by(|a, b| {
+        b.my_win_rate
+            .total_cmp(&a.my_win_rate)
+            .then_with(|| b.play.cmp(&a.play))
+    });
+
+    // If either side has fewer than 5 rows, backfill from the combined pool
+    // without duplicating opponents already shown in the other column.
+    if tough_entries.len() < 5 {
+        let mut all_asc = pool.clone();
+        all_asc.sort_by(|a, b| {
+            a.my_win_rate
+                .total_cmp(&b.my_win_rate)
+                .then_with(|| b.play.cmp(&a.play))
+        });
+        let strong_top: Vec<u32> = strong_entries
+            .iter()
+            .take(5)
+            .map(|e| e.champion_id)
+            .collect();
+        for entry in all_asc {
+            if tough_entries.len() >= 5 {
+                break;
+            }
+            if !tough_entries
+                .iter()
+                .any(|e| e.champion_id == entry.champion_id)
+                && !strong_top.contains(&entry.champion_id)
+            {
+                tough_entries.push(entry);
+            }
+        }
+    }
+    if strong_entries.len() < 5 {
+        let mut all_desc = pool;
+        all_desc.sort_by(|a, b| {
+            b.my_win_rate
+                .total_cmp(&a.my_win_rate)
+                .then_with(|| b.play.cmp(&a.play))
+        });
+        let tough_top: Vec<u32> = tough_entries
+            .iter()
+            .take(5)
+            .map(|e| e.champion_id)
+            .collect();
+        for entry in all_desc {
+            if strong_entries.len() >= 5 {
+                break;
+            }
+            if !strong_entries
+                .iter()
+                .any(|e| e.champion_id == entry.champion_id)
+                && !tough_top.contains(&entry.champion_id)
+            {
+                strong_entries.push(entry);
+            }
+        }
+    }
+
+    let to_rows = |entries: Vec<DraftCounterEntry>| -> Vec<MatchupQuickRow> {
+        entries
+            .into_iter()
+            .take(5)
+            .map(|entry| {
+                let (portrait, _) =
+                    champion_paths(state, entry.champion_id, &entry.champion_name);
+                MatchupQuickRow {
+                    champion_id: entry.champion_id,
+                    name: entry.champion_name,
+                    win_rate: unit_percent(entry.my_win_rate),
+                    games: entry.play,
+                    portrait,
+                }
+            })
+            .collect()
+    };
+
+    (to_rows(strong_entries), to_rows(tough_entries))
 }
 
 fn counter_row(state: &AppState, entry: DraftCounterEntry, hard: bool) -> CounterRow {
@@ -1301,7 +1458,7 @@ fn overview_tab(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyEle
             |page| page.child(matchup_spotlight(model, cx)),
         )
         .when_some(model.stats.as_ref(), |page, stats| {
-            page.child(trend_row(stats))
+            page.child(trend_row(&model.patch, stats))
         })
         .into_any_element()
 }
@@ -1438,8 +1595,8 @@ fn runes_column(
     });
 
     shadcn::card()
-        .w(relative(0.38))
-        .min_w(px(300.))
+        .w(relative(0.42))
+        .min_w(px(330.))
         .flex_shrink_0()
         .p(px(16.))
         .flex()
@@ -1489,104 +1646,29 @@ fn runes_column(
                     &model.rune_catalog,
                     cx,
                 ),
-                None => rune_board(build),
+                None => rune_board(model, build),
             }
         } else {
-            rune_board(build)
+            rune_board(model, build)
         })
         .into_any_element()
 }
 
-fn rune_board(build: &BuildPanel) -> AnyElement {
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_stretch()
-                .gap(px(16.))
-                .child(rune_tree_vertical(
-                    &build.primary_style_name,
-                    build.primary_icon.clone(),
-                    build.keystone.as_ref(),
-                    &build.primary_minors,
-                ))
-                .child(div().w(px(1.)).self_stretch().bg(theme::border_subtle()))
-                .child(rune_tree_vertical(
-                    &build.sub_style_name,
-                    build.sub_icon.clone(),
-                    None,
-                    &build.secondary_minors,
-                )),
-        )
-        .when(!build.shards.is_empty(), |col| {
-            col.child(shadcn::separator()).child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(field_label("Shards"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .children(build.shards.iter().map(|shard| {
-                                framed_icon(shard.icon.clone(), &initials(&shard.name), 26., 999.)
-                            })),
-                    ),
-            )
-        })
-        .into_any_element()
-}
-
-fn rune_tree_vertical(
-    name: &str,
-    icon: Option<std::path::PathBuf>,
-    keystone: Option<&RuneSlot>,
-    minors: &[RuneSlot],
-) -> AnyElement {
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(10.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(framed_icon(icon, &initials(name), 20., 999.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::muted_fg())
-                        .child(t(name.to_string())),
-                ),
-        )
-        .when_some(keystone, |col, rune| {
-            col.child(framed_icon(
-                rune.icon.clone(),
-                &initials(&rune.name),
-                40.,
-                999.,
-            ))
-        })
-        .children(minors.iter().map(|rune| {
-            framed_icon(rune.icon.clone(), &initials(&rune.name), 30., 999.)
-        }))
-        .into_any_element()
+fn rune_board(model: &DetailModel, build: &BuildPanel) -> AnyElement {
+    match model.rune_page.as_ref() {
+        Some((page, _)) => rune_matrix::render_page(
+            page,
+            &model.rune_catalog,
+            &model.icons,
+            RuneMatrixMode::Full,
+        ),
+        None => rune_matrix::render_build(
+            &build.raw_build,
+            &model.rune_catalog,
+            &model.icons,
+            RuneMatrixMode::Full,
+        ),
+    }
 }
 
 fn kit_column(build: &BuildPanel) -> AnyElement {
@@ -1781,39 +1863,151 @@ fn skill_cell(active: bool, is_ult: bool, level: u32) -> AnyElement {
 }
 
 fn item_path(build: &BuildPanel) -> AnyElement {
-    let mut band = div()
+    let build_meta = (build.build_matches > 0).then(|| {
+        (
+            format_percent_value(build.build_win_rate),
+            theme::meta_winrate_color(build.build_win_rate),
+            format!("{} games", format_games(build.build_matches)),
+        )
+    });
+
+    // Top band (surface_1): Starting | Boots | Core Build with subtle 1px vertical dividers
+    let mut top_sections: Vec<AnyElement> = Vec::new();
+    if !build.starting.is_empty() {
+        top_sections.push(
+            path_group(
+                "Starting",
+                build.live.starting,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(item_flow(&build.starting, 34., false))
+                    .when_some(build_meta.clone(), |col, (wr, color, games)| {
+                        col.child(inline_wr_games(wr, color, games))
+                    })
+                    .into_any_element(),
+            ),
+        );
+    }
+    if !build.boots.is_empty() {
+        let mut boots_row = div().flex().items_center().gap(px(10.));
+        for boot in build.boots.iter().take(2) {
+            boots_row = boots_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(framed_icon(
+                        boot.item.icon.clone(),
+                        &initials(&boot.item.name),
+                        34.,
+                        6.,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_family(theme::mono())
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::meta_winrate_color(boot.win_rate))
+                                    .child(t(format_percent_value(boot.win_rate))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(theme::muted_fg())
+                                    .child(t(format!("{} games", format_games(boot.matches)))),
+                            ),
+                    ),
+            );
+        }
+        top_sections.push(path_group("Boots", false, boots_row.into_any_element()));
+    }
+    if !build.core.is_empty() {
+        top_sections.push(
+            path_group(
+                "Core Build",
+                build.live.core,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(item_flow(&build.core, 36., true))
+                    .when_some(build_meta, |col, (wr, color, games)| {
+                        col.child(inline_wr_games(wr, color, games))
+                    })
+                    .into_any_element(),
+            ),
+        );
+    }
+
+    let mut top_band = div()
+        .w_full()
+        .min_w(px(0.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(theme::secondary())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_wrap()
+        .items_stretch()
+        .gap(px(16.));
+    for (idx, section) in top_sections.into_iter().enumerate() {
+        if idx > 0 {
+            top_band = top_band.child(div().w(px(1.)).self_stretch().bg(theme::border_subtle()));
+        }
+        top_band = top_band.child(section);
+    }
+
+    // Bottom band: balanced 3-column equal-width grid for 4th / 5th / 6th Item
+    let has_situational =
+        !build.fourth.is_empty() || !build.fifth.is_empty() || !build.sixth.is_empty();
+    let bottom_band = div()
         .w_full()
         .min_w(px(0.))
         .flex()
-        .flex_wrap()
         .items_start()
-        .gap(px(20.));
+        .gap(px(12.))
+        .child(option_column("4th Item", &build.fourth, build.live.fourth))
+        .child(option_column("5th Item", &build.fifth, build.live.fifth))
+        .child(option_column("6th Item", &build.sixth, build.live.sixth));
 
-    if !build.starting.is_empty() {
-        band = band.child(path_group(
-            "Starting",
-            build.live.starting,
-            item_flow(&build.starting, 36., false),
-        ));
-    }
-    if !build.core.is_empty() {
-        band = band.child(path_group(
-            "Core",
-            build.live.core,
-            item_flow(&build.core, 40., true),
-        ));
-    }
-    if !build.fourth.is_empty() {
-        band = band.child(option_column("4th", &build.fourth, build.live.fourth));
-    }
-    if !build.fifth.is_empty() {
-        band = band.child(option_column("5th", &build.fifth, build.live.fifth));
-    }
-    if !build.sixth.is_empty() {
-        band = band.child(option_column("6th", &build.sixth, build.live.sixth));
-    }
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(top_band)
+        .when(has_situational, |col| col.child(bottom_band))
+        .into_any_element()
+}
 
-    band.into_any_element()
+fn inline_wr_games(wr: String, color: Rgba, games: String) -> AnyElement {
+    div()
+        .flex()
+        .items_baseline()
+        .gap(px(6.))
+        .child(
+            div()
+                .font_family(theme::mono())
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color)
+                .child(t(wr)),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(theme::muted_fg())
+                .child(t(games)),
+        )
+        .into_any_element()
 }
 
 fn path_group(title: &str, live: bool, body: AnyElement) -> AnyElement {
@@ -1884,10 +2078,20 @@ fn item_flow(items: &[ItemSlot], size: f32, arrows: bool) -> AnyElement {
 }
 
 fn option_column(title: &str, options: &[ItemChoice], live: bool) -> AnyElement {
-    let mut column = div().flex().flex_col().gap(px(8.));
+    let mut column = div().w_full().min_w(px(0.)).flex().flex_col().gap(px(8.));
+    if options.is_empty() {
+        column = column.child(
+            div()
+                .text_xs()
+                .text_color(theme::subtle_fg())
+                .child(t("—")),
+        );
+    }
     for option in options.iter().take(3) {
         column = column.child(
             div()
+                .w_full()
+                .min_w(px(0.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -1899,30 +2103,54 @@ fn option_column(title: &str, options: &[ItemChoice], live: bool) -> AnyElement 
                 ))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
+                        .gap(px(1.))
                         .child(
                             div()
-                                .font_family(theme::mono())
+                                .w_full()
+                                .min_w(px(0.))
+                                .truncate()
                                 .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::meta_winrate_color(option.win_rate))
-                                .child(t(format_percent_value(option.win_rate))),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child(t(option.item.name.clone())),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .text_color(theme::muted_fg())
-                                .child(t(format!("{} games", format_games(option.matches)))),
+                                .flex()
+                                .items_baseline()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .font_family(theme::mono())
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::meta_winrate_color(option.win_rate))
+                                        .child(t(format_percent_value(option.win_rate))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(theme::muted_fg())
+                                        .truncate()
+                                        .child(t(format!("{} games", format_games(option.matches)))),
+                                ),
                         ),
                 ),
         );
     }
-    path_group(title, live, column.into_any_element())
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .child(path_group(title, live, column.into_any_element()))
+        .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
-// Matchups Card (Compact 2-Column List, No Splash Art)
+// Matchups Card (2-Column Split: Tough Matchups | Strong Against)
 // ---------------------------------------------------------------------------
 
 fn matchup_spotlight(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
@@ -1945,13 +2173,16 @@ fn matchup_spotlight(model: &DetailModel, cx: &mut Context<MainWindowView>) -> A
                 .w_full()
                 .flex()
                 .flex_wrap()
-                .items_start()
-                .gap(px(20.))
-                .when(!model.good.is_empty(), |row| {
-                    row.child(matchup_quick_column("Strong against", &model.good, cx))
-                })
+                .items_stretch()
+                .gap(px(16.))
                 .when(!model.tough.is_empty(), |row| {
-                    row.child(matchup_quick_column("Weak against", &model.tough, cx))
+                    row.child(matchup_quick_column("Tough Matchups", &model.tough, true, cx))
+                })
+                .when(!model.tough.is_empty() && !model.good.is_empty(), |row| {
+                    row.child(div().w(px(1.)).self_stretch().bg(theme::border_subtle()))
+                })
+                .when(!model.good.is_empty(), |row| {
+                    row.child(matchup_quick_column("Strong Against", &model.good, false, cx))
                 }),
         )
         .child(
@@ -1987,7 +2218,7 @@ fn matchups_loading_skeleton() -> AnyElement {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(shadcn::skeleton((prefix, idx * 3), 28., 28., 6.))
+                    .child(shadcn::skeleton((prefix, idx * 3), 24., 24., 6.))
                     .child(shadcn::skeleton((prefix, idx * 3 + 1), 100., 10., 4.))
                     .child(div().flex_1())
                     .child(shadcn::skeleton((prefix, idx * 3 + 2), 44., 10., 4.))
@@ -1999,14 +2230,15 @@ fn matchups_loading_skeleton() -> AnyElement {
         .flex()
         .flex_wrap()
         .gap(px(20.))
-        .child(col("sk-mg"))
         .child(col("sk-mt"))
+        .child(col("sk-mg"))
         .into_any_element()
 }
 
 fn matchup_quick_column(
     title: &'static str,
     rows: &[MatchupQuickRow],
+    tough: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let hover_bg = theme::with_alpha(theme::palette().accent, 0.55);
@@ -2019,12 +2251,10 @@ fn matchup_quick_column(
         .child(div().pb(px(4.)).child(field_label(title)))
         .children(rows.iter().map(|row| {
             let champion_id = row.champion_id;
-            let delta_color = if row.delta > 0.05 {
-                theme::green_win()
-            } else if row.delta < -0.05 {
+            let wr_color = if tough {
                 theme::red_chaos()
             } else {
-                theme::muted_fg()
+                theme::green_win()
             };
             div()
                 .id(("spotlight-rival", champion_id as usize))
@@ -2045,7 +2275,7 @@ fn matchup_quick_column(
                 .child(framed_icon(
                     row.portrait.clone(),
                     &initials(&row.name),
-                    28.,
+                    24.,
                     6.,
                 ))
                 .child(
@@ -2063,10 +2293,10 @@ fn matchup_quick_column(
                 .child(
                     div()
                         .font_family(theme::mono())
-                        .text_size(px(13.))
+                        .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(delta_color)
-                        .child(t(format_delta(row.delta))),
+                        .text_color(wr_color)
+                        .child(t(format_percent_value(row.win_rate))),
                 )
                 .child(
                     div()
@@ -2082,7 +2312,92 @@ fn matchup_quick_column(
         .into_any_element()
 }
 
-fn trend_row(stats: &StatsPanel) -> AnyElement {
+fn has_multi_patch_trends(stats: &StatsPanel) -> bool {
+    stats.win_trend.len() >= 2 || stats.pick_trend.len() >= 2 || stats.ban_trend.len() >= 2
+}
+
+fn single_patch_kpi_strip(patch: &str, stats: &StatsPanel) -> AnyElement {
+    let patch_label = stats
+        .win_trend
+        .last()
+        .map(|(p, _)| p.as_str())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(patch);
+    let wr = stats
+        .win_trend
+        .last()
+        .map(|(_, v)| *v)
+        .unwrap_or(stats.lane.win);
+    let pr = stats
+        .pick_trend
+        .last()
+        .map(|(_, v)| *v)
+        .unwrap_or(stats.lane.pick);
+    let br = stats
+        .ban_trend
+        .last()
+        .map(|(_, v)| *v)
+        .unwrap_or(stats.lane.ban);
+
+    let sep = || {
+        div()
+            .text_size(px(12.))
+            .text_color(theme::subtle_fg())
+            .child(t("·"))
+    };
+    let metric = |label: &'static str, value: String, color: Rgba| {
+        div()
+            .flex()
+            .items_baseline()
+            .gap(px(5.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::muted_fg())
+                    .child(t(label)),
+            )
+            .child(
+                div()
+                    .font_family(theme::mono())
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(t(value)),
+            )
+    };
+
+    shadcn::card()
+        .w_full()
+        .h(px(44.))
+        .px(px(16.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .font_family(theme::mono())
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .child(t(format!("Patch {patch_label}"))),
+        )
+        .child(sep())
+        .child(metric(
+            "Win rate",
+            format_percent_value(wr),
+            theme::meta_winrate_color(wr),
+        ))
+        .child(sep())
+        .child(metric("Pick rate", format_percent_value(pr), theme::foreground()))
+        .child(sep())
+        .child(metric("Ban rate", format_percent_value(br), theme::foreground()))
+        .into_any_element()
+}
+
+fn trend_row(patch: &str, stats: &StatsPanel) -> AnyElement {
+    if !has_multi_patch_trends(stats) {
+        return single_patch_kpi_strip(patch, stats);
+    }
     div()
         .w_full()
         .min_w(px(0.))
@@ -2504,7 +2819,7 @@ fn stats_tab(model: &DetailModel) -> AnyElement {
                 .child(win_pane(stats))
                 .child(lane_pane(&stats.lane)),
         )
-        .child(
+        .child(if has_multi_patch_trends(stats) {
             div()
                 .w_full()
                 .flex()
@@ -2524,8 +2839,11 @@ fn stats_tab(model: &DetailModel) -> AnyElement {
                     None,
                     theme::blue_order(),
                     theme::with_alpha(theme::blue_order_hex(), 0.2),
-                )),
-        )
+                ))
+                .into_any_element()
+        } else {
+            single_patch_kpi_strip(&model.patch, stats)
+        })
         .child(
             div()
                 .w_full()
@@ -2773,16 +3091,6 @@ fn signed_points(delta: f32) -> String {
     }
 }
 
-fn format_delta(delta: f32) -> String {
-    if !delta.is_finite() || delta.abs() < 0.05 {
-        "0.0%".to_string()
-    } else if delta > 0.0 {
-        format!("+{delta:.1}%")
-    } else {
-        format!("{delta:.1}%")
-    }
-}
-
 fn section_title(text: &str) -> AnyElement {
     div()
         .text_size(px(13.))
@@ -2929,5 +3237,45 @@ mod tests {
         assert!((unit_percent(0.524) - 52.4).abs() < 0.05);
         assert_eq!(priority_letters("qwe", ""), vec!['Q', 'W', 'E']);
         assert_eq!(priority_letters("", "WEQQ"), vec!['W', 'E', 'Q']);
+    }
+
+    #[test]
+    fn sanitize_item_options_deduplicates_core_and_enforces_sample_floor() {
+        use yumyum_core::ItemOption;
+
+        let core = [3031, 3046, 3036];
+        let options = vec![
+            // Duplicate of core item -> must be dropped
+            ItemOption { item_id: 3031, wins: 500, matches: 900 },
+            // 100% WR / 1 game anomaly -> below floor, must be dropped
+            ItemOption { item_id: 3026, wins: 1, matches: 1 },
+            // Valid items (>= 10 games and >= 1% of 1000 = 10)
+            ItemOption { item_id: 3072, wins: 120, matches: 200 },
+            // Duplicate situational item with fewer games -> keep the 200-game one
+            ItemOption { item_id: 3072, wins: 15, matches: 20 },
+            ItemOption { item_id: 3094, wins: 90, matches: 150 },
+            ItemOption { item_id: 3139, wins: 18, matches: 30 },
+            ItemOption { item_id: 3033, wins: 12, matches: 20 },
+        ];
+
+        let sanitized = super::sanitize_item_options(&options, &core, 1000);
+        let ids: Vec<u32> = sanitized.iter().map(|o| o.item_id).collect();
+        assert_eq!(ids, vec![3072, 3094, 3139]);
+        assert_eq!(sanitized[0].matches, 200);
+
+        // High total matches (5000 -> 1% floor = 50): 30-game item drops below 50
+        let high_floor = super::sanitize_item_options(&options, &core, 5000);
+        let high_ids: Vec<u32> = high_floor.iter().map(|o| o.item_id).collect();
+        assert_eq!(high_ids, vec![3072, 3094]);
+
+        // Fallback when ALL candidates are below floor: sorts by highest games descending
+        let tiny = vec![
+            ItemOption { item_id: 3026, wins: 1, matches: 1 },
+            ItemOption { item_id: 3072, wins: 4, matches: 6 },
+            ItemOption { item_id: 3094, wins: 3, matches: 4 },
+        ];
+        let fallback = super::sanitize_item_options(&tiny, &core, 1000);
+        let fallback_ids: Vec<u32> = fallback.iter().map(|o| o.item_id).collect();
+        assert_eq!(fallback_ids, vec![3072, 3094, 3026]);
     }
 }

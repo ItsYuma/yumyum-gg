@@ -13,7 +13,7 @@ use gpui::{
 };
 use yumyum_core::{
     ChampionBuild, DraftAnalysis, DraftEdge, DraftQuestion, DraftSeatView, DraftSuggestion,
-    EditableRunePage, ReasonTag, Role, RuneTreeCatalog, TierGrade, draft_edge,
+    EditableRunePage, Role, RuneTreeCatalog, TierGrade, draft_edge,
 };
 
 use crate::icons::{IconKey, IconStore};
@@ -24,7 +24,7 @@ use crate::ui::format::skill_priority;
 use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::main_window::MainWindowView;
 use crate::ui::names::summoner_spell_name;
-use crate::ui::rune_editor;
+use crate::ui::rune_matrix::{self, RuneMatrixMode};
 use crate::ui::shadcn::{self, ButtonVariant, SegmentTone};
 use crate::ui::t;
 use crate::ui::text_input::TextInput;
@@ -111,6 +111,9 @@ struct DraftModel {
     faces: Vec<(u32, Face)>,
     icons: IconStore,
     matrix_label: Option<String>,
+    lcu_connected: bool,
+    flash_on_f: bool,
+    swap_other_spells: bool,
 }
 
 impl DraftModel {
@@ -227,6 +230,9 @@ impl DraftModel {
             faces,
             icons: state.icons.clone(),
             matrix_label: state.draft_matrix_caption(),
+            lcu_connected: state.lcu_connected,
+            flash_on_f: state.config.flash_on_f,
+            swap_other_spells: state.config.swap_other_spells,
         }
     }
 
@@ -1361,9 +1367,9 @@ fn lower_stage(
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let picking = model.picking();
-    let cols = if content_w >= 1080.0 {
+    let cols = if content_w >= 960.0 {
         5
-    } else if content_w >= 860.0 {
+    } else if content_w >= 780.0 {
         4
     } else {
         3
@@ -1620,15 +1626,6 @@ fn suggestion_strip(
         .into_any_element()
 }
 
-fn reason_tone(tag: ReasonTag) -> TagTone {
-    match tag {
-        ReasonTag::Counter => TagTone::Positive,
-        ReasonTag::Synergy => TagTone::Primary,
-        ReasonTag::Comfort => TagTone::Gold,
-        ReasonTag::Meta => TagTone::Neutral,
-    }
-}
-
 fn suggestion_tile(
     model: &DraftModel,
     suggestion: &DraftSuggestion,
@@ -1649,30 +1646,27 @@ fn suggestion_tile(
         .then(|| TierGrade::from_draft_label(&suggestion.tier_label))
         .flatten();
 
-    let (tag_label, tag_tone) = if suggestion.off_meta {
-        ("Off-meta", TagTone::Warning)
+    let global_wr_text = if suggestion.has_meta {
+        format!("{:.1}% WR", suggestion.meta_win_rate * 100.0)
     } else {
-        (
-            suggestion.reason_tag.label(),
-            reason_tone(suggestion.reason_tag),
-        )
+        "— WR".to_string()
     };
 
-    let (stat_num, stat_suffix) = if let Some(vs_wr) = suggestion.vs_win_rate {
+    let lane_matchup = suggestion.vs_win_rate.map(|vs_wr| {
         let opp = suggestion
             .vs_champion_name
             .as_deref()
             .filter(|n| !n.is_empty())
             .unwrap_or("lane");
-        (format!("{vs_wr:.1}%"), format!("vs {opp}"))
-    } else if suggestion.has_meta {
-        (
-            format!("{:.1}%", suggestion.meta_win_rate * 100.0),
-            "WR".to_string(),
-        )
-    } else {
-        ("—".to_string(), "no data".to_string())
-    };
+        let color = if vs_wr >= 51.0 {
+            theme::green_win()
+        } else if vs_wr <= 49.0 {
+            theme::red_chaos()
+        } else {
+            theme::muted_fg()
+        };
+        (format!("{vs_wr:.1}% vs {opp}"), color)
+    });
 
     let delta = suggestion.win_prob_delta_pp;
     let delta_text = if !delta.is_finite() || delta.abs() < 0.05 {
@@ -1683,7 +1677,7 @@ fn suggestion_tile(
     let delta_color = if delta > 0.05 {
         theme::green_win()
     } else if delta < -0.05 {
-        theme::destructive()
+        theme::red_chaos()
     } else {
         theme::muted_fg()
     };
@@ -1705,15 +1699,15 @@ fn suggestion_tile(
         .flex()
         .items_center()
         .gap(px(10.))
-        .child(square_portrait(&face, 52., 8.))
+        .child(square_portrait(&face, 48., 8.))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                // Row 1: name + tier badge
+                .gap(px(3.))
+                // Row 1: name + Set B tier badge
                 .child(
                     div()
                         .w_full()
@@ -1725,46 +1719,41 @@ fn suggestion_tile(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_size(px(14.))
+                                .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::foreground())
                                 .truncate()
                                 .child(t(name)),
                         )
                         .when_some(tier_grade, |row, grade| {
-                            row.child(shadcn::tier_badge(grade, 22.))
+                            row.child(shadcn::tier_badge(grade, 20.))
                         }),
                 )
-                // Row 2: reason tag pill
-                .child(div().flex().child(shadcn::tag_pill(tag_label, tag_tone)))
-                // Row 3: primary stat
+                // Metric 1: Global WR
                 .child(
                     div()
-                        .w_full()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(4.))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(theme::mono())
-                                .text_size(px(18.))
-                                .line_height(px(20.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::foreground())
-                                .child(t(stat_num)),
-                        )
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .text_size(px(11.))
-                                .text_color(theme::muted_fg())
-                                .truncate()
-                                .child(t(stat_suffix)),
-                        ),
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .truncate()
+                        .child(t(global_wr_text)),
                 )
-                // Row 4: team win delta
+                // Metric 2: Lane Matchup WR (omitted cleanly when enemy laner is unknown)
+                .when_some(lane_matchup, |col, (text, color)| {
+                    col.child(
+                        div()
+                            .font_family(theme::mono())
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .truncate()
+                            .child(t(text)),
+                    )
+                })
+                // Metric 3: Team ΔWP
                 .child(
                     div()
                         .font_family(theme::mono())
@@ -1843,12 +1832,34 @@ fn build_panel(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEleme
         );
     };
 
+    let (spell_d, spell_f) = yumyum_core::order_summoner_spells(
+        build.summoner_spells,
+        model.flash_on_f,
+        model.swap_other_spells,
+    );
+
+    let matrix = match model.rune_page.as_ref() {
+        Some((page, _)) => rune_matrix::render_page(
+            page,
+            &model.rune_catalog,
+            &model.icons,
+            RuneMatrixMode::Compact,
+        ),
+        None => rune_matrix::render_build(
+            build,
+            &model.rune_catalog,
+            &model.icons,
+            RuneMatrixMode::Compact,
+        ),
+    };
+
     div()
+        .w_full()
         .min_w(px(0.))
         .overflow_x_hidden()
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(12.))
         .child(
             div()
                 .flex()
@@ -1877,66 +1888,173 @@ fn build_panel(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEleme
                         ))),
                 ),
         )
-        .child(item_line(model, "Start", &build.starting_items))
-        .child(item_line(model, "Core", &build.core_items))
-        .child(item_line(
-            model,
-            "4th",
-            &build
-                .fourth_options
-                .iter()
-                .map(|option| option.item_id)
-                .take(3)
-                .collect::<Vec<_>>(),
-        ))
-        .when_some(model.rune_page.as_ref(), |col, page| {
-            col.child(rune_editor::render(
-                "draft",
-                &page.0,
-                page.1,
-                &model.rune_catalog,
-                cx,
+        // Compact 2-column horizontal band: Left = Full Rune Matrix, Right = Spells + Skills + Items + Import
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap(px(20.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(320.))
+                        .p(px(12.))
+                        .rounded(px(10.))
+                        .bg(theme::secondary())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .child(matrix),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(280.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(20.))
+                                .child(spell_strip(model, spell_d, spell_f))
+                                .child(skill_order_strip(&skill_line(build))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .when(!build.starting_items.is_empty(), |col| {
+                                    col.child(item_strip(model, "Start", &build.starting_items, false))
+                                })
+                                .when(!build.core_items.is_empty(), |col| {
+                                    col.child(item_strip(model, "Core", &build.core_items, true))
+                                }),
+                        )
+                        .when(model.lcu_connected, |col| {
+                            col.child(
+                                div()
+                                    .pt(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(import_button(
+                                        "draft-import-all",
+                                        "Import to Client",
+                                        ImportRequest::all(),
+                                        ButtonVariant::Primary,
+                                        cx,
+                                    )),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+fn spell_strip(model: &DraftModel, spell_d: u32, spell_f: u32) -> AnyElement {
+    let tile = |id: u32, key: &'static str| {
+        let path = (id > 0)
+            .then(|| model.icons.path(&IconKey::Spell(id)))
+            .flatten();
+        let name = summoner_spell_name(id);
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.))
+            .child(square_portrait(
+                &Face {
+                    id,
+                    name: name.to_string(),
+                    path,
+                    loading_path: None,
+                },
+                32.,
+                6.,
             ))
-        })
-        .child(line(
-            "Spells",
-            &format!(
-                "{} / {}",
-                summoner_spell_name(build.summoner_spells[0]),
-                summoner_spell_name(build.summoner_spells[1])
-            ),
-        ))
-        .child(line("Skills", &skill_line(build)))
+            .child(
+                div()
+                    .font_family(theme::mono())
+                    .text_size(px(10.))
+                    .text_color(theme::muted_fg())
+                    .child(t(key)),
+            )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::muted_fg())
+                .child(t("Spells")),
+        )
         .child(
             div()
                 .flex()
-                .gap(px(6.))
-                .flex_wrap()
-                .child(import_button(
-                    "draft-import-all",
-                    "Import All",
-                    ImportRequest::all(),
-                    cx,
-                ))
-                .child(import_button(
-                    "draft-import-runes",
-                    "Runes",
-                    ImportRequest::runes(),
-                    cx,
-                ))
-                .child(import_button(
-                    "draft-import-items",
-                    "Items",
-                    ImportRequest::items(),
-                    cx,
-                ))
-                .child(import_button(
-                    "draft-import-spells",
-                    "Spells",
-                    ImportRequest::spells(),
-                    cx,
-                )),
+                .items_center()
+                .gap(px(8.))
+                .child(tile(spell_d, "D"))
+                .child(tile(spell_f, "F")),
         )
+        .into_any_element()
+}
+
+fn skill_order_strip(order: &str) -> AnyElement {
+    let letters: Vec<char> = order
+        .chars()
+        .filter(|ch| matches!(ch.to_ascii_uppercase(), 'Q' | 'W' | 'E'))
+        .map(|ch| ch.to_ascii_uppercase())
+        .take(3)
+        .collect();
+    let mut row = div().h(px(32.)).flex().items_center().gap(px(6.));
+    for (idx, letter) in letters.iter().enumerate() {
+        if idx > 0 {
+            row = row.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::subtle_fg())
+                    .child(t(">")),
+            );
+        }
+        row = row.child(
+            div()
+                .w(px(24.))
+                .h(px(24.))
+                .rounded(px(6.))
+                .bg(theme::secondary())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(theme::mono())
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .child(t(letter.to_string())),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::muted_fg())
+                .child(t("Skill Order")),
+        )
+        .child(row)
         .into_any_element()
 }
 
@@ -1949,59 +2067,50 @@ fn skill_line(build: &ChampionBuild) -> String {
     skill_priority(raw)
 }
 
-fn item_line(model: &DraftModel, title: &str, ids: &[u32]) -> AnyElement {
+fn item_strip(model: &DraftModel, title: &str, ids: &[u32], arrows: bool) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.));
+    let valid: Vec<u32> = ids.iter().copied().filter(|id| *id != 0).collect();
+    for (idx, id) in valid.into_iter().enumerate() {
+        if arrows && idx > 0 {
+            row = row.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::subtle_fg())
+                    .child(t("›")),
+            );
+        }
+        let path = model.icons.path(&IconKey::Item(id));
+        row = row.child(square_portrait(
+            &Face {
+                id,
+                name: id.to_string(),
+                path,
+                loading_path: None,
+            },
+            32.,
+            6.,
+        ));
+    }
     div()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(10.))
         .min_w(px(0.))
         .w_full()
-        .overflow_x_hidden()
         .child(
             div()
-                .w(px(52.))
+                .w(px(44.))
                 .flex_shrink_0()
-                .text_xs()
-                .text_color(theme::text_muted())
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::muted_fg())
                 .child(t(title.to_string())),
         )
-        .children(ids.iter().copied().filter(|id| *id != 0).map(|id| {
-            let path = model.icons.path(&IconKey::Item(id));
-            square_portrait(
-                &Face {
-                    id,
-                    name: id.to_string(),
-                    path,
-                    loading_path: None,
-                },
-                28.,
-                6.,
-            )
-        }))
-        .into_any_element()
-}
-
-fn line(title: &str, value: &str) -> AnyElement {
-    div()
-        .flex()
-        .gap(px(8.))
-        .min_w(px(0.))
-        .w_full()
-        .text_xs()
-        .child(
-            div()
-                .w(px(52.))
-                .flex_shrink_0()
-                .text_color(theme::text_muted())
-                .child(t(title.to_string())),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .whitespace_normal()
-                .child(t(value.to_string())),
-        )
+        .child(row)
         .into_any_element()
 }
 
@@ -2009,16 +2118,13 @@ fn import_button(
     id: &'static str,
     label: &'static str,
     request: ImportRequest,
+    variant: ButtonVariant,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     shadcn::button_sm(
         id,
         label,
-        if label == "Import All" {
-            ButtonVariant::Primary
-        } else {
-            ButtonVariant::Secondary
-        },
+        variant,
         cx.listener(move |this, _, _, cx| {
             this.state
                 .update(cx, |state, cx| state.import_now(request, cx));

@@ -202,6 +202,21 @@ impl DraftMatrixIndex {
         Some((shrink_toward_zero(observed - expected, games), games))
     }
 
+    /// Empirical win rate and games of `a` versus `b` from the pairwise enemy matrix.
+    pub fn enemy_win_rate(&self, a: u32, b: u32) -> Option<(f32, u32)> {
+        if a == 0 || b == 0 || a == b {
+            return None;
+        }
+        if let Some(stat) = self.enemies.get(&(a, b)) {
+            return win_rate(stat);
+        }
+        if let Some(stat) = self.enemies.get(&(b, a)) {
+            let (observed_b, games) = win_rate(stat)?;
+            return Some((1.0 - observed_b, games));
+        }
+        None
+    }
+
     /// Shrunk, anti-symmetric edge of `a` beating `b`. Positive favors `a`.
     pub fn enemy_counter_delta(&self, a: u32, b: u32) -> Option<(f32, u32)> {
         if a == 0 || b == 0 || a == b {

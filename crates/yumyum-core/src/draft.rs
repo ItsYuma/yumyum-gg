@@ -1086,6 +1086,38 @@ fn counter_win_rate(
     (rate > 0.0).then_some(rate)
 }
 
+/// Resolves `local_id`'s lane win rate (0.0..=1.0) against `enemy_id` from
+/// enemy matchup intel, reverse candidate matchup intel, or the pairwise draft matrix.
+fn lane_vs_win_rate(
+    input: &DraftInput<'_>,
+    local_id: u32,
+    role: Role,
+    enemy_id: u32,
+) -> Option<f32> {
+    if let Some(rate) = counter_win_rate(input.matchups, enemy_id, role, local_id) {
+        return Some(rate);
+    }
+    if let Some(entry) = counter_entry(input.matchups, local_id, role, enemy_id) {
+        let rate = if entry.my_win_rate > 0.0 {
+            normalize_rate(entry.my_win_rate)
+        } else if entry.counter_win_rate > 0.0 {
+            1.0 - normalize_rate(entry.counter_win_rate)
+        } else {
+            0.0
+        };
+        if rate > 0.0 {
+            return Some(rate);
+        }
+    }
+    if let Some(matrix) = input.matrix
+        && let Some((rate, games)) = matrix.enemy_win_rate(local_id, enemy_id)
+        && games > 0
+    {
+        return Some(rate);
+    }
+    None
+}
+
 fn counter_entry<'a>(
     matchups: &'a [ChampionMatchupIntel],
     subject_id: u32,
@@ -1617,7 +1649,7 @@ fn score_pick(
         .iter()
         .find(|seat| seat.champion_id != 0 && (seat.role == role || !is_lane(role)))
         .and_then(|seat| {
-            counter_win_rate(input.matchups, seat.champion_id, role, id).map(|rate| {
+            lane_vs_win_rate(input, id, role, seat.champion_id).map(|rate| {
                 let enemy_name = seat_name(input, seat);
                 (
                     Some(seat.champion_id),

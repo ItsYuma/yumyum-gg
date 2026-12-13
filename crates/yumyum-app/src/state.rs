@@ -3620,6 +3620,10 @@ impl AppState {
                     keys.push(IconKey::Rune(rune));
                 }
             }
+            keys.extend(crate::ui::rune_matrix::matrix_icon_keys(
+                build,
+                &self.rune_catalog,
+            ));
         }
         drop(catalog);
         self.icons
@@ -3885,6 +3889,10 @@ impl AppState {
                     keys.push(IconKey::Rune(rune));
                 }
             }
+            keys.extend(crate::ui::rune_matrix::matrix_icon_keys(
+                build,
+                &self.rune_catalog,
+            ));
         }
         if let Some(intel) = &self.builds_matchup_intel {
             let mut strong: Vec<_> = intel.strong_counters.iter().collect();

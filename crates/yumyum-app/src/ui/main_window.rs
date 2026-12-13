@@ -1,12 +1,16 @@
+use std::path::PathBuf;
+
 use gpui::{
     AnyElement, Context, CursorStyle, Entity, FontWeight, IntoElement, MouseButton, ObjectFit,
     Render, Subscription, Window, WindowControlArea, div, img, prelude::*, px, rgb,
 };
-use yumyum_core::{GameId, GameflowPhase};
+use rustc_hash::FxHashMap;
+use yumyum_core::{GameId, GameflowPhase, RiotId, Role};
 
+use crate::icons::{IconKey, resolve_champion_key};
 use crate::state::{AppState, AppTab};
 use crate::theme;
-use crate::ui::builds_view::builds_view;
+use crate::ui::builds_view::{builds_view, initials};
 use crate::ui::draft_view::draft_view;
 use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::live_view::live_view;
@@ -14,9 +18,131 @@ use crate::ui::post_game_view::post_game_view;
 use crate::ui::profile_view::{ProfileComputedCache, profile_view};
 use crate::ui::settings_view::settings_view;
 use crate::ui::shadcn::{self, ButtonVariant};
-use crate::ui::text_input::TextInput;
+use crate::ui::text_input::{TextInput, TextInputNavKey};
 use crate::ui::{brand_icon, t};
 use crate::update;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OmniItem {
+    Champion {
+        champion_id: u32,
+        name: String,
+        role: Role,
+    },
+    RecentSummoner(RiotId),
+    SearchSummoner {
+        query: String,
+        region: String,
+    },
+}
+
+fn fuzzy_champion_rank(name_lower: &str, query_lower: &str) -> Option<u8> {
+    if name_lower.starts_with(query_lower) {
+        return Some(0);
+    }
+    if name_lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| !word.is_empty() && word.starts_with(query_lower))
+    {
+        return Some(1);
+    }
+    if name_lower.contains(query_lower) {
+        return Some(2);
+    }
+    // Normalized alphanumeric prefix/substring (e.g. "kaisa" -> "Kai'Sa", "ksante" -> "K'Sante")
+    let clean_name: String = name_lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    let clean_query: String = query_lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if !clean_query.is_empty() && clean_name.starts_with(&clean_query) {
+        return Some(0);
+    }
+    if !clean_query.is_empty() && clean_name.contains(&clean_query) {
+        return Some(2);
+    }
+    // Subsequence fuzzy match (e.g. "mf" -> "Miss Fortune", "tf" -> "Twisted Fate")
+    if !clean_query.is_empty() {
+        let mut chars = clean_query.chars().peekable();
+        for ch in clean_name.chars() {
+            if chars.peek() == Some(&ch) {
+                chars.next();
+            }
+        }
+        if chars.peek().is_none() {
+            return Some(3);
+        }
+    }
+    None
+}
+
+/// Builds the unified Champion + Summoner autocomplete list for the top-bar omni-search.
+pub(crate) fn build_omni_items(
+    raw_query: &str,
+    region: &str,
+    champions: &[(u32, String, Role)],
+    recent: &[RiotId],
+) -> Vec<OmniItem> {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query_lower = query.to_ascii_lowercase();
+    let has_hash = query.contains('#');
+    let mut items = Vec::new();
+
+    if has_hash {
+        items.push(OmniItem::SearchSummoner {
+            query: query.to_string(),
+            region: region.to_string(),
+        });
+        for riot in recent {
+            let full = format!("{}#{}", riot.game_name, riot.tag_line).to_ascii_lowercase();
+            if full.contains(&query_lower) {
+                items.push(OmniItem::RecentSummoner(riot.clone()));
+            }
+        }
+        return items;
+    }
+
+    let mut matched_champs: Vec<(u8, usize, u32, String, Role)> = champions
+        .iter()
+        .filter_map(|(id, name, role)| {
+            let rank = fuzzy_champion_rank(&name.to_ascii_lowercase(), &query_lower)?;
+            Some((rank, name.len(), *id, name.clone(), *role))
+        })
+        .collect();
+    matched_champs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    for (_, _, champion_id, name, role) in matched_champs.into_iter().take(5) {
+        items.push(OmniItem::Champion {
+            champion_id,
+            name,
+            role,
+        });
+    }
+
+    for riot in recent {
+        let name_lower = riot.game_name.to_ascii_lowercase();
+        let full = format!("{}#{}", riot.game_name, riot.tag_line).to_ascii_lowercase();
+        if name_lower.contains(&query_lower) || full.contains(&query_lower) {
+            items.push(OmniItem::RecentSummoner(riot.clone()));
+        }
+    }
+
+    items.push(OmniItem::SearchSummoner {
+        query: query.to_string(),
+        region: region.to_string(),
+    });
+
+    items
+}
 
 pub struct MainWindowView {
     pub state: Entity<AppState>,
@@ -33,6 +159,10 @@ pub struct MainWindowView {
     pub profile_visible_matches: usize,
     pub profile_show_all_pool: bool,
     pub profile_cache: Option<ProfileComputedCache>,
+    pub profile_lp_timeframe: Option<crate::ui::charts::LpTimeframe>,
+    pub profile_lp_hover_idx: Option<usize>,
+    pub omni_open: bool,
+    pub omni_selected: usize,
     active_image_cache_tab: AppTab,
     image_cache: Entity<gpui::RetainAllImageCache>,
     #[allow(dead_code)]
@@ -54,23 +184,46 @@ impl MainWindowView {
             )
         };
         let search_state = state.downgrade();
-        let search_submit = state.downgrade();
+        let view_for_change = cx.weak_entity();
+        let view_for_submit = cx.weak_entity();
+        let view_for_nav = cx.weak_entity();
         let search_input = cx.new(move |cx| {
-            TextInput::new("search-riot-id", "Name#TAG", false, search_text, cx)
-                .borderless()
-                .on_change(move |text, cx| {
-                    search_state
-                        .update(cx, |state, _| state.set_search_text(text))
-                        .ok();
-                })
-                .on_submit(move |_text, _window, cx| {
-                    search_submit
-                        .update(cx, |state, cx| {
-                            state.set_tab(AppTab::Profile, cx);
-                            state.search_profile(cx);
-                        })
-                        .ok();
-                })
+            TextInput::new(
+                "search-riot-id",
+                "Search champion or Name#TAG",
+                false,
+                search_text,
+                cx,
+            )
+            .borderless()
+            .on_change(move |text, cx| {
+                search_state
+                    .update(cx, |state, _| state.set_search_text(text))
+                    .ok();
+                let open = !text.trim().is_empty();
+                view_for_change
+                    .update(cx, |view, cx| {
+                        view.omni_open = open;
+                        view.omni_selected = 0;
+                        cx.notify();
+                    })
+                    .ok();
+            })
+            .on_key_nav(move |nav, _window, cx| {
+                view_for_nav
+                    .update(cx, |view, cx| {
+                        view.handle_omni_nav(nav, cx);
+                    })
+                    .ok();
+            })
+            .on_submit(move |text, _window, cx| {
+                let text = text.to_string();
+                view_for_submit
+                    .update(cx, |view, cx| {
+                        view.handle_omni_submit(&text, cx);
+                    })
+                    .ok();
+            })
         });
         let key_state = state.downgrade();
         let api_key_input = cx.new(move |cx| {
@@ -181,6 +334,10 @@ impl MainWindowView {
             profile_visible_matches: 20,
             profile_show_all_pool: false,
             profile_cache: None,
+            profile_lp_timeframe: None,
+            profile_lp_hover_idx: None,
+            omni_open: false,
+            omni_selected: 0,
             active_image_cache_tab: initial_tab,
             image_cache,
             input_sync: None,
@@ -222,6 +379,130 @@ impl MainWindowView {
             });
         }));
     }
+
+    fn current_omni_items(&self, cx: &gpui::App) -> Vec<OmniItem> {
+        let state = self.state.read(cx);
+        let query = state.search_text.as_str();
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
+        let region = state.search_region.short_label();
+        let champions = champion_index_with_roles(state);
+        build_omni_items(query, region, &champions, &state.recent_searches)
+    }
+
+    fn handle_omni_nav(&mut self, nav: TextInputNavKey, cx: &mut Context<Self>) {
+        match nav {
+            TextInputNavKey::Escape => {
+                if self.omni_open {
+                    self.omni_open = false;
+                    cx.notify();
+                }
+            }
+            TextInputNavKey::Down => {
+                let len = self.current_omni_items(cx).len();
+                if len > 0 {
+                    if !self.omni_open {
+                        self.omni_open = true;
+                        self.omni_selected = 0;
+                    } else {
+                        self.omni_selected = (self.omni_selected + 1) % len;
+                    }
+                    cx.notify();
+                }
+            }
+            TextInputNavKey::Up => {
+                let len = self.current_omni_items(cx).len();
+                if len > 0 {
+                    if !self.omni_open {
+                        self.omni_open = true;
+                        self.omni_selected = len - 1;
+                    } else {
+                        self.omni_selected = (self.omni_selected + len - 1) % len;
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn handle_omni_submit(&mut self, raw_text: &str, cx: &mut Context<Self>) {
+        let items = self.current_omni_items(cx);
+        if self.omni_open
+            && let Some(item) = items.get(self.omni_selected).or_else(|| items.first())
+        {
+            self.activate_omni_item(item.clone(), cx);
+            return;
+        }
+        let query = raw_text.trim().to_string();
+        self.omni_open = false;
+        if !query.is_empty() {
+            self.state.update(cx, |state, cx| {
+                state.set_search_text(&query);
+                state.set_tab(AppTab::Profile, cx);
+                state.search_profile(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn activate_omni_item(&mut self, item: OmniItem, cx: &mut Context<Self>) {
+        self.omni_open = false;
+        self.omni_selected = 0;
+        match item {
+            OmniItem::Champion {
+                champion_id, role, ..
+            } => {
+                self.state.update(cx, |state, cx| {
+                    state.set_tab(AppTab::Builds, cx);
+                    state.open_champion_detail(champion_id, role, cx);
+                });
+            }
+            OmniItem::RecentSummoner(riot) => {
+                self.state.update(cx, |state, cx| {
+                    state.open_recent(riot, cx);
+                });
+            }
+            OmniItem::SearchSummoner { query, .. } => {
+                self.state.update(cx, |state, cx| {
+                    state.set_search_text(&query);
+                    state.set_tab(AppTab::Profile, cx);
+                    state.search_profile(cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn champion_index_with_roles(state: &AppState) -> Vec<(u32, String, Role)> {
+    let mut best_role: FxHashMap<u32, (Role, u32)> = FxHashMap::default();
+    if let Some(table) = state.tier_list_meta.as_ref().or(state.draft_meta.as_ref()) {
+        for row in &table.lanes {
+            if !Role::LANES.contains(&row.role) {
+                continue;
+            }
+            let entry = best_role.entry(row.champion_id).or_insert((row.role, 0));
+            if row.play > entry.1 {
+                *entry = (row.role, row.play);
+            }
+        }
+    }
+    let catalog = state
+        .champ_catalog
+        .read()
+        .unwrap_or_else(|err| err.into_inner());
+    catalog
+        .by_id
+        .values()
+        .map(|info| {
+            let role = best_role
+                .get(&info.id)
+                .map(|(role, _)| *role)
+                .unwrap_or(Role::Mid);
+            (info.id, info.name.clone(), role)
+        })
+        .collect()
 }
 
 impl Render for MainWindowView {
@@ -260,10 +541,48 @@ impl Render for MainWindowView {
             }
         }
 
+        let omni_snapshot = if self.omni_open {
+            let state = self.state.read(cx);
+            let query = state.search_text.trim().to_string();
+            if query.is_empty() {
+                None
+            } else {
+                let champions = champion_index_with_roles(state);
+                let items = build_omni_items(
+                    &query,
+                    state.search_region.short_label(),
+                    &champions,
+                    &state.recent_searches,
+                );
+                if items.is_empty() {
+                    None
+                } else {
+                    let catalog = state
+                        .champ_catalog
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner());
+                    let icons: Vec<Option<PathBuf>> = items
+                        .iter()
+                        .map(|item| match item {
+                            OmniItem::Champion {
+                                champion_id, name, ..
+                            } => resolve_champion_key(&catalog, *champion_id, name)
+                                .and_then(|key| state.icons.path(&IconKey::Champion(key))),
+                            _ => None,
+                        })
+                        .collect();
+                    Some((items, icons, self.omni_selected))
+                }
+            }
+        } else {
+            None
+        };
+
         gpui::image_cache(self.image_cache.clone())
             .size_full()
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .size_full()
@@ -293,7 +612,10 @@ impl Render for MainWindowView {
                                             .child(body(self, &snapshot, window, cx)),
                                     ),
                             ),
-                    ),
+                    )
+                    .when_some(omni_snapshot, |root, (items, icons, selected)| {
+                        root.child(omni_search_overlay(items, icons, selected, cx))
+                    }),
             )
     }
 }
@@ -986,4 +1308,294 @@ fn tft_empty_state(cx: &mut Context<MainWindowView>) -> AnyElement {
             )),
         ))
         .into_any_element()
+}
+
+fn omni_search_overlay(
+    items: Vec<OmniItem>,
+    icons: Vec<Option<PathBuf>>,
+    selected: usize,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let selected = selected.min(items.len().saturating_sub(1));
+    let hover_bg = theme::accent();
+    let active_bg = theme::accent();
+
+    let mut list = div()
+        .id("omni-search-list")
+        .w_full()
+        .max_h(px(360.))
+        .overflow_y_scroll()
+        .py(px(6.))
+        .flex()
+        .flex_col();
+
+    let has_champs = items
+        .iter()
+        .any(|item| matches!(item, OmniItem::Champion { .. }));
+    let mut champ_header_done = false;
+    let mut summoner_header_done = false;
+
+    for (idx, (item, icon)) in items.into_iter().zip(icons).enumerate() {
+        let is_champ = matches!(item, OmniItem::Champion { .. });
+        if is_champ && !champ_header_done {
+            champ_header_done = true;
+            list = list.child(omni_section_header("Champions"));
+        } else if !is_champ && !summoner_header_done {
+            summoner_header_done = true;
+            if has_champs {
+                list = list.child(div().my(px(4.)).child(shadcn::separator()));
+            }
+            list = list.child(omni_section_header("Summoners"));
+        }
+
+        let is_selected = idx == selected;
+        let item_for_click = item.clone();
+        let row = div()
+            .id(("omni-item", idx))
+            .w_full()
+            .h(px(36.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor(CursorStyle::PointingHand)
+            .when(is_selected, |el| el.bg(active_bg))
+            .hover(move |style| style.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.activate_omni_item(item_for_click.clone(), cx);
+            }));
+
+        let row = match item {
+            OmniItem::Champion { name, role, .. } => {
+                let mut portrait = div()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(5.))
+                    .overflow_hidden()
+                    .flex_shrink_0()
+                    .bg(theme::card_bg())
+                    .border_1()
+                    .border_color(theme::image_outline())
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                if let Some(path) = icon {
+                    portrait =
+                        portrait.child(img(path).size_full().object_fit(ObjectFit::Cover));
+                } else {
+                    portrait = portrait
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::muted_fg())
+                        .child(t(initials(&name)));
+                }
+                row.child(portrait)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::foreground())
+                            .child(t(name)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(theme::card_bg())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .font_family(theme::mono())
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::muted_fg())
+                            .child(t(role.short_label().to_ascii_uppercase())),
+                    )
+            }
+            OmniItem::RecentSummoner(riot) => row
+                .child(glyph(Glyph::User, 14., theme::muted_fg()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_baseline()
+                        .gap(px(4.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::foreground())
+                                .child(t(riot.game_name)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(theme::mono())
+                                .text_size(px(11.))
+                                .text_color(theme::muted_fg())
+                                .child(t(format!("#{}", riot.tag_line))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(theme::subtle_fg())
+                        .child(t("Recent")),
+                ),
+            OmniItem::SearchSummoner { query, region } => row
+                .child(glyph(Glyph::Search, 14., theme::primary()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground())
+                        .child(t(format!("Search summoner \"{query}\" on {region}"))),
+                ),
+        };
+
+        list = list.child(row);
+    }
+
+    // Full-window transparent click-away backdrop (below the 44px top bar) + floating popover
+    div()
+        .id("omni-search-backdrop")
+        .absolute()
+        .top(px(44.))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.omni_open = false;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .occlude()
+                .absolute()
+                .top(px(4.))
+                .left(px(200.))
+                .w(px(360.))
+                .rounded(px(10.))
+                .bg(theme::secondary())
+                .border_1()
+                .border_color(theme::border())
+                .shadow_lg()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(list),
+        )
+        .into_any_element()
+}
+
+fn omni_section_header(title: &'static str) -> AnyElement {
+    div()
+        .px(px(12.))
+        .pt(px(4.))
+        .pb(px(2.))
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::subtle_fg())
+        .child(t(title.to_ascii_uppercase()))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_champs() -> Vec<(u32, String, Role)> {
+        vec![
+            (98, "Shen".into(), Role::Top),
+            (102, "Shyvana".into(), Role::Jungle),
+            (35, "Shaco".into(), Role::Jungle),
+            (134, "Syndra".into(), Role::Mid),
+            (145, "Kai'Sa".into(), Role::Adc),
+            (897, "K'Sante".into(), Role::Top),
+            (21, "Miss Fortune".into(), Role::Adc),
+        ]
+    }
+
+    fn sample_recent() -> Vec<RiotId> {
+        vec![
+            RiotId {
+                game_name: "AgenticAI".into(),
+                tag_line: "MAO".into(),
+                region: yumyum_core::Region::Euw1,
+            },
+            RiotId {
+                game_name: "ShenMain".into(),
+                tag_line: "EUW".into(),
+                region: yumyum_core::Region::Euw1,
+            },
+        ]
+    }
+
+    #[test]
+    fn omni_search_matches_champions_and_recent_when_no_hash() {
+        let items = build_omni_items("she", "EUW", &sample_champs(), &sample_recent());
+        assert!(matches!(
+            items.first(),
+            Some(OmniItem::Champion { name, role: Role::Top, .. }) if name == "Shen"
+        ));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            OmniItem::RecentSummoner(r) if r.game_name == "ShenMain"
+        )));
+        assert!(matches!(
+            items.last(),
+            Some(OmniItem::SearchSummoner { query, region }) if query == "she" && region == "EUW"
+        ));
+    }
+
+    #[test]
+    fn omni_search_hides_champions_and_prioritizes_summoner_when_hash_present() {
+        let items = build_omni_items("AgenticAI#MAO", "EUW", &sample_champs(), &sample_recent());
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, OmniItem::Champion { .. }))
+        );
+        assert!(matches!(
+            items.first(),
+            Some(OmniItem::SearchSummoner { query, region }) if query == "AgenticAI#MAO" && region == "EUW"
+        ));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            OmniItem::RecentSummoner(r) if r.game_name == "AgenticAI" && r.tag_line == "MAO"
+        )));
+    }
+
+    #[test]
+    fn omni_search_handles_apostrophes_and_subsequence_fuzzy_matching() {
+        let kaisa = build_omni_items("kaisa", "NA", &sample_champs(), &[]);
+        assert!(matches!(
+            kaisa.first(),
+            Some(OmniItem::Champion { name, .. }) if name == "Kai'Sa"
+        ));
+
+        let mf = build_omni_items("mf", "NA", &sample_champs(), &[]);
+        assert!(matches!(
+            mf.first(),
+            Some(OmniItem::Champion { name, .. }) if name == "Miss Fortune"
+        ));
+    }
 }

@@ -15,6 +15,7 @@ mod overlays;
 mod post_game_view;
 mod profile_view;
 mod rune_editor;
+pub(crate) mod rune_matrix;
 mod settings_view;
 pub mod shadcn;
 mod text_input;

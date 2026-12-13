@@ -4,12 +4,84 @@
 //! on the focused element. Paste reads the platform clipboard synchronously.
 
 use gpui::{
-    App, Context, CursorStyle, FocusHandle, KeyDownEvent, MouseButton, Render, SharedString,
-    Window, div, prelude::*, px,
+    App, Context, CursorStyle, FocusHandle, KeyDownEvent, Modifiers, MouseButton, Render,
+    SharedString, Window, div, prelude::*, px,
 };
 
 use crate::theme;
 use crate::ui::t;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInputNavKey {
+    Up,
+    Down,
+    Escape,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyAction {
+    Paste,
+    Backspace,
+    Delete,
+    MoveLeft,
+    MoveRight,
+    MoveHome,
+    MoveEnd,
+    Submit,
+    Nav(TextInputNavKey),
+    Insert(String),
+    Ignore,
+}
+
+/// Classifies a keystroke for single-line text input.
+///
+/// On Windows, `AltGr` (used for `#` via `AltGr+3` on Belgian/European AZERTY
+/// layouts, `@`, `€`, `{`, `}`, etc.) sets BOTH `control` and `alt`. Printable
+/// characters from `key_char` must be accepted when `control && alt`, while
+/// normal `Ctrl+<key>` shortcuts (`control && !alt`) remain guarded.
+pub(crate) fn classify_key_action(
+    key: &str,
+    key_char: Option<&str>,
+    modifiers: Modifiers,
+) -> KeyAction {
+    let key = key.to_ascii_lowercase();
+    if modifiers.platform || modifiers.function {
+        return KeyAction::Ignore;
+    }
+    if modifiers.control && !modifiers.alt {
+        if key == "v" {
+            return KeyAction::Paste;
+        }
+        return KeyAction::Ignore;
+    }
+    let is_altgr = modifiers.control && modifiers.alt;
+    if !is_altgr {
+        match key.as_str() {
+            "backspace" => return KeyAction::Backspace,
+            "delete" => return KeyAction::Delete,
+            "left" => return KeyAction::MoveLeft,
+            "right" => return KeyAction::MoveRight,
+            "home" => return KeyAction::MoveHome,
+            "end" => return KeyAction::MoveEnd,
+            "enter" => return KeyAction::Submit,
+            "up" => return KeyAction::Nav(TextInputNavKey::Up),
+            "down" => return KeyAction::Nav(TextInputNavKey::Down),
+            "escape" => return KeyAction::Nav(TextInputNavKey::Escape),
+            _ => {}
+        }
+    }
+    if let Some(text) = key_char
+        && !text.is_empty()
+        && text.chars().all(|ch| !ch.is_control())
+    {
+        return KeyAction::Insert(text.to_string());
+    }
+    KeyAction::Ignore
+}
+
+type OnChangeCallback = Box<dyn Fn(&str, &mut App) + 'static>;
+type OnSubmitCallback = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
+type OnKeyNavCallback = Box<dyn Fn(TextInputNavKey, &mut Window, &mut App) + 'static>;
 
 pub struct TextInput {
     element_id: &'static str,
@@ -19,8 +91,9 @@ pub struct TextInput {
     cursor: usize,
     masked: bool,
     borderless: bool,
-    on_change: Option<Box<dyn Fn(&str, &mut App) + 'static>>,
-    on_submit: Option<Box<dyn Fn(&str, &mut Window, &mut App) + 'static>>,
+    on_change: Option<OnChangeCallback>,
+    on_submit: Option<OnSubmitCallback>,
+    on_key_nav: Option<OnKeyNavCallback>,
 }
 
 impl TextInput {
@@ -43,6 +116,7 @@ impl TextInput {
             borderless: false,
             on_change: None,
             on_submit: None,
+            on_key_nav: None,
         }
     }
 
@@ -65,6 +139,14 @@ impl TextInput {
         self
     }
 
+    pub fn on_key_nav(
+        mut self,
+        callback: impl Fn(TextInputNavKey, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_key_nav = Some(Box::new(callback));
+        self
+    }
+
     pub fn content(&self) -> &str {
         &self.content
     }
@@ -81,45 +163,41 @@ impl TextInput {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        let key = keystroke.key.to_ascii_lowercase();
-        if keystroke.modifiers.control && !keystroke.modifiers.alt && key == "v" {
-            self.paste_clipboard(cx);
-            return;
-        }
-        if keystroke.modifiers.control
-            || keystroke.modifiers.platform
-            || keystroke.modifiers.function
-        {
-            return;
-        }
-        match key.as_str() {
-            "backspace" => self.backspace(cx),
-            "delete" => self.delete_forward(cx),
-            "left" => {
+        match classify_key_action(
+            &keystroke.key,
+            keystroke.key_char.as_deref(),
+            keystroke.modifiers,
+        ) {
+            KeyAction::Paste => self.paste_clipboard(cx),
+            KeyAction::Backspace => self.backspace(cx),
+            KeyAction::Delete => self.delete_forward(cx),
+            KeyAction::MoveLeft => {
                 self.move_left();
                 cx.notify();
             }
-            "right" => {
+            KeyAction::MoveRight => {
                 self.move_right();
                 cx.notify();
             }
-            "home" => {
+            KeyAction::MoveHome => {
                 self.cursor = 0;
                 cx.notify();
             }
-            "end" => {
+            KeyAction::MoveEnd => {
                 self.cursor = self.content.len();
                 cx.notify();
             }
-            "enter" => self.submit(window, cx),
-            _ => {
-                if let Some(text) = keystroke.key_char.as_deref()
-                    && !text.is_empty()
-                    && text.chars().all(|ch| !ch.is_control())
-                {
-                    self.insert(text, cx);
+            KeyAction::Submit => self.submit(window, cx),
+            KeyAction::Nav(nav) => {
+                let callback = self.on_key_nav.take();
+                if let Some(callback) = callback.as_ref() {
+                    callback(nav, window, cx);
+                    cx.stop_propagation();
                 }
+                self.on_key_nav = callback;
             }
+            KeyAction::Insert(text) => self.insert(&text, cx),
+            KeyAction::Ignore => {}
         }
     }
 
@@ -288,5 +366,69 @@ impl Render for TextInput {
                 )
             })
             .when(!(placeholder && !focused), |this| this.child(t(right)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mods(control: bool, alt: bool, shift: bool, platform: bool) -> Modifiers {
+        Modifiers {
+            control,
+            alt,
+            shift,
+            platform,
+            function: false,
+        }
+    }
+
+    #[test]
+    fn accepts_windows_altgr_hash_and_other_composed_characters() {
+        // Belgian / European AZERTY AltGr+3 -> '#' reports control=true, alt=true on Windows
+        assert_eq!(
+            classify_key_action("3", Some("#"), mods(true, true, false, false)),
+            KeyAction::Insert("#".to_string())
+        );
+        // AltGr+2 -> '@'
+        assert_eq!(
+            classify_key_action("2", Some("@"), mods(true, true, false, false)),
+            KeyAction::Insert("@".to_string())
+        );
+        // Plain Shift+3 -> '#' on US QWERTY
+        assert_eq!(
+            classify_key_action("#", Some("#"), mods(false, false, true, false)),
+            KeyAction::Insert("#".to_string())
+        );
+    }
+
+    #[test]
+    fn preserves_ctrl_shortcuts_when_alt_is_not_held() {
+        assert_eq!(
+            classify_key_action("v", Some("v"), mods(true, false, false, false)),
+            KeyAction::Paste
+        );
+        assert_eq!(
+            classify_key_action("c", Some("c"), mods(true, false, false, false)),
+            KeyAction::Ignore
+        );
+        assert_eq!(
+            classify_key_action("a", Some("a"), mods(true, false, false, false)),
+            KeyAction::Ignore
+        );
+        assert_eq!(
+            classify_key_action("3", Some("#"), mods(false, false, false, true)),
+            KeyAction::Ignore
+        );
+    }
+
+    #[test]
+    fn classifies_navigation_and_editing_keys() {
+        let none = mods(false, false, false, false);
+        assert_eq!(classify_key_action("down", None, none), KeyAction::Nav(TextInputNavKey::Down));
+        assert_eq!(classify_key_action("up", None, none), KeyAction::Nav(TextInputNavKey::Up));
+        assert_eq!(classify_key_action("escape", None, none), KeyAction::Nav(TextInputNavKey::Escape));
+        assert_eq!(classify_key_action("enter", None, none), KeyAction::Submit);
+        assert_eq!(classify_key_action("backspace", None, none), KeyAction::Backspace);
     }
 }

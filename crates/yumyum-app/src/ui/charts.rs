@@ -994,6 +994,297 @@ fn abs_lp_stroke_color(abs_lp: f32) -> Rgba {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LpTimeframe {
+    D7,
+    D30,
+    D90,
+    Split,
+}
+
+impl LpTimeframe {
+    pub const ALL: [Self; 4] = [Self::D7, Self::D30, Self::D90, Self::Split];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::D7 => "7D",
+            Self::D30 => "30D",
+            Self::D90 => "90D",
+            Self::Split => "Split",
+        }
+    }
+
+    pub const fn window_secs(self) -> Option<i64> {
+        match self {
+            Self::D7 => Some(7 * 86_400),
+            Self::D30 => Some(30 * 86_400),
+            Self::D90 => Some(90 * 86_400),
+            Self::Split => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DivisionMarker {
+    pub tier_idx: usize,
+    pub tier_name: &'static str,
+    pub short_label: String,
+    pub abs_lp: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LpYAxis {
+    pub min_lp: f32,
+    pub max_lp: f32,
+    /// Ordered highest → lowest (2–3 markers).
+    pub markers: Vec<DivisionMarker>,
+}
+
+/// Default LP History timeframe: `90D` when `> 30d` of history exists, else `30D`.
+pub fn default_lp_timeframe(points: &[RankLpPoint]) -> LpTimeframe {
+    if let (Some(first), Some(last)) = (points.first(), points.last())
+        && first.epoch_secs > 0
+        && last.epoch_secs > first.epoch_secs
+        && last.epoch_secs - first.epoch_secs > 30 * 86_400
+    {
+        return LpTimeframe::D90;
+    }
+    LpTimeframe::D30
+}
+
+/// Filters chronological LP points to the selected timeframe window, keeping one
+/// anchor point at/before the cutoff when available so curves span cleanly.
+pub fn filter_lp_points_by_timeframe(
+    points: &[RankLpPoint],
+    timeframe: LpTimeframe,
+) -> Vec<RankLpPoint> {
+    let Some(window_secs) = timeframe.window_secs() else {
+        return points.to_vec();
+    };
+    let Some(latest) = points.last() else {
+        return Vec::new();
+    };
+    if latest.epoch_secs <= 0 {
+        return points.to_vec();
+    }
+    let cutoff = latest.epoch_secs - window_secs;
+    let first_inside = points
+        .iter()
+        .position(|pt| pt.epoch_secs >= cutoff)
+        .unwrap_or(points.len().saturating_sub(1));
+    let start = first_inside.saturating_sub(1);
+    let filtered = points[start..].to_vec();
+    if filtered.len() < 2 && points.len() >= 2 {
+        points[points.len() - 2..].to_vec()
+    } else {
+        filtered
+    }
+}
+
+/// Net LP delta across a filtered chronological slice.
+pub fn series_net_delta(points: &[RankLpPoint]) -> Option<i32> {
+    if points.len() < 2 {
+        return None;
+    }
+    let first = points.first()?;
+    let last = points.last()?;
+    Some((last.abs_lp - first.abs_lp).round() as i32)
+}
+
+/// Converts a continuous absolute LP value into `(tier_idx, tier_name, short_badge)`
+/// such as `(5, "EMERALD", "E3")` or `(7, "MASTER", "M 100")`.
+pub fn abs_lp_to_division(abs_lp: f32) -> (usize, &'static str, String) {
+    let lp = abs_lp.max(0.0).round() as i32;
+    if lp >= 2800 {
+        let apex_lp = lp - 2800;
+        let label = if apex_lp == 0 {
+            "M".to_string()
+        } else {
+            format!("M {apex_lp}")
+        };
+        return (7, RANK_TIERS[7], label);
+    }
+    let tier_idx = ((lp / 400) as usize).min(6);
+    let rem = lp % 400;
+    let div_num = match rem / 100 {
+        3 => "1",
+        2 => "2",
+        1 => "3",
+        _ => "4",
+    };
+    (
+        tier_idx,
+        RANK_TIERS[tier_idx],
+        format!("{}{}", tier_short_badge(tier_idx), div_num),
+    )
+}
+
+/// Formats an absolute LP value into a full human-readable rank string
+/// (e.g. `"Emerald III 64 LP"`, `"Master 120 LP"`).
+pub fn format_abs_lp_rank(abs_lp: f32) -> String {
+    let lp = abs_lp.max(0.0).round() as i32;
+    if lp >= 2800 {
+        return format!("Master {} LP", lp - 2800);
+    }
+    let tier_idx = ((lp / 400) as usize).min(6);
+    let tier_title = match tier_idx {
+        0 => "Iron",
+        1 => "Bronze",
+        2 => "Silver",
+        3 => "Gold",
+        4 => "Platinum",
+        5 => "Emerald",
+        _ => "Diamond",
+    };
+    let rem = lp % 400;
+    let (div_roman, div_lp) = match rem / 100 {
+        3 => ("I", rem - 300),
+        2 => ("II", rem - 200),
+        1 => ("III", rem - 100),
+        _ => ("IV", rem),
+    };
+    format!("{tier_title} {div_roman} {div_lp} LP")
+}
+
+/// Auto-zooms the Y-axis around the active window's LP range (`±50 LP` padded
+/// to `100 LP` division boundaries, or `±100 LP` centered when all points match)
+/// and selects 2–3 relevant division/tier markers.
+pub fn compute_lp_y_axis(points: &[RankLpPoint]) -> LpYAxis {
+    let (data_min, data_max) = if points.is_empty() {
+        (1200.0_f32, 1400.0_f32)
+    } else {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for pt in points {
+            if pt.abs_lp.is_finite() {
+                lo = lo.min(pt.abs_lp);
+                hi = hi.max(pt.abs_lp);
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            (1200.0, 1400.0)
+        } else {
+            (lo, hi)
+        }
+    };
+
+    let (min_lp, max_lp) = if (data_max - data_min).abs() < 1.0 {
+        let center = data_min.max(0.0);
+        let lo = (center - 100.0).max(0.0);
+        (lo, lo + 200.0)
+    } else {
+        let lo = (((data_min - 50.0).max(0.0)) / 100.0).floor() * 100.0;
+        let hi = (((data_max + 50.0) / 100.0).ceil() * 100.0).max(lo + 200.0);
+        (lo, hi)
+    };
+
+    let span = max_lp - min_lp;
+    let raw_boundaries: Vec<f32> = {
+        let step = if span <= 300.0 {
+            100.0
+        } else if span <= 600.0 {
+            200.0
+        } else {
+            400.0
+        };
+        let first = (min_lp / step).ceil() * step;
+        let mut out = Vec::new();
+        let mut cur = first;
+        while cur <= max_lp + 0.5 {
+            out.push(cur);
+            cur += step;
+        }
+        out
+    };
+
+    // Select 2–3 evenly spaced division markers (ordered highest -> lowest)
+    let chosen_lps: Vec<f32> = if raw_boundaries.len() <= 3 {
+        raw_boundaries
+    } else {
+        let last = raw_boundaries.len() - 1;
+        vec![raw_boundaries[0], raw_boundaries[last / 2], raw_boundaries[last]]
+    };
+
+    let markers = chosen_lps
+        .into_iter()
+        .rev()
+        .map(|abs_lp| {
+            let (tier_idx, tier_name, short_label) = abs_lp_to_division(abs_lp);
+            DivisionMarker {
+                tier_idx,
+                tier_name,
+                short_label,
+                abs_lp,
+            }
+        })
+        .collect();
+
+    LpYAxis {
+        min_lp,
+        max_lp,
+        markers,
+    }
+}
+
+/// Formats a Unix timestamp (seconds) as `"Today"` or `"Mon DD"` (e.g. `"Nov 28"`).
+pub fn format_epoch_short_date(epoch_secs: i64, now_epoch_secs: i64) -> String {
+    if epoch_secs <= 0 {
+        return "—".to_string();
+    }
+    if now_epoch_secs > 0 && (now_epoch_secs - epoch_secs).abs() < 18 * 3600 {
+        return "Today".to_string();
+    }
+    let days = epoch_secs.div_euclid(86_400);
+    let (_, month, day) = civil_from_days(days);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+    format!("{mon} {day}")
+}
+
+/// Howard Hinnant's civil-from-days algorithm (Gregorian calendar).
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = y + i64::from(m <= 2);
+    (year, m, d)
+}
+
+/// Computes 3–4 evenly spaced bottom X-axis date ticks aligned to plot bounds.
+pub fn compute_lp_date_ticks(points: &[RankLpPoint], now_epoch_secs: i64) -> Vec<String> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let has_ts = points.iter().any(|pt| pt.epoch_secs > 0);
+    if !has_ts {
+        return Vec::new();
+    }
+    let n = points.len();
+    let tick_count = if n >= 4 { 4 } else { n.max(2) };
+    let mut ticks = Vec::with_capacity(tick_count);
+    for i in 0..tick_count {
+        let idx = if tick_count == 1 {
+            0
+        } else {
+            ((i * (n - 1)) as f32 / (tick_count - 1) as f32).round() as usize
+        }
+        .min(n - 1);
+        ticks.push(format_epoch_short_date(
+            points[idx].epoch_secs,
+            now_epoch_secs,
+        ));
+    }
+    ticks
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RankLpPoint {
     pub abs_lp: f32,
@@ -1003,11 +1294,16 @@ pub struct RankLpPoint {
 #[derive(Debug, Clone)]
 pub struct RankProgressionSeries {
     pub points: Vec<RankLpPoint>,
+    #[allow(dead_code)]
     pub delta_30d: Option<i32>,
+    #[allow(dead_code)]
     pub delta_7d: Option<i32>,
     /// `(tier_idx, tier_name, abs_lp_boundary)` ordered highest → lowest.
+    #[allow(dead_code)]
     pub tier_bands: Vec<(usize, &'static str, f32)>,
+    #[allow(dead_code)]
     pub min_lp: f32,
+    #[allow(dead_code)]
     pub max_lp: f32,
 }
 
@@ -1157,214 +1453,352 @@ pub fn compute_rank_progression(
     }
 }
 
-/// Renders a DPM-style Rank & LP progression chart with left-axis rank emblems,
-/// horizontal dashed tier boundaries, translucent area fill, and a tier-colored smooth curve.
+/// Renders an auto-zoomed Rank & LP progression chart with 2–3 division markers,
+/// horizontal dashed guide lines, bottom X-axis date ticks, translucent area fill,
+/// smooth tier-colored curve, and interactive hover snapping with glowing dot + tooltip.
 pub fn rank_progression_chart(
-    series: RankProgressionSeries,
+    points: Vec<RankLpPoint>,
     rank_icons: Vec<(usize, Option<PathBuf>)>,
     height: f32,
+    hovered_idx: Option<usize>,
+    now_epoch_secs: i64,
+    on_hover: impl Fn(Option<usize>, &mut gpui::App) + Clone + 'static,
 ) -> AnyElement {
+    let y_axis = compute_lp_y_axis(&points);
+    let date_ticks = compute_lp_date_ticks(&points, now_epoch_secs);
     let dash_color = theme::border_subtle();
-    let mid_dash_color = theme::with_alpha(theme::palette().border, 0.25);
 
-    let pad_y = 12.0_f32;
+    let pad_y = 14.0_f32;
     let inner_h = (height - pad_y * 2.0).max(10.0);
-    let span = (series.max_lp - series.min_lp).max(400.0);
+    let min_lp = y_axis.min_lp;
+    let max_lp = y_axis.max_lp;
+    let span = (max_lp - min_lp).max(100.0);
     let lp_to_y = move |lp: f32| -> f32 {
-        let norm = ((lp - series.min_lp) / span).clamp(0.0, 1.0);
+        let norm = ((lp - min_lp) / span).clamp(0.0, 1.0);
         pad_y + inner_h * (1.0 - norm)
     };
 
-    let icon_size = 16.0_f32;
-    let y_axis_icons: Vec<AnyElement> = series
-        .tier_bands
+    let marker_h = 16.0_f32;
+    let y_axis_markers: Vec<AnyElement> = y_axis
+        .markers
         .iter()
-        .map(|&(tier_idx, _, boundary_lp)| {
-            let y = lp_to_y(boundary_lp);
-            let top = (y - icon_size * 0.5).clamp(0.0, (height - icon_size).max(0.0));
+        .map(|marker| {
+            let y = lp_to_y(marker.abs_lp);
+            let top = (y - marker_h * 0.5).clamp(0.0, (height - marker_h).max(0.0));
             let icon_path = rank_icons
                 .iter()
-                .find(|(idx, _)| *idx == tier_idx)
+                .find(|(idx, _)| *idx == marker.tier_idx)
                 .and_then(|(_, path)| path.clone());
-            let tier_col = rgb(tier_color_hex(tier_idx));
-            let mut slot = div()
-                .absolute()
-                .left(px(0.))
-                .top(px(top))
-                .w(px(icon_size))
-                .h(px(icon_size))
+            let tier_col = rgb(tier_color_hex(marker.tier_idx));
+            let mut badge = div()
+                .w(px(14.))
+                .h(px(14.))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center();
             if let Some(path) = icon_path {
-                slot = slot.child(img(path).size_full().object_fit(ObjectFit::Contain));
+                badge = badge.child(img(path).size_full().object_fit(ObjectFit::Contain));
             } else {
-                slot = slot
+                badge = badge
                     .rounded(px(999.))
-                    .bg(theme::with_alpha(tier_color_hex(tier_idx), 0.18))
+                    .bg(theme::with_alpha(tier_color_hex(marker.tier_idx), 0.18))
                     .border_1()
-                    .border_color(theme::with_alpha(tier_color_hex(tier_idx), 0.55))
-                    .text_size(px(9.))
+                    .border_color(theme::with_alpha(tier_color_hex(marker.tier_idx), 0.55))
+                    .text_size(px(8.))
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(tier_col)
-                    .child(t(tier_short_badge(tier_idx)));
+                    .child(t(tier_short_badge(marker.tier_idx)));
             }
-            slot.into_any_element()
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(top))
+                .h(px(marker_h))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(badge)
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::muted_fg())
+                        .child(t(marker.short_label.clone())),
+                )
+                .into_any_element()
         })
         .collect();
 
-    let tier_boundaries: Vec<f32> = series.tier_bands.iter().map(|&(_, _, lp)| lp).collect();
-    let points = series.points;
-    let min_lp = series.min_lp;
+    let tooltip_text = hovered_idx.and_then(|idx| {
+        let pt = points.get(idx)?;
+        let date = format_epoch_short_date(pt.epoch_secs, now_epoch_secs);
+        let rank_str = format_abs_lp_rank(pt.abs_lp);
+        let step_delta = if idx > 0 {
+            let prev = points[idx - 1].abs_lp;
+            let diff = (pt.abs_lp - prev).round() as i32;
+            Some(diff)
+        } else {
+            None
+        };
+        Some((date, rank_str, step_delta))
+    });
+
+    let guide_lps: Vec<f32> = y_axis.markers.iter().map(|m| m.abs_lp).collect();
+    let point_count = points.len();
+    let points_for_canvas = points;
+
+    let hit_strips: Vec<AnyElement> = (0..point_count)
+        .map(|idx| {
+            let cb = on_hover.clone();
+            div()
+                .id(("lp-hit", idx))
+                .flex_1()
+                .h_full()
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        cb(Some(idx), cx);
+                    }
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    let on_leave = on_hover;
+    let plot_area = div()
+        .id("lp-plot-area")
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(height))
+        .on_hover(move |hovered, _, cx| {
+            if !*hovered {
+                on_leave(None, cx);
+            }
+        })
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if w <= 8.0 || h <= 8.0 {
+                        return;
+                    }
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let pad_x = 6.0_f32;
+                    let inner_w = (w - pad_x * 2.0).max(4.0);
+                    let chart_inner_h = (h - pad_y * 2.0).max(10.0);
+                    let to_y = |lp: f32| -> f32 {
+                        let norm = ((lp - min_lp) / span).clamp(0.0, 1.0);
+                        oy + pad_y + chart_inner_h * (1.0 - norm)
+                    };
+
+                    // Horizontal dashed division guide lines
+                    for &boundary in &guide_lps {
+                        let y = to_y(boundary);
+                        paint_dashed_hline(
+                            window,
+                            ox + pad_x,
+                            ox + w - pad_x,
+                            y,
+                            4.0,
+                            5.0,
+                            dash_color,
+                        );
+                    }
+
+                    if points_for_canvas.is_empty() {
+                        return;
+                    }
+
+                    if points_for_canvas.len() == 1 {
+                        let cx = ox + pad_x + inner_w * 0.5;
+                        let cy = to_y(points_for_canvas[0].abs_lp);
+                        let col = abs_lp_stroke_color(points_for_canvas[0].abs_lp);
+                        paint_circle(window, cx, cy, 4.0, col);
+                        return;
+                    }
+
+                    // Map points to screen coordinates and build a smooth Catmull-Rom curve.
+                    let count = points_for_canvas.len();
+                    let raw: Vec<(f32, f32, f32)> = points_for_canvas
+                        .iter()
+                        .enumerate()
+                        .map(|(i, pt)| {
+                            let x = ox + pad_x + inner_w * (i as f32 / (count - 1) as f32);
+                            let y = to_y(pt.abs_lp);
+                            (x, y, pt.abs_lp)
+                        })
+                        .collect();
+
+                    let steps = 6usize;
+                    let mut smooth: Vec<(f32, f32, f32)> =
+                        Vec::with_capacity((count - 1) * steps + 1);
+                    for i in 0..count - 1 {
+                        let p0 = if i == 0 { raw[0] } else { raw[i - 1] };
+                        let p1 = raw[i];
+                        let p2 = raw[i + 1];
+                        let p3 = if i + 2 < count {
+                            raw[i + 2]
+                        } else {
+                            raw[count - 1]
+                        };
+                        let y_lo = p1.1.min(p2.1);
+                        let y_hi = p1.1.max(p2.1);
+                        for s in 0..steps {
+                            let t = s as f32 / steps as f32;
+                            let x = p1.0 + (p2.0 - p1.0) * t;
+                            let y = catmull_rom(p0.1, p1.1, p2.1, p3.1, t)
+                                .clamp(y_lo - 4.0, y_hi + 4.0);
+                            let lp = p1.2 + (p2.2 - p1.2) * t;
+                            smooth.push((x, y, lp));
+                        }
+                    }
+                    if let Some(&last) = raw.last() {
+                        smooth.push(last);
+                    }
+
+                    // Flat 14% translucent fill underneath the curve
+                    let bottom_y = oy + h - pad_y * 0.5;
+                    let line_col = smooth
+                        .last()
+                        .map(|&(_, _, lp)| abs_lp_stroke_color(lp))
+                        .unwrap_or_else(theme::green_win);
+                    let fill_col = with_opacity(line_col, 0.14);
+                    let mut area = PathBuilder::fill();
+                    area.move_to(point(px(smooth[0].0), px(bottom_y)));
+                    for &(x, y, _) in &smooth {
+                        area.line_to(point(px(x), px(y)));
+                    }
+                    if let Some(&(last_x, _, _)) = smooth.last() {
+                        area.line_to(point(px(last_x), px(bottom_y)));
+                    }
+                    area.close();
+                    if let Ok(path) = area.build() {
+                        window.paint_path(path, fill_col);
+                    }
+
+                    // Multi-colored tier-gradient stroke
+                    for seg in smooth.windows(2) {
+                        let (x0, y0, lp0) = seg[0];
+                        let (x1, y1, lp1) = seg[1];
+                        let col = abs_lp_stroke_color((lp0 + lp1) * 0.5);
+                        let mut stroke = PathBuilder::stroke(px(2.2));
+                        stroke.move_to(point(px(x0), px(y0)));
+                        stroke.line_to(point(px(x1), px(y1)));
+                        if let Ok(path) = stroke.build() {
+                            window.paint_path(path, col);
+                        }
+                    }
+
+                    // Hovered point: 6px glowing indicator + subtle vertical hairline
+                    if let Some(idx) = hovered_idx
+                        && let Some(&(hx, hy, hlp)) = raw.get(idx)
+                    {
+                        let col = abs_lp_stroke_color(hlp);
+                        let mut guide = PathBuilder::stroke(px(1.0));
+                        guide.move_to(point(px(hx), px(oy + pad_y * 0.5)));
+                        guide.line_to(point(px(hx), px(bottom_y)));
+                        if let Ok(path) = guide.build() {
+                            window.paint_path(path, with_opacity(col, 0.35));
+                        }
+                        paint_circle(window, hx, hy, 6.5, with_opacity(col, 0.28));
+                        paint_circle(window, hx, hy, 3.0, col);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_stretch()
+                .children(hit_strips),
+        )
+        .when_some(tooltip_text, |plot, (date, rank_str, step_delta)| {
+            plot.child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .left(px(6.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(theme::secondary())
+                    .border_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(10.))
+                    .child(
+                        div()
+                            .text_color(theme::muted_fg())
+                            .child(t(date)),
+                    )
+                    .child(div().text_color(theme::subtle_fg()).child(t("·")))
+                    .child(
+                        div()
+                            .font_family(theme::mono())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::foreground())
+                            .child(t(rank_str)),
+                    )
+                    .when_some(step_delta, |pill, diff| {
+                        let col = theme::signed_delta_color(diff);
+                        pill.child(div().text_color(theme::subtle_fg()).child(t("·")))
+                            .child(
+                                div()
+                                    .font_family(theme::mono())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col)
+                                    .child(t(format!("{diff:+} LP"))),
+                            )
+                    }),
+            )
+        });
 
     div()
         .w_full()
-        .h(px(height))
         .flex()
-        .items_stretch()
-        .gap(px(6.))
+        .flex_col()
+        .gap(px(4.))
         .child(
             div()
-                .relative()
-                .w(px(icon_size + 2.0))
+                .w_full()
                 .h(px(height))
-                .flex_shrink_0()
-                .children(y_axis_icons),
-        )
-        .child(
-            div().flex_1().min_w(px(0.)).h(px(height)).child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let w = f32::from(bounds.size.width);
-                        let h = f32::from(bounds.size.height);
-                        if w <= 8.0 || h <= 8.0 {
-                            return;
-                        }
-                        let ox = f32::from(bounds.origin.x);
-                        let oy = f32::from(bounds.origin.y);
-                        let pad_x = 4.0_f32;
-                        let inner_w = (w - pad_x * 2.0).max(4.0);
-                        let chart_inner_h = (h - pad_y * 2.0).max(10.0);
-                        let to_y = |lp: f32| -> f32 {
-                            let norm = ((lp - min_lp) / span).clamp(0.0, 1.0);
-                            oy + pad_y + chart_inner_h * (1.0 - norm)
-                        };
-
-                        // Horizontal dashed tier guide lines + subtle midpoint guides
-                        for (i, &boundary) in tier_boundaries.iter().enumerate() {
-                            let y = to_y(boundary);
-                            paint_dashed_hline(
-                                window,
-                                ox + pad_x,
-                                ox + w - pad_x,
-                                y,
-                                5.0,
-                                5.0,
-                                dash_color,
-                            );
-                            if i + 1 < tier_boundaries.len() {
-                                let mid_y = to_y((boundary + tier_boundaries[i + 1]) * 0.5);
-                                paint_dashed_hline(
-                                    window,
-                                    ox + pad_x,
-                                    ox + w - pad_x,
-                                    mid_y,
-                                    2.0,
-                                    6.0,
-                                    mid_dash_color,
-                                );
-                            }
-                        }
-
-                        if points.is_empty() {
-                            return;
-                        }
-
-                        if points.len() == 1 {
-                            let cx = ox + pad_x + inner_w * 0.5;
-                            let cy = to_y(points[0].abs_lp);
-                            let col = abs_lp_stroke_color(points[0].abs_lp);
-                            paint_circle(window, cx, cy, 4.0, col);
-                            return;
-                        }
-
-                        // Map points to screen coordinates and build a smooth Catmull-Rom curve.
-                        let count = points.len();
-                        let raw: Vec<(f32, f32, f32)> = points
-                            .iter()
-                            .enumerate()
-                            .map(|(i, pt)| {
-                                let x = ox + pad_x + inner_w * (i as f32 / (count - 1) as f32);
-                                let y = to_y(pt.abs_lp);
-                                (x, y, pt.abs_lp)
-                            })
-                            .collect();
-
-                        let steps = 6usize;
-                        let mut smooth: Vec<(f32, f32, f32)> =
-                            Vec::with_capacity((count - 1) * steps + 1);
-                        for i in 0..count - 1 {
-                            let p0 = if i == 0 { raw[0] } else { raw[i - 1] };
-                            let p1 = raw[i];
-                            let p2 = raw[i + 1];
-                            let p3 = if i + 2 < count {
-                                raw[i + 2]
-                            } else {
-                                raw[count - 1]
-                            };
-                            let y_lo = p1.1.min(p2.1);
-                            let y_hi = p1.1.max(p2.1);
-                            for s in 0..steps {
-                                let t = s as f32 / steps as f32;
-                                let x = p1.0 + (p2.0 - p1.0) * t;
-                                let y = catmull_rom(p0.1, p1.1, p2.1, p3.1, t)
-                                    .clamp(y_lo - 4.0, y_hi + 4.0);
-                                let lp = p1.2 + (p2.2 - p1.2) * t;
-                                smooth.push((x, y, lp));
-                            }
-                        }
-                        if let Some(&last) = raw.last() {
-                            smooth.push(last);
-                        }
-
-                        // Flat 14% translucent fill underneath the curve
-                        let bottom_y = oy + h - pad_y * 0.5;
-                        let line_col = smooth
-                            .last()
-                            .map(|&(_, _, lp)| abs_lp_stroke_color(lp))
-                            .unwrap_or_else(theme::green_win);
-                        let fill_col = with_opacity(line_col, 0.14);
-                        let mut area = PathBuilder::fill();
-                        area.move_to(point(px(smooth[0].0), px(bottom_y)));
-                        for &(x, y, _) in &smooth {
-                            area.line_to(point(px(x), px(y)));
-                        }
-                        if let Some(&(last_x, _, _)) = smooth.last() {
-                            area.line_to(point(px(last_x), px(bottom_y)));
-                        }
-                        area.close();
-                        if let Ok(path) = area.build() {
-                            window.paint_path(path, fill_col);
-                        }
-
-                        // Multi-colored tier-gradient stroke
-                        for seg in smooth.windows(2) {
-                            let (x0, y0, lp0) = seg[0];
-                            let (x1, y1, lp1) = seg[1];
-                            let col = abs_lp_stroke_color((lp0 + lp1) * 0.5);
-                            let mut stroke = PathBuilder::stroke(px(2.4));
-                            stroke.move_to(point(px(x0), px(y0)));
-                            stroke.line_to(point(px(x1), px(y1)));
-                            if let Ok(path) = stroke.build() {
-                                window.paint_path(path, col);
-                            }
-                        }
-                    },
+                .flex()
+                .items_stretch()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .relative()
+                        .w(px(42.))
+                        .h(px(height))
+                        .flex_shrink_0()
+                        .children(y_axis_markers),
                 )
-                .size_full(),
-            ),
+                .child(plot_area),
         )
+        .when(!date_ticks.is_empty(), |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .pl(px(48.))
+                    .pr(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(10.))
+                    .text_color(theme::muted_fg())
+                    .children(date_ticks.into_iter().map(|tick| div().child(t(tick)))),
+            )
+        })
         .into_any_element()
 }
 
@@ -2128,5 +2562,69 @@ mod tests {
         );
         let _ahead = matchup_winrate_bar(56.0);
         let _behind = matchup_winrate_bar(44.0);
+    }
+
+    #[test]
+    fn lp_y_axis_auto_zooms_to_division_boundaries_and_centers_flat_series() {
+        let pts = vec![
+            RankLpPoint {
+                abs_lp: 2040.0, // Emerald IV 40 LP
+                epoch_secs: 1_700_000_000,
+            },
+            RankLpPoint {
+                abs_lp: 2146.0, // Emerald III 46 LP
+                epoch_secs: 1_700_864_000,
+            },
+        ];
+        let axis = compute_lp_y_axis(&pts);
+        assert_eq!(axis.min_lp, 1900.0);
+        assert_eq!(axis.max_lp, 2200.0);
+        assert!(axis.markers.len() >= 2 && axis.markers.len() <= 3);
+        assert_eq!(axis.markers.first().unwrap().short_label, "E2");
+        assert_eq!(axis.markers.last().unwrap().short_label, "P1");
+
+        // Flat series (0 LP delta): centered vertically with +/-100 LP bounds
+        let flat = vec![
+            RankLpPoint {
+                abs_lp: 2150.0,
+                epoch_secs: 1_700_000_000,
+            },
+            RankLpPoint {
+                abs_lp: 2150.0,
+                epoch_secs: 1_700_100_000,
+            },
+        ];
+        let flat_axis = compute_lp_y_axis(&flat);
+        assert_eq!(flat_axis.min_lp, 2050.0);
+        assert_eq!(flat_axis.max_lp, 2250.0);
+    }
+
+    #[test]
+    fn lp_timeframe_default_and_filtering_respects_window_bounds() {
+        let now = 1_765_400_000_i64;
+        let day = 86_400_i64;
+        let pts = vec![
+            RankLpPoint { abs_lp: 2000.0, epoch_secs: now - 60 * day },
+            RankLpPoint { abs_lp: 2080.0, epoch_secs: now - 25 * day },
+            RankLpPoint { abs_lp: 2120.0, epoch_secs: now - 5 * day },
+            RankLpPoint { abs_lp: 2164.0, epoch_secs: now },
+        ];
+        assert_eq!(default_lp_timeframe(&pts), LpTimeframe::D90);
+        assert_eq!(default_lp_timeframe(&pts[1..]), LpTimeframe::D30);
+
+        let d7 = filter_lp_points_by_timeframe(&pts, LpTimeframe::D7);
+        assert_eq!(d7.len(), 3); // anchor at -25d + -5d + now
+        assert_eq!(series_net_delta(&d7), Some(84));
+
+        let split = filter_lp_points_by_timeframe(&pts, LpTimeframe::Split);
+        assert_eq!(split.len(), 4);
+        assert_eq!(series_net_delta(&split), Some(164));
+
+        assert_eq!(format_abs_lp_rank(2164.0), "Emerald III 64 LP");
+        assert_eq!(format_abs_lp_rank(2920.0), "Master 120 LP");
+        assert_eq!(format_epoch_short_date(now, now), "Today");
+        let ticks = compute_lp_date_ticks(&pts, now);
+        assert_eq!(ticks.len(), 4);
+        assert_eq!(ticks.last().unwrap(), "Today");
     }
 }
