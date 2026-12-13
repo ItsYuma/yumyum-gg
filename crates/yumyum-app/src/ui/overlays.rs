@@ -300,9 +300,9 @@ fn render_scoreboard_gold(
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(alpha_hex(0xE8EEF9, 0.72))
                     .child(t(if preview {
-                        "Bao.gg preview"
+                        "YumBao preview"
                     } else {
-                        "Bao.gg"
+                        "YumBao"
                     })),
             ),
     );

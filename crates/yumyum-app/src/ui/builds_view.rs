@@ -469,7 +469,7 @@ fn role_switch(selected: Role, cx: &mut Context<MainWindowView>) -> AnyElement {
 
 pub(crate) fn role_display_label(role: Role) -> &'static str {
     match role {
-        Role::Adc => "Bot",
+        Role::Adc => "BOT",
         other => other.short_label(),
     }
 }

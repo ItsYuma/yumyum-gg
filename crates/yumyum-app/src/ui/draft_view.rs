@@ -1,4 +1,4 @@
-//! Champ-select draft assistant.
+//! Champ-select draft assistant (Wave 2 v3).
 //!
 //! Live sessions come from the League client. Outside champ select the same screen
 //! runs a local sandbox so the radar, suggestions, and post-lock build can be reviewed
@@ -8,32 +8,46 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, CursorStyle, Entity, ObjectFit, Window, div, img, prelude::*,
+    AnyElement, Context, CursorStyle, Entity, FontWeight, ObjectFit, Window, div, img, prelude::*,
     px, rgb,
 };
 use yumyum_core::{
     ChampionBuild, DraftAnalysis, DraftEdge, DraftQuestion, DraftSeatView, DraftSuggestion,
-    EditableRunePage, Role, RuneTreeCatalog, draft_edge,
+    EditableRunePage, ReasonTag, Role, RuneTreeCatalog, TierGrade, draft_edge,
 };
 
 use crate::icons::{IconKey, IconStore};
 use crate::state::{AppState, ImportRequest};
-use crate::theme;
-use crate::ui::charts::{draft_radar_chart, win_probability_track};
+use crate::theme::{self, TagTone};
+use crate::ui::charts::{draft_radar_chart, win_probability_track_h};
 use crate::ui::format::skill_priority;
+use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::main_window::MainWindowView;
 use crate::ui::names::summoner_spell_name;
 use crate::ui::rune_editor;
-use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
-use crate::ui::text_input::TextInput;
+use crate::ui::shadcn::{self, ButtonVariant, SegmentTone};
 use crate::ui::t;
+use crate::ui::text_input::TextInput;
 
-pub fn draft_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
+pub fn draft_view(
+    view: &mut MainWindowView,
+    window: &Window,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
     let model = {
         let state = view.state.read(cx);
         DraftModel::from_state(state)
     };
+    if view.last_draft_question != model.question {
+        view.last_draft_question = model.question;
+        view.draft_show_all = false;
+    }
+    let show_all = view.draft_show_all;
+    let viewport_w = f32::from(window.viewport_size().width);
+    let content_w = (viewport_w - 236.0).max(320.0);
     let search = view.draft_search_input.clone();
+    let search_focused = search.read(cx).is_focused(window);
+
     div()
         .id("draft-scroll")
         .flex()
@@ -43,8 +57,16 @@ pub fn draft_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> An
         .gap(px(12.))
         .overflow_y_scroll()
         .overflow_x_hidden()
-        .child(header(&model, cx))
-        .child(body(&model, search, cx))
+        .child(header(&model, content_w, cx))
+        .child(body(
+            &model,
+            viewport_w,
+            content_w,
+            show_all,
+            search,
+            search_focused,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -261,11 +283,15 @@ fn face(state: &AppState, id: u32, name: &str) -> Face {
 
 fn body(
     model: &DraftModel,
+    viewport_w: f32,
+    content_w: f32,
+    show_all: bool,
     search: Entity<TextInput>,
+    search_focused: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let Some(analysis) = model.analysis.as_ref() else {
-        return empty_state(model, cx);
+        return empty_state(cx);
     };
     div()
         .flex()
@@ -273,96 +299,166 @@ fn body(
         .gap(px(12.))
         .w_full()
         .min_w(px(0.))
-        .child(arena(model, analysis, cx))
+        .child(arena(model, analysis, viewport_w, content_w, cx))
         .when(model.aram && !model.bench.is_empty(), |column| {
             column.child(bench_strip(model, cx))
         })
-        .child(lower_stage(model, analysis, search, cx))
+        .child(lower_stage(
+            model,
+            analysis,
+            content_w,
+            show_all,
+            search,
+            search_focused,
+            cx,
+        ))
         .into_any_element()
 }
 
-fn header(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn header(model: &DraftModel, content_w: f32, cx: &mut Context<MainWindowView>) -> AnyElement {
     let fraction = model.timer_fraction;
+    let narrow = content_w < 1180.0;
+
+    let bar = shadcn::card()
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .min_w(px(0.))
+        .px(px(16.))
+        .when(!narrow, |card| {
+            card.h(px(56.))
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(header_leading(model))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(header_center(model, cx)),
+                )
+                .child(header_trailing(model, cx))
+        })
+        .when(narrow, |card| {
+            card.py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(header_leading(model))
+                        .child(header_trailing(model, cx)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .child(header_center(model, cx)),
+                )
+        })
+        .when_some(fraction, |card, frac| card.child(timer_bar(frac)));
+
     div()
         .flex()
         .flex_col()
         .min_w(px(0.))
         .w_full()
-        .child(control_row(model, cx))
-        .when(fraction.is_some(), |column| {
-            column.child(timer_bar(fraction.unwrap_or(0.0)))
+        .child(bar)
+        .when_some(model.status.clone(), |col, msg| {
+            col.child(div().mt(px(8.)).child(shadcn::alert("Draft", msg, false)))
         })
-        .when(
-            model.meta_error.is_some() || model.status.is_some(),
-            |column| column.child(status_banner(model)),
-        )
-        .into_any_element()
-}
-
-fn control_row(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    div()
-        .h(px(42.))
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(header_leading(model))
-        .child(header_center(model, cx))
-        .child(header_trailing(model, cx))
+        .when_some(model.import_status.clone(), |col, msg| {
+            let is_err = msg.to_ascii_lowercase().contains("fail")
+                || msg.to_ascii_lowercase().contains("couldn't");
+            col.child(div().mt(px(8.)).child(shadcn::alert("Import", msg, is_err)))
+        })
         .into_any_element()
 }
 
 fn header_leading(model: &DraftModel) -> AnyElement {
     let seconds = model.timer_seconds;
     div()
-        .flex_1()
-        .min_w(px(0.))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(8.))
-        .overflow_hidden()
-        .child(shadcn::badge(phase_copy(model), phase_badge(model)))
+        .child(phase_pill(model))
         .child(
             div()
-                .min_w(px(0.))
-                .text_xs()
-                .text_color(theme::text_muted())
-                .truncate()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .whitespace_nowrap()
                 .child(t(model.queue.clone())),
         )
-        .when(model.sandbox && !model.live, |row| {
-            row.child(shadcn::badge("SANDBOX", BadgeVariant::Warning))
+        .when_some(seconds, |row, secs| {
+            let timer_color = if secs <= 5 {
+                theme::destructive()
+            } else if secs <= 10 {
+                theme::amber_warn()
+            } else {
+                theme::foreground()
+            };
+            row.child(div().text_color(theme::subtle_fg()).child(t("·")))
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(timer_color)
+                        .whitespace_nowrap()
+                        .child(t(format!("{secs}s"))),
+                )
         })
-        .when(seconds.is_some(), |row| {
-            row.child(
-                div()
-                    .flex_shrink_0()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::text_primary())
-                    .whitespace_nowrap()
-                    .child(t(format!("{}s", seconds.unwrap_or(0)))),
-            )
+        .when(model.sandbox && !model.live, |row| {
+            row.child(shadcn::tag_pill("Sandbox", TagTone::Warning))
         })
         .when_some(model.matrix_label.clone(), |row, label| {
             row.child(
                 div()
-                    .flex_shrink_0()
-                    .h(px(20.))
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::muted_bg())
-                    .text_xs()
-                    .text_color(theme::text_muted())
+                    .font_family(theme::mono())
+                    .text_size(px(11.))
+                    .text_color(theme::subtle_fg())
                     .whitespace_nowrap()
                     .child(t(label)),
             )
         })
+        .into_any_element()
+}
+
+fn phase_pill(model: &DraftModel) -> AnyElement {
+    let p = theme::palette();
+    let (label, bg, fg) = match model.question {
+        DraftQuestion::Pick => ("PICK", rgb(p.primary_solid), rgb(p.primary_foreground)),
+        DraftQuestion::Ban => ("BAN", rgb(p.destructive), rgb(0xFFFFFF)),
+        DraftQuestion::Build => (
+            "BUILD",
+            theme::with_alpha(p.positive, 0.18),
+            theme::green_win(),
+        ),
+    };
+    div()
+        .h(px(22.))
+        .px(px(10.))
+        .rounded(px(999.))
+        .bg(bg)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(fg)
+        .child(t(label))
         .into_any_element()
 }
 
@@ -371,7 +467,8 @@ fn header_center(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEle
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .flex_wrap()
+        .gap(px(12.))
         .child(role_pills(model, cx))
         .child(mode_pills(model, cx))
         .into_any_element()
@@ -379,44 +476,51 @@ fn header_center(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEle
 
 fn header_trailing(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
-        .flex_1()
-        .min_w(px(0.))
+        .flex_shrink_0()
         .flex()
         .items_center()
-        .justify_end()
-        .gap(px(6.))
-        .child(shadcn::button(
+        .gap(px(10.))
+        .child(shadcn::button_sm_opts(
             "draft-refresh",
             if model.meta_loading {
-                "Syncing"
+                "Syncing…"
             } else {
                 "Refresh"
             },
-            ButtonVariant::Secondary,
+            Some(Glyph::Refresh),
+            ButtonVariant::Ghost,
+            model.meta_loading,
             cx.listener(|this, _, _, cx| {
                 this.state
                     .update(cx, |state, cx| state.refresh_draft_meta(cx));
             }),
         ))
         .when(!model.live, |row| {
-            row.child(shadcn::button(
-                "draft-sandbox",
-                "Sandbox",
-                if model.sandbox {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                },
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |state, cx| state.toggle_sandbox(cx));
-                }),
-            ))
+            row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::muted_fg())
+                            .child(t("Sandbox")),
+                    )
+                    .child(shadcn::switch(
+                        "draft-sandbox",
+                        model.sandbox,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |state, cx| state.toggle_sandbox(cx));
+                        }),
+                    )),
+            )
         })
         .when(model.sandbox, |row| {
-            row.child(shadcn::button(
+            row.child(shadcn::button_sm(
                 "draft-reset",
                 "Reset",
-                ButtonVariant::Outline,
+                ButtonVariant::Ghost,
                 cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |state, cx| state.reset_sandbox(cx));
                 }),
@@ -425,89 +529,69 @@ fn header_trailing(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyE
         .into_any_element()
 }
 
-fn status_banner(model: &DraftModel) -> AnyElement {
-    div()
-        .pt(px(4.))
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .min_w(px(0.))
-        .when(model.meta_error.is_some(), |column| {
-            column.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::destructive())
-                    .child(t(format!(
-                        "Meta data · {}",
-                        model.meta_error.clone().unwrap_or_default()
-                    ))),
-            )
-        })
-        .when(model.status.is_some(), |column| {
-            column.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(t(model.status.clone().unwrap_or_default())),
-            )
-        })
-        .into_any_element()
-}
-
 fn timer_bar(fraction: f32) -> AnyElement {
     let fraction = fraction.clamp(0.0, 1.0);
+    let fill = if fraction <= 0.15 {
+        theme::amber_warn()
+    } else {
+        theme::primary()
+    };
     div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
         .h(px(2.))
-        .w_full()
         .flex()
-        .bg(theme::secondary())
-        .child(
-            div()
-                .h_full()
-                .flex_grow((fraction * 100.0).max(0.01))
-                .bg(theme::primary()),
-        )
-        .child(
-            div()
-                .h_full()
-                .flex_grow(((1.0 - fraction) * 100.0).max(0.01)),
-        )
+        .bg(theme::accent())
+        .child(div().h_full().flex_grow((fraction * 100.0).max(0.01)).bg(fill))
+        .child(div().h_full().flex_grow(((1.0 - fraction) * 100.0).max(0.01)))
         .into_any_element()
-}
-
-fn phase_copy(model: &DraftModel) -> &'static str {
-    match model.question {
-        DraftQuestion::Ban => "BAN",
-        DraftQuestion::Build => "BUILD",
-        DraftQuestion::Pick => "PICK",
-    }
-}
-
-fn phase_badge(model: &DraftModel) -> BadgeVariant {
-    match model.question {
-        DraftQuestion::Ban => BadgeVariant::Destructive,
-        DraftQuestion::Build => BadgeVariant::Positive,
-        DraftQuestion::Pick => BadgeVariant::Default,
-    }
 }
 
 fn role_pills(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     if model.aram {
-        return div()
-            .child(shadcn::badge("ARAM", BadgeVariant::Secondary))
-            .into_any_element();
+        return shadcn::tag_pill("ARAM", TagTone::Neutral);
     }
-    shadcn::tabs_list()
+    shadcn::segmented(true)
         .children(Role::LANES.into_iter().enumerate().map(|(index, role)| {
-            shadcn::tabs_trigger(
-                ("draft-role", index),
-                role.short_label(),
-                model.role == role,
-                cx.listener(move |this, _, _, cx| {
+            let active = model.role == role;
+            let p = theme::palette();
+            div()
+                .id(("draft-role", index))
+                .h(px(24.))
+                .min_w(px(40.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(if active {
+                    rgb(p.accent)
+                } else {
+                    theme::with_alpha(p.background, 0.0)
+                })
+                .text_color(if active {
+                    rgb(p.foreground)
+                } else {
+                    rgb(p.muted_foreground)
+                })
+                .hover(move |style| {
+                    if active {
+                        style
+                    } else {
+                        style.text_color(rgb(p.foreground))
+                    }
+                })
+                .cursor(CursorStyle::PointingHand)
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.state
                         .update(cx, |state, cx| state.set_draft_role(role, cx));
-                }),
-            )
+                }))
+                .child(t(role.short_label()))
         }))
         .into_any_element()
 }
@@ -518,13 +602,13 @@ fn mode_pills(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElemen
         (DraftQuestion::Ban, "Ban"),
         (DraftQuestion::Build, "Build"),
     ];
-    shadcn::tabs_list()
+    shadcn::segmented(true)
         .children(
             modes
                 .into_iter()
                 .enumerate()
                 .map(|(index, (question, label))| {
-                    shadcn::tabs_trigger(
+                    shadcn::segment(
                         ("draft-mode", index),
                         label,
                         model.question == question,
@@ -538,58 +622,47 @@ fn mode_pills(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElemen
         .into_any_element()
 }
 
-fn empty_state(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn empty_state(cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
         .flex_1()
         .w_full()
-        .min_h(px(280.))
+        .min_h(px(320.))
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            shadcn::card()
-                .w(px(440.))
-                .max_w_full()
-                .p(px(20.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(shadcn::card_title("No champion select"))
-                .child(shadcn::card_description(
-                    "Queue on the Rift or in ARAM and the draft lands here. Load a sample to review the radar, bans, and build import.",
-                ))
-                .when(model.live, |card| {
-                    card.child(shadcn::card_description(
-                        "Waiting for the League champ-select session.",
-                    ))
-                })
-                .child(shadcn::button(
-                    "draft-load-sample",
-                    "Load Sample Draft",
-                    ButtonVariant::Primary,
-                    cx.listener(|this, _, _, cx| {
-                        this.state
-                            .update(cx, |state, cx| state.load_sample_draft(cx));
-                    }),
-                )),
-        )
+        .child(shadcn::empty_state(
+            "No champion select",
+            "Draft opens automatically when champ select starts.",
+            Some(shadcn::button(
+                "draft-load-sample",
+                "Load Sample Draft",
+                ButtonVariant::Primary,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.load_sample_draft(cx));
+                }),
+            )),
+        ))
         .into_any_element()
 }
 
 fn arena(
     model: &DraftModel,
     analysis: &DraftAnalysis,
+    viewport_w: f32,
+    content_w: f32,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     shadcn::card()
-        .p(px(14.))
-        .gap(px(12.))
+        .p(px(16.))
+        .gap(px(16.))
         .w_full()
         .min_w(px(0.))
         .flex()
         .flex_col()
         .child(ban_probability_row(model, analysis))
-        .child(seat_radar_row(model, analysis, cx))
+        .child(shadcn::separator())
+        .child(seat_radar_row(model, analysis, viewport_w, content_w, cx))
         .into_any_element()
 }
 
@@ -597,67 +670,86 @@ fn ban_probability_row(model: &DraftModel, analysis: &DraftAnalysis) -> AnyEleme
     let share = analysis.win_probability.clamp(0.0, 1.0);
     let blue_pct = (share * 100.0).round() as i32;
     let red_pct = 100 - blue_pct;
+    let edge = draft_edge(share);
+    let caption = match edge_reason(analysis) {
+        Some(reason) => format!("{} · {}", edge.label(), reason),
+        None => edge.label().to_string(),
+    };
+    let edge_color = match edge {
+        DraftEdge::Blue => theme::blue_order(),
+        DraftEdge::Red => theme::red_chaos(),
+        DraftEdge::Even => theme::muted_fg(),
+    };
+
     div()
+        .min_h(px(56.))
+        .w_full()
+        .min_w(px(0.))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(12.))
-        .w_full()
-        .min_w(px(0.))
         .child(ban_slots(model, &analysis.allies.bans))
         .child(
             div()
-                .flex_1()
-                .max_w(px(520.))
-                .min_w(px(0.))
+                .w(px(360.))
+                .max_w_full()
                 .flex()
                 .flex_col()
+                .items_center()
                 .gap(px(6.))
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .min_w(px(0.))
+                        .gap(px(10.))
                         .child(percent_label(blue_pct, theme::blue_order()))
-                        .child(edge_label(share))
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w(px(160.))
+                                .pt(px(8.))
+                                .pb(px(3.))
+                                .child(win_probability_track_h(share, 8.0))
+                                // 50% marker tick + chevron
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .child(glyph(Glyph::ChevronDown, 10., theme::subtle_fg()))
+                                        .child(
+                                            div()
+                                                .mt(px(-2.))
+                                                .w(px(2.))
+                                                .h(px(14.))
+                                                .rounded(px(1.))
+                                                .bg(theme::foreground()),
+                                        ),
+                                ),
+                        )
                         .child(percent_label(red_pct, theme::red_chaos())),
                 )
-                .child(win_probability_track(share))
-                .when_some(edge_reason(analysis), |column, reason| {
-                    column.child(
-                        div()
-                            .text_center()
-                            .text_size(px(10.))
-                            .line_height(px(12.))
-                            .text_color(theme::text_muted())
-                            .truncate()
-                            .child(t(reason.to_string())),
-                    )
-                }),
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::muted_fg())
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .truncate()
+                        .child(div().text_color(edge_color).child(t(edge.label())))
+                        .when_some(edge_reason(analysis), |row, reason| {
+                            row.child(t(format!("· {reason}")))
+                        }),
+                )
+                .when(caption.is_empty(), |d| d),
         )
         .child(ban_slots(model, &analysis.enemies.bans))
-        .into_any_element()
-}
-
-fn edge_label(share: f32) -> AnyElement {
-    let edge = draft_edge(share);
-    let color = match edge {
-        DraftEdge::Blue => theme::blue_order(),
-        DraftEdge::Red => theme::red_chaos(),
-        DraftEdge::Even => theme::text_muted(),
-    };
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .text_center()
-        .text_size(px(11.))
-        .line_height(px(14.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(color)
-        .truncate()
-        .child(t(edge.label()))
         .into_any_element()
 }
 
@@ -673,8 +765,9 @@ fn edge_reason(analysis: &DraftAnalysis) -> Option<&str> {
 fn percent_label(percent: i32, color: gpui::Rgba) -> AnyElement {
     div()
         .flex_shrink_0()
-        .text_base()
-        .font_weight(gpui::FontWeight::BOLD)
+        .font_family(theme::mono())
+        .text_size(px(18.))
+        .font_weight(FontWeight::BOLD)
         .text_color(color)
         .whitespace_nowrap()
         .child(t(format!("{percent}%")))
@@ -685,13 +778,58 @@ fn ban_slots(model: &DraftModel, bans: &[u32]) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .gap(px(4.))
+        .gap(px(6.))
         .flex_shrink_0()
-        .children(
-            padded_bans(bans)
-                .into_iter()
-                .map(|id| square_portrait(&model.face(id), 28., 5.)),
-        )
+        .children(padded_bans(bans).into_iter().map(|id| {
+            let face = model.face(id);
+            let occupied = id != 0;
+            let mut slot = div()
+                .relative()
+                .w(px(26.))
+                .h(px(26.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(999.))
+                        .overflow_hidden()
+                        .bg(theme::muted_bg())
+                        .opacity(if occupied { 0.90 } else { 1.0 })
+                        .when(occupied, |inner| {
+                            if let Some(path) = &face.path {
+                                inner.child(
+                                    img(path.clone()).size_full().object_fit(ObjectFit::Cover),
+                                )
+                            } else {
+                                inner
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::muted_fg())
+                                    .child(t(initial(&face.name)))
+                            }
+                        }),
+                );
+            if occupied {
+                slot = slot.child(
+                    div()
+                        .absolute()
+                        .right(px(-2.))
+                        .bottom(px(-2.))
+                        .w(px(14.))
+                        .h(px(14.))
+                        .rounded(px(999.))
+                        .bg(theme::card_bg())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(glyph(Glyph::Ban, 12., theme::destructive())),
+                );
+            }
+            slot
+        }))
         .into_any_element()
 }
 
@@ -709,17 +847,77 @@ fn padded_bans(bans: &[u32]) -> [u32; 5] {
 fn seat_radar_row(
     model: &DraftModel,
     analysis: &DraftAnalysis,
+    viewport_w: f32,
+    content_w: f32,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
+    let card_h = if viewport_w >= 1200.0 { 232.0 } else { 196.0 };
+    let show_role_text = content_w >= 1100.0;
+    let radar_below = content_w < 1060.0;
+
+    if radar_below {
+        return div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(16.))
+                    .child(team_seats(
+                        model,
+                        &analysis.allies.seats,
+                        true,
+                        card_h,
+                        show_role_text,
+                        cx,
+                    ))
+                    .child(team_seats(
+                        model,
+                        &analysis.enemies.seats,
+                        false,
+                        card_h,
+                        show_role_text,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(radar_column(model, analysis, content_w)),
+            )
+            .into_any_element();
+    }
+
     div()
         .flex()
-        .items_center()
-        .gap(px(12.))
+        .items_start()
+        .gap(px(16.))
         .w_full()
         .min_w(px(0.))
-        .child(team_seats(model, &analysis.allies.seats, true, cx))
-        .child(radar_column(model, analysis))
-        .child(team_seats(model, &analysis.enemies.seats, false, cx))
+        .child(team_seats(
+            model,
+            &analysis.allies.seats,
+            true,
+            card_h,
+            show_role_text,
+            cx,
+        ))
+        .child(radar_column(model, analysis, content_w))
+        .child(team_seats(
+            model,
+            &analysis.enemies.seats,
+            false,
+            card_h,
+            show_role_text,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -727,51 +925,20 @@ fn team_seats(
     model: &DraftModel,
     seats: &[DraftSeatView],
     allies: bool,
+    card_h: f32,
+    show_role_text: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     div()
         .flex_1()
         .min_w(px(0.))
         .flex()
+        .justify_center()
         .gap(px(6.))
         .items_stretch()
-        .children(
-            seats
-                .iter()
-                .enumerate()
-                .map(|(index, seat)| seat_column(model, seat, allies, index, cx)),
-        )
-        .into_any_element()
-}
-
-fn seat_column(
-    model: &DraftModel,
-    seat: &DraftSeatView,
-    allies: bool,
-    index: usize,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    let label = seat_role_label(model, seat);
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(5.))
-        .child(seat_portrait(model, seat, allies, index, label, cx))
-        .child(
-            div()
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(if seat.is_local {
-                    theme::text_primary()
-                } else {
-                    theme::text_muted()
-                })
-                .child(t(label)),
-        )
+        .children(seats.iter().enumerate().map(|(index, seat)| {
+            seat_card(model, seat, allies, index, card_h, show_role_text, cx)
+        }))
         .into_any_element()
 }
 
@@ -787,34 +954,27 @@ fn seat_role_label(model: &DraftModel, seat: &DraftSeatView) -> &'static str {
 struct DraggedSeat {
     enemy_side: bool,
     from_role: Role,
-    champion_id: u32,
     champion_name: String,
     portrait: Option<PathBuf>,
 }
 
 struct DragSeatPreview {
-    champion_id: u32,
     champion_name: String,
     portrait: Option<PathBuf>,
 }
 
 impl Render for DragSeatPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let label = if self.champion_name.is_empty() {
-            format!("#{}", self.champion_id)
-        } else {
-            self.champion_name.clone()
-        };
         let mut card = div()
-            .w(px(72.))
-            .h(px(96.))
+            .w(px(56.))
+            .h(px(72.))
             .rounded(px(8.))
             .overflow_hidden()
             .relative()
-            .border_1()
+            .border(px(1.5))
             .border_color(theme::primary())
-            .bg(theme::with_alpha(0x09090B, 0.72))
-            .opacity(0.92)
+            .bg(theme::secondary())
+            .opacity(0.90)
             .shadow_md();
         if let Some(path) = self.portrait.clone() {
             card = card.child(
@@ -831,28 +991,13 @@ impl Render for DragSeatPreview {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(0xFAFAFA))
-                    .child(t(initial(&label))),
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::foreground())
+                    .child(t(initial(&self.champion_name))),
             );
         }
-        card.child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .px(px(6.))
-                .py(px(4.))
-                .bg(theme::with_alpha(0x09090B, 0.78))
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(0xFAFAFA))
-                .truncate()
-                .child(t(label)),
-        )
+        card
     }
 }
 
@@ -871,12 +1016,13 @@ fn draft_seat_id(allies: bool, role: Role, index: usize, aram: bool) -> gpui::El
     }
 }
 
-fn seat_portrait(
+fn seat_card(
     model: &DraftModel,
     seat: &DraftSeatView,
     allies: bool,
     index: usize,
-    label: &'static str,
+    card_h: f32,
+    show_role_text: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let face = model.face(seat.champion_id);
@@ -886,51 +1032,209 @@ fn seat_portrait(
     } else {
         face.name.clone()
     };
-    let win_rate = seat_win_rate(seat.meta_win_rate);
     let champion_id = seat.champion_id;
     let role = seat.role;
+    let role_label = seat_role_label(model, seat);
     let enemy_side = !allies;
     let swap = enemy_side && !model.aram && occupied;
-    let mut card = div()
-        .id(draft_seat_id(allies, role, index, model.aram))
-        .w_full()
-        .h(px(188.))
-        .rounded(px(6.))
-        .overflow_hidden()
+    let art_h = (card_h * 0.62).round();
+
+    let (wr_text, wr_color) = match seat.meta_win_rate {
+        Some(rate) if rate.is_finite() => {
+            let pct = rate * 100.0;
+            (format!("{pct:.0}%"), theme::meta_winrate_color(pct))
+        }
+        _ => ("—".to_string(), theme::subtle_fg()),
+    };
+
+    let mut art_box = div()
         .relative()
-        .bg(theme::canvas())
-        .border_1()
-        .border_color(if seat.is_local {
-            theme::primary()
-        } else {
-            theme::border()
-        })
+        .w_full()
+        .h(px(art_h))
+        .overflow_hidden()
+        .bg(theme::muted_bg())
         .flex()
         .items_center()
         .justify_center();
+
     if occupied {
-        card = card
-            .child(splash_fill(&face))
-            .child(seat_scrim(name.clone(), win_rate))
-            .when(seat.hovered, |card| {
-                card.child(
-                    div()
-                        .absolute()
-                        .top(px(6.))
-                        .left(px(6.))
-                        .child(micro_badge("HOVER", rgb(0xFAFAFA))),
-                )
-            });
+        let img_opacity = if seat.hovered && !seat.locked {
+            0.85
+        } else {
+            1.0
+        };
+        if let Some(path) = face.splash() {
+            art_box = art_box.child(
+                img(path.clone())
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .opacity(img_opacity),
+            );
+        } else {
+            art_box = art_box.child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::muted_fg())
+                    .child(t(initial(&name))),
+            );
+        }
+        if seat.hovered {
+            art_box = art_box.child(
+                div()
+                    .absolute()
+                    .top(px(6.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .h(px(16.))
+                            .px(px(7.))
+                            .rounded(px(999.))
+                            .bg(theme::primary_solid())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(t("HOVER")),
+                    ),
+            );
+        }
+        if swap {
+            art_box = art_box.child(
+                div()
+                    .id(gpui::ElementId::named_usize(
+                        "draft-seat-swap",
+                        usize::from(role.ugg_int()),
+                    ))
+                    .occlude()
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(6.))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(theme::with_alpha(0x000000, 0.55))
+                    .hover(|style| style.bg(theme::with_alpha(0x000000, 0.75)))
+                    .child(glyph(Glyph::ArrowLeftRight, 12., rgb(0xFFFFFF)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |state, cx| {
+                            state.cycle_enemy_lane(champion_id, role, cx);
+                        });
+                    })),
+            );
+        }
     } else {
-        card = card.child(
+        art_box = art_box.child(
             div()
-                .text_size(px(11.))
-                .line_height(px(13.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text_muted())
-                .child(t(label)),
+                .text_size(px(20.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::subtle_fg())
+                .child(t("?")),
         );
     }
+
+    let role_row = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .child(glyph(Glyph::for_role(role), 12., theme::muted_fg()))
+        .when(show_role_text, |row| {
+            row.child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::muted_fg())
+                    .child(t(role_label)),
+            )
+        });
+
+    let info_panel = div()
+        .flex_1()
+        .w_full()
+        .bg(theme::secondary())
+        .px(px(6.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .when(occupied, |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::foreground())
+                    .truncate()
+                    .child(t(name.clone())),
+            )
+            .child(role_row)
+            .child(
+                div()
+                    .w_3_4()
+                    .h(px(1.))
+                    .my(px(1.))
+                    .bg(theme::border_subtle()),
+            )
+            .child(
+                div()
+                    .font_family(theme::mono())
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(wr_color)
+                    .child(t(wr_text)),
+            )
+        })
+        .when(!occupied, |col| {
+            col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.))
+                    .child(glyph(Glyph::for_role(role), 12., theme::muted_fg()))
+                    .when(show_role_text, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::muted_fg())
+                                .child(t(role_label)),
+                        )
+                    }),
+            )
+        });
+
+    let mut card = div()
+        .id(draft_seat_id(allies, role, index, model.aram))
+        .flex_1()
+        .min_w(px(44.))
+        .max_w(px(84.))
+        .h(px(card_h))
+        .rounded(px(10.))
+        .overflow_hidden()
+        .bg(theme::secondary())
+        .flex()
+        .flex_col()
+        .when(seat.is_local, |card| {
+            card.border(px(1.5)).border_color(theme::primary())
+        })
+        .child(art_box)
+        .child(info_panel);
+
     if occupied && !model.aram {
         let drag_name = if name == "Open" {
             if seat.champion_name.is_empty() {
@@ -941,33 +1245,30 @@ fn seat_portrait(
         } else {
             name
         };
-        card = card
-            .cursor(CursorStyle::OpenHand)
-            .hover(|style| style.border_color(theme::ring()))
-            .on_drag(
-                DraggedSeat {
-                    enemy_side,
-                    from_role: role,
-                    champion_id,
-                    champion_name: drag_name,
-                    portrait: face.splash().cloned(),
-                },
-                |dragged, _, _, cx| {
-                    cx.new(|_| DragSeatPreview {
-                        champion_id: dragged.champion_id,
-                        champion_name: dragged.champion_name.clone(),
-                        portrait: dragged.portrait.clone(),
-                    })
-                },
-            );
+        card = card.cursor(CursorStyle::OpenHand).on_drag(
+            DraggedSeat {
+                enemy_side,
+                from_role: role,
+                champion_name: drag_name,
+                portrait: face.splash().cloned(),
+            },
+            |dragged, _, _, cx| {
+                cx.new(|_| DragSeatPreview {
+                    champion_name: dragged.champion_name.clone(),
+                    portrait: dragged.portrait.clone(),
+                })
+            },
+        );
     }
+
     if !model.aram {
         card = card
             .drag_over::<DraggedSeat>(move |style, dragged, _, _| {
                 if dragged.enemy_side == enemy_side && dragged.from_role != role {
                     style
+                        .border(px(1.5))
                         .border_color(theme::primary())
-                        .bg(theme::with_alpha(theme::palette().primary, 0.14))
+                        .bg(theme::accent())
                 } else {
                     style
                 }
@@ -980,104 +1281,51 @@ fn seat_portrait(
                 }
             }));
     }
-    if swap {
-        card = card.child(
-            div()
-                .id(gpui::ElementId::named_usize(
-                    "draft-seat-swap",
-                    usize::from(role.ugg_int()),
-                ))
-                .occlude()
-                .absolute()
-                .top(px(6.))
-                .right(px(6.))
-                .h(px(16.))
-                .px(px(4.))
-                .rounded(px(4.))
-                .flex()
-                .items_center()
-                .cursor(CursorStyle::PointingHand)
-                .bg(theme::with_alpha(0x09090B, 0.72))
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .text_color(rgb(0xFAFAFA))
-                .child(t("⇄"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.update(cx, |state, cx| {
-                        state.cycle_enemy_lane(champion_id, role, cx);
-                    });
-                })),
-        );
-    }
+
     card.into_any_element()
 }
 
-fn seat_scrim(name: String, win_rate: String) -> AnyElement {
-    div()
-        .absolute()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .bg(theme::with_alpha(0x09090B, 0.78))
-        .px(px(6.))
-        .py(px(5.))
-        .flex()
-        .flex_col()
-        .gap(px(1.))
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.))
-                .text_size(px(11.))
-                .line_height(px(13.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(0xFAFAFA))
-                .truncate()
-                .child(t(name)),
-        )
-        .child(
-            div()
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .text_color(rgb(0xD4D4D8))
-                .truncate()
-                .child(t(win_rate)),
-        )
-        .into_any_element()
-}
-
-fn seat_win_rate(rate: Option<f32>) -> String {
-    match rate {
-        Some(rate) if rate.is_finite() => format!("{:.0}%", rate * 100.0),
-        _ => "—".to_string(),
-    }
-}
-
-fn radar_column(model: &DraftModel, analysis: &DraftAnalysis) -> AnyElement {
+fn radar_column(model: &DraftModel, analysis: &DraftAnalysis, content_w: f32) -> AnyElement {
     let axes = analysis
         .axes
         .iter()
         .map(|axis| (axis.label, axis.blue_share))
         .collect();
+    let (col_w, radar_size) = if content_w >= 1180.0 {
+        (264.0, 152.0)
+    } else {
+        (248.0, 136.0)
+    };
     let mut column = div()
-        .min_w(px(220.))
+        .w(px(col_w))
         .flex_shrink_0()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(4.))
-        .child(draft_radar_chart(axes, 188.0));
+        .gap(px(10.))
+        .child(draft_radar_chart(axes, radar_size));
     if let Some(subtitle) = matchup_subtitle(model, analysis) {
+        let role_text = if model.aram {
+            "ARAM"
+        } else {
+            model.role.short_label()
+        };
         column = column.child(
             div()
-                .max_w(px(220.))
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .text_color(theme::text_muted())
-                .text_center()
+                .h(px(24.))
+                .px(px(12.))
+                .rounded(px(999.))
+                .bg(theme::secondary())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::muted_fg())
+                .max_w(px(col_w))
                 .truncate()
-                .child(t(subtitle)),
+                .child(t(format!("{subtitle} · {role_text} Matchup"))),
         );
     }
     column.into_any_element()
@@ -1106,88 +1354,160 @@ fn display_side(primary: &str, fallback: &str) -> String {
 fn lower_stage(
     model: &DraftModel,
     analysis: &DraftAnalysis,
+    content_w: f32,
+    show_all: bool,
     search: Entity<TextInput>,
+    search_focused: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let picking = model.picking();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
+    let cols = if content_w >= 1080.0 {
+        5
+    } else if content_w >= 860.0 {
+        4
+    } else {
+        3
+    };
+    let total_suggestions = analysis.suggestions.len().min(8);
+
+    shadcn::card()
+        .p(px(16.))
+        .gap(px(12.))
         .w_full()
         .min_w(px(0.))
-        .child(stage_toolbar(model, picking, search, cx))
+        .flex()
+        .flex_col()
+        .child(stage_toolbar(
+            model,
+            picking,
+            content_w,
+            cols,
+            total_suggestions,
+            show_all,
+            search,
+            search_focused,
+            cx,
+        ))
         .child(if picking {
-            suggestion_strip(model, analysis, cx)
+            suggestion_strip(model, analysis, content_w, cols, show_all, cx)
         } else {
             build_panel(model, cx)
         })
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage_toolbar(
     model: &DraftModel,
     picking: bool,
+    content_w: f32,
+    cols: usize,
+    total_suggestions: usize,
+    show_all: bool,
     search: Entity<TextInput>,
+    search_focused: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
+    let search_w = if content_w >= 1180.0 { 220.0 } else { 160.0 };
     let mut row = div()
+        .min_h(px(30.))
         .flex()
         .items_center()
         .justify_between()
+        .flex_wrap()
         .gap(px(12.))
         .w_full()
         .min_w(px(0.))
         .child(
             div()
-                .flex_1()
-                .min_w(px(0.))
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .overflow_hidden()
+                .flex_wrap()
+                .gap(px(12.))
+                .min_w(px(0.))
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_base()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::text_primary())
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
                         .whitespace_nowrap()
                         .child(t(question_title(model.question))),
                 )
                 .when(picking, |row| row.child(filter_chips(model, cx))),
         );
     if picking {
-        row = row.child(div().w(px(240.)).flex_shrink_0().child(search));
+        row = row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .when(total_suggestions > cols, |right| {
+                    right.child(shadcn::button_sm(
+                        "draft-show-all",
+                        if show_all {
+                            "Show less".to_string()
+                        } else {
+                            format!("Show all {total_suggestions}")
+                        },
+                        ButtonVariant::Ghost,
+                        cx.listener(|this, _, _, cx| {
+                            this.draft_show_all = !this.draft_show_all;
+                            cx.notify();
+                        }),
+                    ))
+                })
+                .child(
+                    div()
+                        .w(px(search_w))
+                        .h(px(30.))
+                        .pl(px(10.))
+                        .pr(px(8.))
+                        .rounded(px(8.))
+                        .bg(if search_focused {
+                            theme::card_bg()
+                        } else {
+                            theme::muted_bg()
+                        })
+                        .border_1()
+                        .border_color(if search_focused {
+                            theme::ring()
+                        } else {
+                            theme::with_alpha(0x000000, 0.0)
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(glyph(Glyph::Search, 14., theme::subtle_fg()))
+                        .child(div().flex_1().min_w(px(0.)).child(search)),
+                ),
+        );
     }
     row.into_any_element()
 }
 
 fn question_title(question: DraftQuestion) -> &'static str {
     match question {
-        DraftQuestion::Pick => "Your pick",
-        DraftQuestion::Ban => "Your ban",
-        DraftQuestion::Build => "Your build",
+        DraftQuestion::Pick => "Recommended Picks",
+        DraftQuestion::Ban => "Recommended Bans",
+        DraftQuestion::Build => "Build",
     }
 }
 
 fn filter_chips(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     let floors = [(0_u8, "All"), (3, "M3+"), (5, "M5+"), (7, "M7+")];
-    div()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .min_w(px(0.))
-        .overflow_hidden()
+    shadcn::segmented(true)
         .children(
             floors
                 .into_iter()
                 .enumerate()
                 .map(|(index, (level, label))| {
-                    filter_chip(
+                    shadcn::segment_tone(
                         ("draft-mastery", index),
                         label,
                         model.min_mastery == level,
+                        SegmentTone::Primary,
                         cx.listener(move |this, _, _, cx| {
                             this.state
                                 .update(cx, |state, cx| state.set_draft_min_mastery(level, cx));
@@ -1195,10 +1515,19 @@ fn filter_chips(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElem
                     )
                 }),
         )
-        .child(filter_chip(
+        .child(
+            div()
+                .w(px(1.))
+                .h(px(14.))
+                .mx(px(2.))
+                .bg(theme::border_subtle())
+                .flex_shrink_0(),
+        )
+        .child(shadcn::segment_tone(
             "draft-off-meta",
             "Off-Meta",
             model.off_meta,
+            SegmentTone::Primary,
             cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |state, cx| {
                     let next = !state.draft_off_meta;
@@ -1206,10 +1535,11 @@ fn filter_chips(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElem
                 });
             }),
         ))
-        .child(filter_chip(
+        .child(shadcn::segment_tone(
             "draft-pool",
             "My Pool",
             model.pool_only,
+            SegmentTone::Primary,
             cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |state, cx| {
                     let next = !state.draft_pool_only;
@@ -1220,170 +1550,91 @@ fn filter_chips(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElem
         .into_any_element()
 }
 
-fn filter_chip(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    active: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .h(px(22.))
-        .px(px(6.))
-        .flex_shrink_0()
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(11.))
-        .line_height(px(14.))
-        .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
-        } else {
-            gpui::FontWeight::MEDIUM
-        })
-        .bg(if active {
-            theme::elevated()
-        } else {
-            theme::with_alpha(theme::palette().muted, 0.0)
-        })
-        .border_1()
-        .border_color(if active {
-            theme::ring()
-        } else {
-            theme::border()
-        })
-        .text_color(if active {
-            theme::text_primary()
-        } else {
-            theme::text_muted()
-        })
-        .cursor(CursorStyle::PointingHand)
-        .hover(move |style| {
-            if active {
-                style
-            } else {
-                style.bg(theme::elevated())
-            }
-        })
-        .on_click(on_click)
-        .child(t(label))
-        .into_any_element()
-}
-
 fn suggestion_strip(
     model: &DraftModel,
     analysis: &DraftAnalysis,
+    content_w: f32,
+    cols: usize,
+    show_all: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let shown: Vec<&DraftSuggestion> = analysis.suggestions.iter().take(8).collect();
-    if shown.is_empty() {
-        return shadcn::card()
+    if let Some(error) = &model.meta_error {
+        return shadcn::error_state(
+            "Couldn't load suggestions",
+            error.clone(),
+            shadcn::button_sm(
+                "draft-retry-meta",
+                "Retry",
+                ButtonVariant::Secondary,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.refresh_draft_meta(cx));
+                }),
+            ),
+        );
+    }
+
+    let inner_w = (content_w.min(1280.0) - 32.0).max(280.0);
+    let tile_w = ((inner_w - 8.0 * (cols.saturating_sub(1) as f32)) / cols as f32).max(148.0);
+
+    if model.meta_loading && analysis.suggestions.is_empty() {
+        return div()
             .w_full()
-            .px(px(16.))
-            .py(px(18.))
             .flex()
-            .items_center()
-            .child(shadcn::card_description(
-                "No matching champions for these filters.",
-            ))
+            .gap(px(8.))
+            .children((0..cols).map(|i| shadcn::skeleton(("draft-skel", i), tile_w, 96., 10.)))
             .into_any_element();
     }
-    let top_delta = shown
-        .first()
-        .map(|suggestion| suggestion.win_prob_delta_pp)
-        .unwrap_or(0.0);
-    div()
-        .flex()
-        .items_end()
-        .gap(px(10.))
-        .w_full()
-        .min_w(px(0.))
-        .pt(px(4.))
-        .children(
-            shown.into_iter().enumerate().map(|(index, suggestion)| {
-                suggestion_column(model, suggestion, index, top_delta, cx)
-            }),
-        )
-        .into_any_element()
-}
 
-fn suggestion_column(
-    model: &DraftModel,
-    suggestion: &DraftSuggestion,
-    index: usize,
-    top_delta: f32,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    let card_h = suggestion_card_height(index, suggestion.win_prob_delta_pp, top_delta);
-    let ban = model.question == DraftQuestion::Ban;
-    let delta = suggestion.win_prob_delta_pp;
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(6.))
-        .child(delta_header(index, delta, ban))
-        .child(suggestion_card(model, suggestion, index, card_h, ban, cx))
-        .into_any_element()
-}
+    let limit = if show_all { 8 } else { cols };
+    let shown: Vec<&DraftSuggestion> = analysis.suggestions.iter().take(limit).collect();
 
-fn suggestion_card_height(index: usize, delta: f32, top_delta: f32) -> f32 {
-    let rank_t = (index.min(7) as f32) / 7.0;
-    let span = 264.0 - 196.0;
-    let rank_h = 264.0 - span * rank_t;
-    let delta_t = if top_delta.abs() < 0.05 {
-        1.0 - rank_t
-    } else {
-        (delta / top_delta).clamp(0.0, 1.0)
-    };
-    let delta_h = 196.0 + span * delta_t;
-    (rank_h * 0.75 + delta_h * 0.25).clamp(196.0, 268.0)
-}
+    if shown.is_empty() {
+        return shadcn::empty_state(
+            "No matching champions",
+            "Nothing fits these filters.",
+            Some(shadcn::button_sm(
+                "draft-clear-filters",
+                "Clear filters",
+                ButtonVariant::Ghost,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |state, cx| {
+                        state.set_draft_min_mastery(0, cx);
+                        state.set_draft_off_meta(false, cx);
+                        state.set_draft_pool_only(false, cx);
+                    });
+                }),
+            )),
+        );
+    }
 
-fn delta_header(index: usize, delta: f32, ban: bool) -> AnyElement {
-    let hero = index == 0;
-    let color = if ban && hero {
-        theme::destructive()
-    } else if delta > 0.05 {
-        theme::green_win()
-    } else if delta < -0.05 {
-        theme::red_chaos()
-    } else {
-        theme::text_muted()
-    };
     div()
         .w_full()
-        .text_center()
-        .whitespace_nowrap()
-        .text_color(color)
-        .font_weight(if hero {
-            gpui::FontWeight::BOLD
-        } else {
-            gpui::FontWeight::SEMIBOLD
-        })
-        .when(hero, |label| label.text_lg().line_height(px(22.)))
-        .when(!hero, |label| label.text_sm().line_height(px(18.)))
-        .child(t(format_delta(delta)))
+        .min_w(px(0.))
+        .flex()
+        .when(show_all, |row| row.flex_wrap())
+        .gap(px(8.))
+        .children(shown.into_iter().enumerate().map(|(index, suggestion)| {
+            suggestion_tile(model, suggestion, index, tile_w, !show_all, cx)
+        }))
         .into_any_element()
 }
 
-fn format_delta(delta: f32) -> String {
-    if !delta.is_finite() || delta.abs() < 0.05 {
-        "0.0% WP".to_string()
-    } else {
-        format!("{delta:+.1}% WP")
+fn reason_tone(tag: ReasonTag) -> TagTone {
+    match tag {
+        ReasonTag::Counter => TagTone::Positive,
+        ReasonTag::Synergy => TagTone::Primary,
+        ReasonTag::Comfort => TagTone::Gold,
+        ReasonTag::Meta => TagTone::Neutral,
     }
 }
 
-fn suggestion_card(
+fn suggestion_tile(
     model: &DraftModel,
     suggestion: &DraftSuggestion,
     index: usize,
-    card_h: f32,
-    ban: bool,
+    tile_w: f32,
+    single_row: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let face = model.face(suggestion.champion_id);
@@ -1392,164 +1643,139 @@ fn suggestion_card(
     } else {
         suggestion.champion_name.clone()
     };
-    let tier = suggestion.tier_label.clone();
     let champion_id = suggestion.champion_id;
-    let border = if index == 0 {
-        if ban {
-            theme::destructive()
-        } else {
-            theme::primary()
-        }
+    let tier_grade = suggestion
+        .has_meta
+        .then(|| TierGrade::from_draft_label(&suggestion.tier_label))
+        .flatten();
+
+    let (tag_label, tag_tone) = if suggestion.off_meta {
+        ("Off-meta", TagTone::Warning)
     } else {
-        theme::image_outline()
+        (
+            suggestion.reason_tag.label(),
+            reason_tone(suggestion.reason_tag),
+        )
     };
+
+    let (stat_num, stat_suffix) = if let Some(vs_wr) = suggestion.vs_win_rate {
+        let opp = suggestion
+            .vs_champion_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or("lane");
+        (format!("{vs_wr:.1}%"), format!("vs {opp}"))
+    } else if suggestion.has_meta {
+        (
+            format!("{:.1}%", suggestion.meta_win_rate * 100.0),
+            "WR".to_string(),
+        )
+    } else {
+        ("—".to_string(), "no data".to_string())
+    };
+
+    let delta = suggestion.win_prob_delta_pp;
+    let delta_text = if !delta.is_finite() || delta.abs() < 0.05 {
+        "0.0% team win".to_string()
+    } else {
+        format!("{delta:+.1}% team win")
+    };
+    let delta_color = if delta > 0.05 {
+        theme::green_win()
+    } else if delta < -0.05 {
+        theme::destructive()
+    } else {
+        theme::muted_fg()
+    };
+
     div()
-        .id(("draft-pick-card", index))
-        .w_full()
-        .h(px(card_h))
-        .rounded(px(7.))
-        .overflow_hidden()
-        .relative()
+        .id(("draft-pick-tile", index))
+        .when(single_row, |tile| tile.flex_1().min_w(px(148.)))
+        .when(!single_row, |tile| tile.w(px(tile_w)).flex_shrink_0())
+        .h(px(96.))
+        .p(px(10.))
+        .rounded(px(10.))
+        .bg(theme::secondary())
+        .hover(|style| style.bg(theme::accent()))
         .cursor(CursorStyle::PointingHand)
-        .bg(theme::surface())
-        .border_1()
-        .border_color(border)
-        .hover(move |style| style.border_color(if index == 0 { border } else { theme::ring() }))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state
                 .update(cx, |state, cx| state.draft_choose(champion_id, true, cx));
         }))
-        .child(splash_fill(&face))
-        .when(!tier.is_empty(), |card| {
-            card.child(
-                div()
-                    .absolute()
-                    .top(px(6.))
-                    .left(px(6.))
-                    .child(micro_badge(&tier, tier_color(&tier))),
-            )
-        })
-        .child(pick_scrim(name, suggestion_stats(suggestion)))
-        .into_any_element()
-}
-
-fn suggestion_stats(suggestion: &DraftSuggestion) -> String {
-    let swing = format_delta(suggestion.win_prob_delta_pp);
-    let reason = suggestion
-        .reasons
-        .first()
-        .map(|reason| format!(" · {reason}"))
-        .unwrap_or_default();
-    if !suggestion.has_meta {
-        return format!("{swing}{reason}");
-    }
-    format!(
-        "{swing} · {:.0}% WR{reason}",
-        suggestion.meta_win_rate * 100.0
-    )
-}
-
-fn pick_scrim(name: String, stats: String) -> AnyElement {
-    div()
-        .absolute()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .bg(theme::with_alpha(0x09090B, 0.84))
-        .px(px(8.))
-        .py(px(7.))
         .flex()
-        .flex_col()
-        .gap(px(2.))
+        .items_center()
+        .gap(px(10.))
+        .child(square_portrait(&face, 52., 8.))
         .child(
             div()
-                .w_full()
+                .flex_1()
                 .min_w(px(0.))
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(rgb(0xFAFAFA))
-                .truncate()
-                .child(t(name)),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.))
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .text_color(rgb(0xA1A1AA))
-                .truncate()
-                .child(t(stats)),
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                // Row 1: name + tier badge
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground())
+                                .truncate()
+                                .child(t(name)),
+                        )
+                        .when_some(tier_grade, |row, grade| {
+                            row.child(shadcn::tier_badge(grade, 22.))
+                        }),
+                )
+                // Row 2: reason tag pill
+                .child(div().flex().child(shadcn::tag_pill(tag_label, tag_tone)))
+                // Row 3: primary stat
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(4.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(theme::mono())
+                                .text_size(px(18.))
+                                .line_height(px(20.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::foreground())
+                                .child(t(stat_num)),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .text_size(px(11.))
+                                .text_color(theme::muted_fg())
+                                .truncate()
+                                .child(t(stat_suffix)),
+                        ),
+                )
+                // Row 4: team win delta
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(11.))
+                        .line_height(px(13.))
+                        .text_color(delta_color)
+                        .truncate()
+                        .child(t(delta_text)),
+                ),
         )
         .into_any_element()
-}
-
-fn splash_fill(face: &Face) -> AnyElement {
-    if let Some(path) = face.splash() {
-        img(path.clone())
-            .absolute()
-            .inset_0()
-            .size_full()
-            .object_fit(ObjectFit::Cover)
-            .into_any_element()
-    } else {
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(4.))
-            .px(px(6.))
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::text_muted())
-                    .child(t(initial(&face.name))),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .text_xs()
-                    .text_center()
-                    .text_color(theme::text_muted())
-                    .truncate()
-                    .child(t(if face.name.is_empty() {
-                        "Open".to_string()
-                    } else {
-                        face.name.clone()
-                    })),
-            )
-            .into_any_element()
-    }
-}
-
-fn micro_badge(label: &str, color: gpui::Rgba) -> AnyElement {
-    div()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(px(4.))
-        .bg(theme::with_alpha(0x09090B, 0.78))
-        .text_size(px(10.))
-        .line_height(px(12.))
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_color(color)
-        .child(t(label.to_string()))
-        .into_any_element()
-}
-
-fn tier_color(label: &str) -> gpui::Rgba {
-    rgb(match label {
-        "OP" => 0xEAB308,
-        "S" => 0xC084FC,
-        "A" => 0x22D3EE,
-        "B" => 0x84CC16,
-        "C" => 0xF59451,
-        _ => 0xA1A1AA,
-    })
 }
 
 fn initial(name: &str) -> String {
@@ -1560,73 +1786,97 @@ fn initial(name: &str) -> String {
 }
 
 fn bench_strip(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
+    shadcn::card()
+        .p(px(12.))
+        .w_full()
         .min_w(px(0.))
-        .overflow_x_hidden()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
         .child(
             div()
-                .flex_shrink_0()
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text_muted())
-                .child(t("BENCH")),
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .child(t("Bench")),
         )
-        .children(model.bench.iter().enumerate().map(|(index, face)| {
-            let champion_id = face.id;
+        .child(
             div()
-                .id(("draft-bench", index))
-                .flex_shrink_0()
-                .cursor(CursorStyle::PointingHand)
-                .hover(|style| style.opacity(0.82))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state
-                        .update(cx, |state, cx| state.swap_aram_bench(champion_id, cx));
-                }))
-                .child(square_portrait(face, 32., 6.))
-        }))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(model.bench.iter().enumerate().map(|(index, face)| {
+                    let champion_id = face.id;
+                    div()
+                        .id(("draft-bench", index))
+                        .flex_shrink_0()
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|style| style.opacity(0.82))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.swap_aram_bench(champion_id, cx));
+                        }))
+                        .child(square_portrait(face, 36., 8.))
+                })),
+        )
         .into_any_element()
 }
 
 fn build_panel(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     let Some(build) = &model.build else {
-        return shadcn::card()
-            .p(px(14.))
-            .min_w(px(0.))
-            .overflow_x_hidden()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(shadcn::card_title("Build"))
-            .child(shadcn::card_description(if model.build_loading {
-                "Loading the build for the locked champion."
-            } else if let Some(error) = &model.build_error {
-                error.as_str()
-            } else {
-                "Lock a champion to load runes, spells, and the item path."
-            }))
-            .into_any_element();
+        if model.build_loading {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(shadcn::skeleton("draft-build-skel-0", 240., 18., 6.))
+                .child(shadcn::skeleton("draft-build-skel-1", 420., 36., 8.))
+                .child(shadcn::skeleton("draft-build-skel-2", 420., 36., 8.))
+                .into_any_element();
+        }
+        if let Some(error) = &model.build_error {
+            return shadcn::alert("Couldn't load build", error.clone(), true);
+        }
+        return shadcn::card_description(
+            "Lock a champion to load runes, spells, and the item path.",
+        );
     };
-    shadcn::card()
-        .p(px(14.))
+
+    div()
         .min_w(px(0.))
         .overflow_x_hidden()
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .child(shadcn::card_title(format!(
-            "{} · {}",
-            build.champion_name,
-            build.role.short_label()
-        )))
-        .child(shadcn::card_description(format!(
-            "Build {:.1}% WR over {} games",
-            build.win_rate(),
-            build.matches
-        )))
+        .gap(px(10.))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
+                        .child(t(format!(
+                            "{} · {}",
+                            build.champion_name,
+                            build.role.short_label()
+                        ))),
+                )
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
+                        .text_color(theme::muted_fg())
+                        .child(t(format!(
+                            "{:.1}% WR · {} games",
+                            build.win_rate(),
+                            build.matches
+                        ))),
+                ),
+        )
         .child(item_line(model, "Start", &build.starting_items))
         .child(item_line(model, "Core", &build.core_items))
         .child(item_line(
@@ -1639,8 +1889,8 @@ fn build_panel(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEleme
                 .take(3)
                 .collect::<Vec<_>>(),
         ))
-        .when_some(model.rune_page.as_ref(), |card, page| {
-            card.child(rune_editor::render(
+        .when_some(model.rune_page.as_ref(), |col, page| {
+            col.child(rune_editor::render(
                 "draft",
                 &page.0,
                 page.1,
@@ -1687,14 +1937,6 @@ fn build_panel(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEleme
                     cx,
                 )),
         )
-        .when(model.import_status.is_some(), |card| {
-            card.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_primary())
-                    .child(t(model.import_status.clone().unwrap_or_default())),
-            )
-        })
         .into_any_element()
 }
 
@@ -1733,7 +1975,7 @@ fn item_line(model: &DraftModel, title: &str, ids: &[u32]) -> AnyElement {
                     loading_path: None,
                 },
                 28.,
-                5.,
+                6.,
             )
         }))
         .into_any_element()
@@ -1769,7 +2011,7 @@ fn import_button(
     request: ImportRequest,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    shadcn::button(
+    shadcn::button_sm(
         id,
         label,
         if label == "Import All" {
@@ -1792,13 +2034,9 @@ fn square_portrait(face: &Face, size: f32, radius: f32) -> AnyElement {
         .rounded(px(radius))
         .overflow_hidden()
         .flex_shrink_0()
-        .bg(theme::canvas())
+        .bg(theme::muted_bg())
         .border_1()
-        .border_color(if occupied {
-            theme::image_outline()
-        } else {
-            theme::border()
-        })
+        .border_color(theme::image_outline())
         .flex()
         .items_center()
         .justify_center();
@@ -1809,35 +2047,11 @@ fn square_portrait(face: &Face, size: f32, radius: f32) -> AnyElement {
             tile = tile.child(
                 div()
                     .text_size(px((size * 0.42).clamp(10.0, 14.0)))
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(theme::text_muted())
                     .child(t(initial(&face.name))),
             );
         }
     }
     tile.into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::suggestion_card_height;
-
-    #[test]
-    fn suggestion_heights_step_down_with_rank() {
-        let top = suggestion_card_height(0, 1.2, 1.2);
-        let last = suggestion_card_height(7, 0.0, 1.2);
-        assert!((top - 264.0).abs() < 0.01);
-        assert!((last - 196.0).abs() < 0.01);
-        let mut previous = top;
-        for index in 1..=7 {
-            let delta = 1.2 * (1.0 - index as f32 / 7.0);
-            let height = suggestion_card_height(index, delta, 1.2);
-            assert!(
-                height <= previous + 0.01,
-                "{height} should not exceed {previous}"
-            );
-            assert!((196.0..=268.0).contains(&height));
-            previous = height;
-        }
-    }
 }

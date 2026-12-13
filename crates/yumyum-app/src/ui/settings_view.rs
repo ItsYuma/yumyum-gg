@@ -1,13 +1,14 @@
-use gpui::{AnyElement, Context, CursorStyle, Entity, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, CursorStyle, Entity, FontWeight, div, prelude::*, px, rgb};
 use yumyum_core::{DataSourceMode, OverlayDisplayMode, ProfileLossColor, ProfileWinColor, ThemeId};
 
 use crate::state::AppState;
-use crate::theme;
+use crate::theme::{self, TagTone, ThemePalette};
 use crate::ui::format::{data_source_label, overlay_mode_label};
+use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::main_window::MainWindowView;
-use crate::ui::shadcn;
+use crate::ui::shadcn::{self, ButtonVariant};
+use crate::ui::t;
 use crate::ui::text_input::TextInput;
-use crate::ui::widgets::{card, muted, pill_button, section_label, t};
 use crate::update::{self, UpdatePhase};
 
 pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
@@ -54,34 +55,47 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             post_game_auto_switch: state.config.post_game_auto_switch,
             status: state.settings_status.clone(),
             update: state.update_phase.clone(),
+            lcu_connected: state.lcu_connected,
         }
     };
+
     div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .gap(px(12.))
         .id("settings-scroll")
+        .size_full()
         .overflow_y_scroll()
-        .child(updates_card(&model, cx))
-        .child(theme_card(model.theme, cx))
-        .child(profile_colors_card(
-            model.profile_win_color,
-            model.profile_loss_color,
-            cx,
-        ))
-        .child(source_card(
-            &model,
-            view.api_key_input.clone(),
-            view.yumyum_api_url_input.clone(),
-            view.analytics_url_input.clone(),
-            cx,
-        ))
-        .child(performance_card(&model, cx))
-        .child(overlay_card(&model, cx))
-        .child(import_card(&model, cx))
-        .child(draft_card(&model, view.matrix_url_input.clone(), cx))
-        .child(post_game_card(&model, cx))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(1124.))
+                .flex()
+                .flex_col()
+                .gap(px(28.))
+                .child(page_header())
+                .child(updates_section(&model, cx))
+                .child(theme_section(model.theme, cx))
+                .child(profile_colors_section(
+                    model.profile_win_color,
+                    model.profile_loss_color,
+                    cx,
+                ))
+                .child(data_source_section(
+                    &model,
+                    view.api_key_input.clone(),
+                    view.yumyum_api_url_input.clone(),
+                    view.analytics_url_input.clone(),
+                    cx,
+                ))
+                .child(performance_section(&model, cx))
+                .child(overlays_section(&model, cx))
+                .child(auto_import_section(&model, cx))
+                .child(draft_assistant_section(
+                    &model,
+                    view.matrix_url_input.clone(),
+                    cx,
+                ))
+                .child(post_game_section(&model, cx))
+                .child(footer(model.lcu_connected)),
+        )
         .into_any_element()
 }
 
@@ -126,167 +140,532 @@ struct SettingsModel {
     post_game_auto_switch: bool,
     status: Option<String>,
     update: UpdatePhase,
+    lcu_connected: bool,
 }
 
-fn updates_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn page_header() -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .mb(px(-16.))
+        .child(
+            div()
+                .text_size(px(24.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::foreground())
+                .child(t("Settings")),
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(theme::muted_fg())
+                .child(t("App configuration and personalization")),
+        )
+        .into_any_element()
+}
+
+fn caps_label(label: &'static str) -> AnyElement {
+    div()
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::subtle_fg())
+        .child(t(label))
+        .into_any_element()
+}
+
+fn updates_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     let summary = update::phase_summary(&model.update);
     let failed = update::phase_failed(&model.update);
+    let busy = update::phase_busy(&model.update);
     let can_install = update::phase_can_install(&model.update);
+    let update_ready = update::phase_update_ready(&model.update);
+    let remote_short = update::phase_offer(&model.update)
+        .and_then(|offer| offer.remote_commit.as_deref())
+        .filter(|sha| !sha.trim().is_empty())
+        .map(update::short_sha);
+    let ready_pill_text = match remote_short {
+        Some(sha) => format!("Update available · {sha}"),
+        None => "Update available".to_string(),
+    };
     let check_label = match &model.update {
-        UpdatePhase::Checking { .. } => "Checking",
-        UpdatePhase::Downloading(_) => "Downloading",
+        UpdatePhase::Checking { .. } => "Checking…",
+        UpdatePhase::Downloading(_) => "Downloading…",
         _ => "Check for updates",
     };
-    card()
+
+    div()
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(section_label("UPDATES"))
-        .child(muted(
-            "Compares this program with the latest Windows build on GitHub, then replaces it and restarts.",
-        ))
-        .child(muted("github.com/ItsYuma/yumyum-gg"))
-        .child(t(format!("This build   {}", update::version_label())))
+        .child(caps_label("UPDATES"))
         .child(
-            div()
-                .text_sm()
-                .text_color(if failed {
-                    theme::amber_warn()
-                } else if update::phase_highlight(&model.update) {
-                    theme::gold_accent()
-                } else {
-                    theme::text_primary()
-                })
-                .child(t(summary)),
-        )
-        .child(
-            div()
+            shadcn::card()
+                .w_full()
+                .min_h(px(64.))
+                .px(px(16.))
+                .py(px(12.))
                 .flex()
-                .gap(px(6.))
+                .items_center()
+                .justify_between()
                 .flex_wrap()
-                .child(pill_button(
-                    "check-updates",
-                    check_label,
-                    !can_install,
-                    cx.listener(|this, _, _, cx| {
-                        this.state
-                            .update(cx, |state, cx| state.check_for_updates(false, cx));
-                    }),
-                ))
-                .when(can_install, |row| {
-                    row.child(pill_button(
-                        "install-update",
-                        "Update and restart",
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.state
-                                .update(cx, |state, cx| state.install_update(cx));
-                        }),
-                    ))
-                })
-                .child(pill_button(
-                    "open-github-releases",
-                    "View on GitHub",
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        if let Err(message) = update::open_release_page() {
-                            this.state
-                                .update(cx, |state, cx| state.note_update_error(message, cx));
-                        }
-                    }),
-                )),
-        )
-        .into_any_element()
-}
-
-fn theme_card(active: ThemeId, cx: &mut Context<MainWindowView>) -> AnyElement {
-    shadcn::card()
-        .child(
-            shadcn::card_header()
-                .child(shadcn::card_title("Color Theme"))
-                .child(shadcn::card_description(
-                    "Choose the colors used in the window and overlays.",
-                )),
-        )
-        .child(shadcn::card_content().child(shadcn::theme_switcher("settings-theme", active, cx)))
-        .into_any_element()
-}
-
-fn profile_colors_card(
-    active_win: ProfileWinColor,
-    active_loss: ProfileLossColor,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    shadcn::card()
-        .child(
-            shadcn::card_header()
-                .child(shadcn::card_title("Profile Match Colors"))
-                .child(shadcn::card_description(
-                    "Choose the win and loss accent colors displayed on summoner profiles.",
-                )),
-        )
-        .child(
-            shadcn::card_content()
+                .gap(px(12.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(220.))
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
-                        .child(section_label("WIN COLOR"))
+                        .gap(px(3.))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .flex_wrap()
-                                .gap(px(6.))
-                                .children(ProfileWinColor::ALL.iter().copied().enumerate().map(
-                                    |(i, color)| {
-                                        color_swatch_pill(
-                                            ("settings-win-color", i),
-                                            color.label(),
-                                            color.swatch_hex(),
-                                            color == active_win,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.state.update(cx, |state, cx| {
-                                                    state.set_profile_win_color(color, cx)
-                                                });
-                                            }),
-                                        )
-                                    },
-                                )),
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::foreground())
+                                        .child(t(format!("YumBao v{}", update::version_label()))),
+                                )
+                                .when(update_ready, |row| {
+                                    row.child(shadcn::tag_pill(ready_pill_text, TagTone::Positive))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(if failed {
+                                    theme::amber_warn()
+                                } else if update::phase_highlight(&model.update) {
+                                    theme::gold()
+                                } else {
+                                    theme::muted_fg()
+                                })
+                                .child(t(summary)),
                         ),
                 )
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(section_label("LOSS COLOR"))
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(shadcn::button_sm_opts(
+                            "check-updates",
+                            check_label,
+                            None,
+                            ButtonVariant::Outline,
+                            busy,
+                            cx.listener(|this, _, _, cx| {
+                                this.state
+                                    .update(cx, |state, cx| state.check_for_updates(false, cx));
+                            }),
+                        ))
+                        .when(can_install, |row| {
+                            row.child(shadcn::button_sm(
+                                "install-update",
+                                "Update and restart",
+                                ButtonVariant::Primary,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state
+                                        .update(cx, |state, cx| state.install_update(cx));
+                                }),
+                            ))
+                        })
+                        .child(shadcn::button_sm_opts(
+                            "open-github-releases",
+                            "View repo",
+                            Some(Glyph::Github),
+                            ButtonVariant::Outline,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                if let Err(message) = update::open_release_page() {
+                                    this.state.update(cx, |state, cx| {
+                                        state.note_update_error(message, cx)
+                                    });
+                                }
+                            }),
+                        )),
+                ),
+        )
+        .into_any_element()
+}
+
+fn theme_section(active: ThemeId, cx: &mut Context<MainWindowView>) -> AnyElement {
+    shadcn::section(
+        "Color Theme",
+        "Choose the colors used in the window and overlays.",
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(12.))
+            .children(ThemeId::ALL.iter().copied().enumerate().map(|(i, id)| {
+                theme_preview_card(i, id, id == active, cx)
+            })),
+    )
+}
+
+fn theme_preview_card(
+    index: usize,
+    id: ThemeId,
+    selected: bool,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let tp = ThemePalette::for_theme(id);
+    let hover_border = theme::border();
+    div()
+        .id(("settings-theme", index))
+        .relative()
+        .flex_1()
+        .min_w(px(120.))
+        .rounded(px(12.))
+        .overflow_hidden()
+        .bg(theme::secondary())
+        .border(px(if selected { 1.5 } else { 1.0 }))
+        .border_color(if selected {
+            theme::primary()
+        } else {
+            theme::border_subtle()
+        })
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |style| {
+            if selected {
+                style
+            } else {
+                style.border_color(hover_border)
+            }
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.state.update(cx, |state, cx| state.set_theme(id, cx));
+        }))
+        .child(
+            div()
+                .w_full()
+                .h(px(100.))
+                .p(px(8.))
+                .bg(rgb(tp.background))
+                .child(mini_window_preview(tp)),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(36.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::foreground())
+                .child(t(id.label())),
+        )
+        .when(selected, |card| {
+            card.child(
+                div()
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(6.))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(999.))
+                    .bg(theme::primary_solid())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(glyph(Glyph::Check, 12., rgb(0xFFFFFF))),
+            )
+        })
+        .into_any_element()
+}
+
+fn mini_window_preview(p: ThemePalette) -> AnyElement {
+    let bar_muted = theme::with_alpha(p.muted_foreground, 0.50);
+    let rail_bar = theme::with_alpha(p.muted_foreground, 0.60);
+    div()
+        .size_full()
+        .rounded(px(8.))
+        .bg(rgb(p.card))
+        .border_1()
+        .border_color(rgb(p.border))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Mini title bar
+        .child(
+            div()
+                .w_full()
+                .h(px(16.))
+                .px(px(6.))
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
                         .child(
                             div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded(px(999.))
+                                .bg(rgb(p.primary)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(7.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.foreground))
+                                .child(t("YumBao")),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(38.))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(rgb(p.muted)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(div().w(px(5.)).h(px(5.)).rounded(px(999.)).bg(rgb(p.accent)))
+                        .child(div().w(px(5.)).h(px(5.)).rounded(px(999.)).bg(rgb(p.accent))),
+                ),
+        )
+        // Mini body
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .overflow_hidden()
+                // Mini left rail
+                .child(
+                    div()
+                        .w(px(32.))
+                        .h_full()
+                        .p(px(4.))
+                        .border_r_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children((0..4).map(|i| {
+                            div()
+                                .w_full()
+                                .h(px(7.))
+                                .px(px(2.))
+                                .rounded(px(2.))
+                                .when(i == 0, |row| row.bg(rgb(p.secondary)))
                                 .flex()
                                 .items_center()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .children(ProfileLossColor::ALL.iter().copied().enumerate().map(
-                                    |(i, color)| {
-                                        color_swatch_pill(
-                                            ("settings-loss-color", i),
-                                            color.label(),
-                                            color.swatch_hex(),
-                                            color == active_loss,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.state.update(cx, |state, cx| {
-                                                    state.set_profile_loss_color(color, cx)
-                                                });
-                                            }),
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .w(px(3.5))
+                                        .h(px(3.5))
+                                        .rounded(px(999.))
+                                        .bg(if i == 0 {
+                                            rgb(p.primary)
+                                        } else {
+                                            rgb(p.muted_foreground)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .h(px(2.5))
+                                        .rounded(px(2.))
+                                        .bg(rail_bar),
+                                )
+                        })),
+                )
+                // Mini content
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .p(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(14.))
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(rgb(p.secondary))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded(px(999.))
+                                        .bg(rgb(p.primary)),
+                                )
+                                .child(div().w(px(22.)).h(px(3.)).rounded(px(2.)).bg(bar_muted))
+                                .child(div().w(px(14.)).h(px(3.)).rounded(px(2.)).bg(bar_muted)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .flex()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(28.))
+                                        .p(px(4.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(p.secondary))
+                                        .flex()
+                                        .flex_col()
+                                        .justify_center()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .w(px(24.))
+                                                .h(px(3.))
+                                                .rounded(px(2.))
+                                                .bg(bar_muted),
                                         )
-                                    },
-                                )),
+                                        .child(
+                                            div()
+                                                .w(px(16.))
+                                                .h(px(3.))
+                                                .rounded(px(2.))
+                                                .bg(bar_muted),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(28.))
+                                        .p(px(4.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(p.secondary))
+                                        .flex()
+                                        .flex_col()
+                                        .justify_center()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .child(
+                                                    div()
+                                                        .w(px(4.))
+                                                        .h(px(4.))
+                                                        .rounded(px(999.))
+                                                        .bg(rgb(p.primary)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(18.))
+                                                        .h(px(3.))
+                                                        .rounded(px(2.))
+                                                        .bg(bar_muted),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(14.))
+                                                .h(px(3.))
+                                                .rounded(px(2.))
+                                                .bg(bar_muted),
+                                        ),
+                                ),
                         ),
                 ),
         )
         .into_any_element()
+}
+
+fn profile_colors_section(
+    active_win: ProfileWinColor,
+    active_loss: ProfileLossColor,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    shadcn::section(
+        "Profile Match Colors",
+        "Choose the win and loss accent colors displayed on summoner profiles.",
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(48.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(caps_label("WIN COLOR"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .children(ProfileWinColor::ALL.iter().copied().enumerate().map(
+                                |(i, color)| {
+                                    color_swatch_pill(
+                                        ("settings-win-color", i),
+                                        color.label(),
+                                        color.swatch_hex(),
+                                        color == active_win,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.state.update(cx, |state, cx| {
+                                                state.set_profile_win_color(color, cx)
+                                            });
+                                        }),
+                                    )
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(caps_label("LOSS COLOR"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .children(ProfileLossColor::ALL.iter().copied().enumerate().map(
+                                |(i, color)| {
+                                    color_swatch_pill(
+                                        ("settings-loss-color", i),
+                                        color.label(),
+                                        color.swatch_hex(),
+                                        color == active_loss,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.state.update(cx, |state, cx| {
+                                                state.set_profile_loss_color(color, cx)
+                                            });
+                                        }),
+                                    )
+                                },
+                            )),
+                    ),
+            ),
+    )
 }
 
 fn color_swatch_pill(
@@ -296,638 +675,890 @@ fn color_swatch_pill(
     selected: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let p = theme::palette();
     let swatch = rgb(swatch_hex);
     div()
         .id(id)
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(if selected { swatch } else { rgb(p.border) })
-        .bg(if selected {
-            theme::with_alpha(swatch_hex, 0.16)
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(999.))
+        .border(px(if selected { 1.5 } else { 1.0 }))
+        .border_color(if selected {
+            swatch
         } else {
-            rgb(p.secondary)
+            theme::border_subtle()
+        })
+        .bg(if selected {
+            theme::with_alpha(swatch_hex, 0.12)
+        } else {
+            theme::secondary()
         })
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(8.))
         .cursor(CursorStyle::PointingHand)
-        .text_xs()
+        .text_size(px(12.))
         .font_weight(if selected {
-            gpui::FontWeight::SEMIBOLD
+            FontWeight::SEMIBOLD
         } else {
-            gpui::FontWeight::MEDIUM
+            FontWeight::MEDIUM
         })
         .text_color(if selected {
-            rgb(p.foreground)
+            theme::foreground()
         } else {
-            rgb(p.muted_foreground)
+            theme::muted_fg()
         })
-        .hover(|style| style.bg(rgb(p.accent)))
+        .hover(move |style| {
+            if selected {
+                style
+            } else {
+                style.bg(theme::accent())
+            }
+        })
         .on_click(on_click)
-        .child(div().w(px(9.)).h(px(9.)).rounded(px(999.)).bg(swatch))
+        .when(selected, |pill| {
+            pill.child(glyph(Glyph::Check, 12., theme::foreground()))
+        })
+        .child(div().w(px(10.)).h(px(10.)).rounded(px(999.)).bg(swatch))
         .child(t(label))
         .into_any_element()
 }
 
-fn source_card(
+fn data_source_section(
     model: &SettingsModel,
     api_key: Entity<TextInput>,
     yumyum_api_url: Entity<TextInput>,
     analytics_url: Entity<TextInput>,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    card()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(section_label("DATA SOURCE"))
-        .child(muted(
-            "Champion icons and items come from Riot for each patch. Hybrid uses the YumYum API when a URL is set, then a Riot key, then OP.GG. YumYum API mode uses your API or an Analytics CDN and does not call OP.GG. Builds stay cached for 24 hours and profiles for 15 minutes.",
-        ))
-        .child(muted(
-            "An Analytics CDN serves meta.json.gz, builds.json.gz, and matchups.json.gz from yumyum-collector --export-dir.",
-        ))
-        .child(
-            div()
-                .flex()
-                .gap(px(6.))
-                .flex_wrap()
-                .child(mode_button("mode-hybrid", DataSourceMode::Hybrid, model.mode, cx))
-                .child(mode_button(
-                    "mode-yumyum",
-                    DataSourceMode::YumyumApiOnly,
-                    model.mode,
-                    cx,
-                ))
-                .child(mode_button(
-                    "mode-riot",
-                    DataSourceMode::RiotOfficialOnly,
-                    model.mode,
-                    cx,
-                ))
-                .child(mode_button(
-                    "mode-opgg",
-                    DataSourceMode::OpggMcpOnly,
-                    model.mode,
-                    cx,
-                )),
-        )
-        .child(muted(source_status(model)))
-        .child(section_label("RIOT API KEY"))
-        .child(api_key)
-        .child(section_label("YUMYUM API URL"))
-        .child(yumyum_api_url)
-        .child(section_label("ANALYTICS CDN URL (OPTIONAL)"))
-        .child(analytics_url)
-        .child(
-            div().flex().items_center().gap(px(8.)).child(pill_button(
-                "save-settings",
-                "Save",
-                true,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |state, cx| state.save_settings(cx));
-                }),
-            )),
-        )
-        .when(model.status.is_some(), |this| {
-            this.child(
-                div()
-                    .text_sm()
-                    .text_color(theme::gold_accent())
-                    .child(t(model.status.clone().unwrap_or_default())),
-            )
-        })
-        .into_any_element()
-}
+    let modes = [
+        ("mode-hybrid", DataSourceMode::Hybrid, true),
+        ("mode-yumyum", DataSourceMode::YumyumApiOnly, false),
+        ("mode-riot", DataSourceMode::RiotOfficialOnly, false),
+        ("mode-fallback", DataSourceMode::OpggMcpOnly, false),
+    ];
 
-fn source_status(model: &SettingsModel) -> String {
-    let api = if model.yumyum_api {
-        "YumYum API connected"
-    } else {
-        "YumYum API off"
-    };
-    let cdn = if model.yumyum_analytics {
-        "Analytics CDN set"
-    } else {
-        "Analytics CDN off"
-    };
-    let key = if model.key_set {
-        "Riot key saved"
-    } else {
-        "no Riot key saved"
-    };
-    format!(
-        "Active route: {} · {} · {} · {}",
-        data_source_label(model.mode),
-        api,
-        cdn,
-        key
-    )
-}
-
-fn mode_button(
-    id: &'static str,
-    mode: DataSourceMode,
-    current: DataSourceMode,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    pill_button(
-        id,
-        data_source_label(mode),
-        mode == current,
-        cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.set_data_source(mode, cx));
-        }),
-    )
-}
-
-fn performance_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    card()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(section_label("PERFORMANCE"))
-        .child(muted(
-            "In a game, the main window closes so it stays out of the way. The screen updates only when something changes.",
-        ))
-        .child(pill_button(
-            "hibernate-toggle",
-            if model.hibernate {
-                "Hibernate Main Window In-Game"
-            } else {
-                "Keep Main Window Open In-Game"
-            },
-            model.hibernate,
+    let mut seg = shadcn::segmented_lg();
+    for (id, mode, has_zap) in modes {
+        let active = model.mode == mode;
+        seg = seg.child(shadcn::segment_lg(
+            id,
+            data_source_label(mode),
+            (has_zap && active).then_some(Glyph::Zap),
+            active,
             cx.listener(move |this, _, _, cx| {
-                let enabled = !this.state.read(cx).config.hibernate_main_window_in_game;
                 this.state
-                    .update(cx, |state, cx| state.set_hibernate(enabled, cx));
+                    .update(cx, |state, cx| state.set_data_source(mode, cx));
             }),
-        ))
-        .child(section_label("LCD POLL"))
-        .child(
-            div()
-                .flex()
-                .gap(px(6.))
-                .child(poll_button("poll-200", 200, model.poll, cx))
-                .child(poll_button("poll-250", 250, model.poll, cx))
-                .child(poll_button("poll-500", 500, model.poll, cx)),
-        )
-        .child(
-            card()
-                .bg(theme::canvas())
-                .child(section_label("OVERLAY"))
-                .child(t(format!("Overlay updates  {}", model.repaints)))
-                .child(muted(
-                    "Idle cost stays at 0%. A count is added only while an overlay is on screen.",
-                )),
-        )
-        .into_any_element()
-}
+        ));
+    }
 
-fn poll_button(
-    id: &'static str,
-    millis: u64,
-    current: u64,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    pill_button(
-        id,
-        format!("{millis}ms"),
-        millis == current,
-        cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.set_poll_interval(millis, cx));
-        }),
+    shadcn::section(
+        "Data Source",
+        "Configure how champion builds, tier lists, and summoner profiles are fetched.",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(seg)
+            .child(
+                div()
+                    .max_w(px(640.))
+                    .text_size(px(12.))
+                    .text_color(theme::muted_fg())
+                    .child(t(
+                        "Hybrid uses the YumYum API when a URL is set, then a Riot key, then the fallback MCP. YumYum API mode never calls the fallback. Builds stay cached for 24 hours and profiles for 15 minutes. Champion icons and items come from Riot for each patch.",
+                    )),
+            )
+            .child(source_status_line(model))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .max_w(px(560.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(labeled_input("RIOT API KEY", api_key, None))
+                    .child(labeled_input("YUMYUM API URL", yumyum_api_url, None))
+                    .child(labeled_input(
+                        "ANALYTICS CDN URL (OPTIONAL)",
+                        analytics_url,
+                        Some(
+                            "Serves meta.json.gz, builds.json.gz and matchups.json.gz from yumyum-collector --export-dir.",
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(shadcn::button_sm(
+                                "save-settings",
+                                "Save",
+                                ButtonVariant::Primary,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |state, cx| state.save_settings(cx));
+                                }),
+                            ))
+                            .when_some(model.status.clone(), |row, msg| {
+                                row.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme::gold())
+                                        .child(t(msg)),
+                                )
+                            }),
+                    ),
+            ),
     )
 }
 
-fn overlay_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    card()
+fn source_status_line(model: &SettingsModel) -> AnyElement {
+    let muted = theme::muted_fg();
+    div()
         .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(section_label("OVERLAYS"))
-        .child(muted(
-            "Gold diff is Ctrl+G. Build advisor is Ctrl+K. Hold Tab samples the scoreboard key without eating it. Ctrl+Shift+Y brings the desktop window back.",
-        ))
-        .child(toggle_line(
-            "overlays-master",
-            "Overlays",
-            model.overlays,
-            cx,
-            |state, enabled, cx| state.set_overlays_enabled(enabled, cx),
-        ))
-        .child(toggle_line(
-            "gold-enabled",
-            "Gold Diff",
-            model.gold,
-            cx,
-            |state, enabled, cx| state.set_gold_enabled(enabled, cx),
-        ))
-        .child(mode_row(model.gold_mode, true, cx))
-        .child(muted(if model.gold_on_screen {
-            "Gold diff is on screen"
-        } else {
-            "Gold diff is hidden"
-        }))
-        .child(toggle_line(
-            "build-enabled",
-            "Build Advisor",
-            model.build,
-            cx,
-            |state, enabled, cx| state.set_build_overlay_enabled(enabled, cx),
-        ))
-        .child(mode_row(model.build_mode, false, cx))
-        .child(muted(if model.build_on_screen {
-            "Build advisor is on screen"
-        } else {
-            "Build advisor is hidden"
-        }))
-        .child(toggle_line(
-            "live-win",
-            "Live win probability",
-            model.live_win,
-            cx,
-            |state, enabled, cx| state.set_live_win_prob_overlay(enabled, cx),
-        ))
-        .child(toggle_line(
-            "live-bench",
-            "Live perf benchmark",
-            model.live_benchmark,
-            cx,
-            |state, enabled, cx| state.set_live_benchmark_overlay(enabled, cx),
-        ))
-        .child(toggle_line(
-            "live-skill",
-            "Skill-up & trinket hints",
-            model.skill_trinket,
-            cx,
-            |state, enabled, cx| state.set_skill_trinket_overlay(enabled, cx),
-        ))
-        .child(section_label("OPACITY"))
+        .items_center()
+        .flex_wrap()
+        .gap(px(10.))
+        .font_family(theme::mono())
+        .text_size(px(11.))
+        .text_color(muted)
         .child(
             div()
                 .flex()
-                .gap(px(6.))
-                .child(opacity_button("op-75", 0.75, model.opacity, cx))
-                .child(opacity_button("op-85", 0.85, model.opacity, cx))
-                .child(opacity_button("op-92", 0.92, model.opacity, cx))
-                .child(opacity_button("op-100", 1.0, model.opacity, cx)),
+                .items_center()
+                .gap(px(4.))
+                .child(t("Active route:"))
+                .child(
+                    div()
+                        .text_color(theme::foreground())
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(t(data_source_label(model.mode))),
+                ),
         )
-        .child(section_label("SCOREBOARD ALIGNMENT"))
-        .child(muted(
-            "Gold diff shows while holding Tab over League's scoreboard. Use Preview Overlays or nudge values if your HUD scale differs.",
-        ))
+        .child(div().text_color(theme::subtle_fg()).child(t("·")))
         .child(
             div()
                 .flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(nudge_button(
-                    "sb-scale-dn",
-                    format!("Scale {}%  −", (model.scoreboard_scale * 100.0).round() as i32),
-                    cx,
-                    |state, cx| state.nudge_scoreboard_scale(-0.05, cx),
+                .items_center()
+                .gap(px(4.))
+                .child(glyph(Glyph::Sparkles, 12., muted))
+                .child(t(if model.yumyum_api {
+                    "YumYum API connected"
+                } else {
+                    "YumYum API off"
+                })),
+        )
+        .child(div().text_color(theme::subtle_fg()).child(t("·")))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(glyph(
+                    if model.yumyum_analytics {
+                        Glyph::Check
+                    } else {
+                        Glyph::Ban
+                    },
+                    12.,
+                    muted,
                 ))
-                .child(nudge_button(
-                    "sb-scale-up",
-                    "Scale +5%",
-                    cx,
-                    |state, cx| state.nudge_scoreboard_scale(0.05, cx),
-                ))
-                .child(nudge_button(
-                    "sb-y-dn",
-                    format!("Y {}px  ↑", model.scoreboard_offset_y),
-                    cx,
-                    |state, cx| state.nudge_scoreboard_y(-10, cx),
-                ))
-                .child(nudge_button("sb-y-up", "Y +10px ↓", cx, |state, cx| {
-                    state.nudge_scoreboard_y(10, cx)
-                }))
-                .child(nudge_button(
-                    "sb-step-dn",
-                    format!("Row {:.0}  −", model.scoreboard_row_step),
-                    cx,
-                    |state, cx| state.nudge_scoreboard_row_step(-2.0, cx),
-                ))
-                .child(nudge_button("sb-step-up", "Row +2", cx, |state, cx| {
-                    state.nudge_scoreboard_row_step(2.0, cx)
-                }))
-                .child(nudge_button(
-                    "sb-lx-dn",
-                    format!("Blue X {:.0}  ←", model.scoreboard_left_col_x),
-                    cx,
-                    |state, cx| state.nudge_scoreboard_left_x(-10.0, cx),
-                ))
-                .child(nudge_button("sb-lx-up", "Blue X →", cx, |state, cx| {
-                    state.nudge_scoreboard_left_x(10.0, cx)
-                }))
-                .child(nudge_button(
-                    "sb-rx-dn",
-                    format!("Red X {:.0}  ←", model.scoreboard_right_col_x),
-                    cx,
-                    |state, cx| state.nudge_scoreboard_right_x(-10.0, cx),
-                ))
-                .child(nudge_button("sb-rx-up", "Red X →", cx, |state, cx| {
-                    state.nudge_scoreboard_right_x(10.0, cx)
-                }))
-                .child(nudge_button("sb-reset", "Reset", cx, |state, cx| {
-                    state.reset_scoreboard_calibration(cx)
+                .child(t(if model.yumyum_analytics {
+                    "Analytics CDN set"
+                } else {
+                    "Analytics CDN off"
+                })),
+        )
+        .child(div().text_color(theme::subtle_fg()).child(t("·")))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(glyph(Glyph::Lock, 12., muted))
+                .child(t(if model.key_set {
+                    "Riot key saved"
+                } else {
+                    "no Riot key saved"
                 })),
         )
         .into_any_element()
 }
 
-fn toggle_line(
-    id: &'static str,
+fn labeled_input(
     label: &'static str,
-    enabled: bool,
-    cx: &mut Context<MainWindowView>,
-    apply: impl Fn(&mut AppState, bool, &mut Context<AppState>) + 'static + Copy,
+    input: Entity<TextInput>,
+    helper: Option<&'static str>,
 ) -> AnyElement {
-    pill_button(
-        id,
-        if enabled {
-            format!("{label} on")
-        } else {
-            format!("{label} off")
-        },
-        enabled,
-        cx.listener(move |this, _, _, cx| {
-            let next = !enabled;
-            this.state.update(cx, |state, cx| apply(state, next, cx));
-        }),
-    )
-}
-
-fn mode_row(
-    current: OverlayDisplayMode,
-    gold: bool,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    let (always, hold, never) = if gold {
-        ("gold-always", "gold-hold", "gold-never")
-    } else {
-        ("build-always", "build-hold", "build-never")
-    };
     div()
         .flex()
+        .flex_col()
         .gap(px(6.))
-        .child(mode_choice(
-            always,
-            OverlayDisplayMode::Always,
-            current,
-            gold,
-            cx,
-        ))
-        .child(mode_choice(
-            hold,
-            OverlayDisplayMode::Hold,
-            current,
-            gold,
-            cx,
-        ))
-        .child(mode_choice(
-            never,
-            OverlayDisplayMode::Never,
-            current,
-            gold,
-            cx,
-        ))
+        .child(caps_label(label))
+        .child(input)
+        .when_some(helper, |col, text| {
+            col.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme::subtle_fg())
+                    .child(t(text)),
+            )
+        })
         .into_any_element()
 }
 
-fn mode_choice(
-    id: &'static str,
-    mode: OverlayDisplayMode,
+fn performance_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let poll_seg = shadcn::segmented(false)
+        .child(shadcn::segment(
+            "poll-200",
+            "200ms",
+            model.poll == 200,
+            cx.listener(|this, _, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.set_poll_interval(200, cx));
+            }),
+        ))
+        .child(shadcn::segment(
+            "poll-250",
+            "250ms",
+            model.poll == 250,
+            cx.listener(|this, _, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.set_poll_interval(250, cx));
+            }),
+        ))
+        .child(shadcn::segment(
+            "poll-500",
+            "500ms",
+            model.poll == 500,
+            cx.listener(|this, _, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.set_poll_interval(500, cx));
+            }),
+        ));
+
+    shadcn::section(
+        "Performance",
+        "Keep idle CPU and GPU usage near zero during matches.",
+        div()
+            .flex()
+            .flex_col()
+            .child(shadcn::setting_row(
+                "Hibernate main window in game",
+                Some(t(
+                    "The main window closes during a game so it stays out of the way.",
+                )),
+                shadcn::switch(
+                    "hibernate-toggle",
+                    model.hibernate,
+                    cx.listener(|this, _, _, cx| {
+                        let enabled = !this.state.read(cx).config.hibernate_main_window_in_game;
+                        this.state
+                            .update(cx, |state, cx| state.set_hibernate(enabled, cx));
+                    }),
+                ),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "LCD poll interval",
+                Some(t(
+                    "How often YumBao samples the local Live Client Data endpoint.",
+                )),
+                poll_seg,
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Overlay updates",
+                Some(t(
+                    "Idle cost stays at 0%. A count is added only while an overlay is on screen.",
+                )),
+                div()
+                    .font_family(theme::mono())
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::foreground())
+                    .child(t(model.repaints.to_string())),
+                true,
+            )),
+    )
+}
+
+fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let opacity_seg = shadcn::segmented(false)
+        .children([
+            ("op-75", 0.75_f32, "75%"),
+            ("op-85", 0.85_f32, "85%"),
+            ("op-92", 0.92_f32, "92%"),
+            ("op-100", 1.0_f32, "100%"),
+        ]
+        .into_iter()
+        .map(|(id, val, label)| {
+            shadcn::segment(
+                id,
+                label,
+                (val - model.opacity).abs() < 0.01,
+                cx.listener(move |this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.set_opacity(val, cx));
+                }),
+            )
+        }));
+
+    shadcn::section(
+        "Overlays",
+        "Gold diff is Ctrl+G. Build advisor is Ctrl+K. Hold Tab samples the scoreboard key without eating it. Ctrl+Shift+Y brings the desktop window back.",
+        div()
+            .flex()
+            .flex_col()
+            .child(shadcn::setting_row(
+                "Overlays",
+                Some(t("Enable or disable all in-game overlays.")),
+                shadcn::switch(
+                    "overlays-master",
+                    model.overlays,
+                    cx.listener({
+                        let enabled = model.overlays;
+                        move |this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.set_overlays_enabled(!enabled, cx)
+                            });
+                        }
+                    }),
+                ),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Gold diff",
+                None,
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(overlay_status_chip(model.gold_on_screen))
+                    .child(overlay_mode_seg(model.gold_mode, true, cx))
+                    .child(shadcn::switch(
+                        "gold-enabled",
+                        model.gold,
+                        cx.listener({
+                            let enabled = model.gold;
+                            move |this, _, _, cx| {
+                                this.state
+                                    .update(cx, |state, cx| state.set_gold_enabled(!enabled, cx));
+                            }
+                        }),
+                    )),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Build advisor",
+                None,
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(overlay_status_chip(model.build_on_screen))
+                    .child(overlay_mode_seg(model.build_mode, false, cx))
+                    .child(shadcn::switch(
+                        "build-enabled",
+                        model.build,
+                        cx.listener({
+                            let enabled = model.build;
+                            move |this, _, _, cx| {
+                                this.state.update(cx, |state, cx| {
+                                    state.set_build_overlay_enabled(!enabled, cx)
+                                });
+                            }
+                        }),
+                    )),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Live win probability",
+                None,
+                shadcn::switch(
+                    "live-win",
+                    model.live_win,
+                    cx.listener({
+                        let enabled = model.live_win;
+                        move |this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.set_live_win_prob_overlay(!enabled, cx)
+                            });
+                        }
+                    }),
+                ),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Live perf benchmark",
+                None,
+                shadcn::switch(
+                    "live-bench",
+                    model.live_benchmark,
+                    cx.listener({
+                        let enabled = model.live_benchmark;
+                        move |this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.set_live_benchmark_overlay(!enabled, cx)
+                            });
+                        }
+                    }),
+                ),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Skill-up & trinket hints",
+                None,
+                shadcn::switch(
+                    "live-skill",
+                    model.skill_trinket,
+                    cx.listener({
+                        let enabled = model.skill_trinket;
+                        move |this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.set_skill_trinket_overlay(!enabled, cx)
+                            });
+                        }
+                    }),
+                ),
+                false,
+            ))
+            .child(shadcn::setting_row("Opacity", None, opacity_seg, false))
+            .child(
+                div()
+                    .w_full()
+                    .py(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::foreground())
+                                    .child(t("Scoreboard alignment")),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(560.))
+                                    .text_size(px(12.))
+                                    .text_color(theme::muted_fg())
+                                    .child(t(
+                                        "Gold diff shows while holding Tab over League's scoreboard. Use Overlays preview or nudge the values if your HUD scale differs.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(nudge_button(
+                                "sb-scale-dn",
+                                format!(
+                                    "Scale {}% −",
+                                    (model.scoreboard_scale * 100.0).round() as i32
+                                ),
+                                cx,
+                                |state, cx| state.nudge_scoreboard_scale(-0.05, cx),
+                            ))
+                            .child(nudge_button("sb-scale-up", "Scale +5%", cx, |state, cx| {
+                                state.nudge_scoreboard_scale(0.05, cx)
+                            }))
+                            .child(nudge_button(
+                                "sb-y-dn",
+                                format!("Y {}px ↑", model.scoreboard_offset_y),
+                                cx,
+                                |state, cx| state.nudge_scoreboard_y(-10, cx),
+                            ))
+                            .child(nudge_button("sb-y-up", "Y +10px ↓", cx, |state, cx| {
+                                state.nudge_scoreboard_y(10, cx)
+                            }))
+                            .child(nudge_button(
+                                "sb-step-dn",
+                                format!("Row {:.0} −", model.scoreboard_row_step),
+                                cx,
+                                |state, cx| state.nudge_scoreboard_row_step(-2.0, cx),
+                            ))
+                            .child(nudge_button("sb-step-up", "Row +2", cx, |state, cx| {
+                                state.nudge_scoreboard_row_step(2.0, cx)
+                            }))
+                            .child(nudge_button(
+                                "sb-lx-dn",
+                                format!("Blue X {:.0} ←", model.scoreboard_left_col_x),
+                                cx,
+                                |state, cx| state.nudge_scoreboard_left_x(-10.0, cx),
+                            ))
+                            .child(nudge_button("sb-lx-up", "Blue X →", cx, |state, cx| {
+                                state.nudge_scoreboard_left_x(10.0, cx)
+                            }))
+                            .child(nudge_button(
+                                "sb-rx-dn",
+                                format!("Red X {:.0} ←", model.scoreboard_right_col_x),
+                                cx,
+                                |state, cx| state.nudge_scoreboard_right_x(-10.0, cx),
+                            ))
+                            .child(nudge_button("sb-rx-up", "Red X →", cx, |state, cx| {
+                                state.nudge_scoreboard_right_x(10.0, cx)
+                            }))
+                            .child(shadcn::button_sm(
+                                "sb-reset",
+                                "Reset",
+                                ButtonVariant::Ghost,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |state, cx| {
+                                        state.reset_scoreboard_calibration(cx)
+                                    });
+                                }),
+                            )),
+                    ),
+            ),
+    )
+}
+
+fn overlay_status_chip(on_screen: bool) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .font_family(theme::mono())
+        .text_size(px(11.))
+        .text_color(theme::muted_fg())
+        .child(
+            div()
+                .w(px(6.))
+                .h(px(6.))
+                .rounded(px(999.))
+                .bg(if on_screen {
+                    theme::green_win()
+                } else {
+                    theme::subtle_fg()
+                }),
+        )
+        .child(t(if on_screen { "On screen" } else { "Hidden" }))
+        .into_any_element()
+}
+
+fn overlay_mode_seg(
     current: OverlayDisplayMode,
     gold: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    pill_button(
-        id,
-        overlay_mode_label(mode),
-        mode == current,
-        cx.listener(move |this, _, _, cx| {
-            this.state.update(cx, |state, cx| {
-                if gold {
-                    state.set_gold_mode(mode, cx);
-                } else {
-                    state.set_build_mode(mode, cx);
-                }
-            });
-        }),
-    )
-}
-
-fn opacity_button(
-    id: &'static str,
-    opacity: f32,
-    current: f32,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    pill_button(
-        id,
-        format!("{}%", (opacity * 100.0).round() as u32),
-        (opacity - current).abs() < 0.01,
-        cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.set_opacity(opacity, cx));
-        }),
-    )
-}
-
-fn import_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    card()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(section_label("LCU AUTO-IMPORT"))
-        .child(muted(
-            "When a champ-select build changes, Bao.gg writes only the pieces you enable: one rune page, the item set, and the current spell selection.",
-        ))
-        .child(
-            div()
-                .flex()
-                .gap(px(6.))
-                .flex_wrap()
-                .child(bool_toggle("auto-runes", "Auto Runes", model.auto_runes, cx, |state, on, cx| {
-                    state.set_auto_runes(on, cx);
-                }))
-                .child(bool_toggle("auto-items", "Auto Items", model.auto_items, cx, |state, on, cx| {
-                    state.set_auto_items(on, cx);
-                }))
-                .child(bool_toggle(
-                    "auto-spells",
-                    "Auto Spells",
-                    model.auto_spells,
-                    cx,
-                    |state, on, cx| state.set_auto_spells(on, cx),
-                ))
-                .child(bool_toggle(
-                    "flash-slot",
-                    if model.flash_on_f {
-                        "Flash on F"
-                    } else {
-                        "Flash on D"
-                    },
-                    model.flash_on_f,
-                    cx,
-                    |state, on, cx| state.set_flash_on_f(on, cx),
-                )),
-        )
+    let modes = if gold {
+        [
+            ("gold-always", OverlayDisplayMode::Always),
+            ("gold-hold", OverlayDisplayMode::Hold),
+            ("gold-never", OverlayDisplayMode::Never),
+        ]
+    } else {
+        [
+            ("build-always", OverlayDisplayMode::Always),
+            ("build-hold", OverlayDisplayMode::Hold),
+            ("build-never", OverlayDisplayMode::Never),
+        ]
+    };
+    shadcn::segmented(false)
+        .children(modes.into_iter().map(|(id, mode)| {
+            shadcn::segment(
+                id,
+                overlay_mode_label(mode),
+                mode == current,
+                cx.listener(move |this, _, _, cx| {
+                    this.state.update(cx, |state, cx| {
+                        if gold {
+                            state.set_gold_mode(mode, cx);
+                        } else {
+                            state.set_build_mode(mode, cx);
+                        }
+                    });
+                }),
+            )
+        }))
         .into_any_element()
 }
 
-fn draft_card(
+fn auto_import_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let flash_seg = shadcn::segmented(false)
+        .child(shadcn::segment(
+            "flash-d",
+            "D",
+            !model.flash_on_f,
+            cx.listener(|this, _, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.set_flash_on_f(false, cx));
+            }),
+        ))
+        .child(shadcn::segment(
+            "flash-f",
+            "F",
+            model.flash_on_f,
+            cx.listener(|this, _, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.set_flash_on_f(true, cx));
+            }),
+        ));
+
+    shadcn::section(
+        "Auto-import",
+        "When a champ-select build changes, YumBao writes only the pieces you enable: one rune page, the item set, and the current spell selection.",
+        div()
+            .flex()
+            .flex_col()
+            .child(shadcn::setting_row(
+                "Auto Runes",
+                None,
+                shadcn::switch(
+                    "auto-runes",
+                    model.auto_runes,
+                    cx.listener({
+                        let on = model.auto_runes;
+                        move |this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.set_auto_runes(!on, cx));
+                        }
+                    }),
+                ),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Auto Items",
+                None,
+                shadcn::switch(
+                    "auto-items",
+                    model.auto_items,
+                    cx.listener({
+                        let on = model.auto_items;
+                        move |this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.set_auto_items(!on, cx));
+                        }
+                    }),
+                ),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Auto Spells",
+                None,
+                shadcn::switch(
+                    "auto-spells",
+                    model.auto_spells,
+                    cx.listener({
+                        let on = model.auto_spells;
+                        move |this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.set_auto_spells(!on, cx));
+                        }
+                    }),
+                ),
+                false,
+            ))
+            .child(shadcn::setting_row("Flash key", None, flash_seg, true)),
+    )
+}
+
+fn draft_assistant_section(
     model: &SettingsModel,
     matrix_url: Entity<TextInput>,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let refresh_label = if model.matrix_loading {
-        "Refreshing"
+        "Refreshing…"
     } else {
         "Refresh from GitHub"
     };
-    card()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(section_label("DRAFT ASSISTANT"))
-        .child(muted(
-            "Opens the Draft tab when champ select starts, and shows hovered champions before they lock. Suggestions use meta data, your mastery, and a 5v5 matrix when one is loaded.",
-        ))
-        .child(
-            div()
-                .flex()
-                .gap(px(6.))
-                .flex_wrap()
-                .child(bool_toggle(
+
+    shadcn::section(
+        "Draft Assistant",
+        "Opens the Draft tab when champ select starts, and shows hovered champions before they lock. Suggestions use meta data, your mastery, and a 5v5 matrix when loaded.",
+        div()
+            .flex()
+            .flex_col()
+            .child(shadcn::setting_row(
+                "Auto-switch to Draft",
+                None,
+                shadcn::switch(
                     "draft-auto-switch",
-                    "Auto-switch to Draft",
                     model.draft_auto_switch,
-                    cx,
-                    |state, on, cx| state.set_draft_auto_switch(on, cx),
-                ))
-                .child(bool_toggle(
-                    "draft-show-hovers",
-                    "Show Hover Picks",
-                    model.draft_show_hovers,
-                    cx,
-                    |state, on, cx| state.set_draft_show_hovers(on, cx),
-                )),
-        )
-        .child(section_label("5v5 MATRIX"))
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme::text_primary())
-                .child(t(model.matrix_status.clone())),
-        )
-        .when(model.matrix_source.is_some(), |card| {
-            card.child(muted(model.matrix_source.clone().unwrap_or_default()))
-        })
-        .when(model.matrix_note.is_some(), |card| {
-            let note = model.matrix_note.clone().unwrap_or_default();
-            let warn = note.starts_with("Couldn't");
-            card.child(
-                div()
-                    .text_sm()
-                    .text_color(if warn {
-                        theme::amber_warn()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .child(t(note)),
-            )
-        })
-        .child(
-            div()
-                .flex()
-                .gap(px(6.))
-                .flex_wrap()
-                .child(pill_button(
-                    "draft-matrix-refresh",
-                    refresh_label,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.state
-                            .update(cx, |state, cx| state.refresh_draft_matrix(cx));
-                    }),
-                ))
-                .child(pill_button(
-                    "draft-matrix-import",
-                    "Import .json.gz",
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.state
-                            .update(cx, |state, cx| state.import_draft_matrix_file(cx));
-                    }),
-                ))
-                .when(model.matrix_loaded, |row| {
-                    row.child(pill_button(
-                        "draft-matrix-clear",
-                        "Clear",
-                        false,
-                        cx.listener(|this, _, _, cx| {
+                    cx.listener({
+                        let on = model.draft_auto_switch;
+                        move |this, _, _, cx| {
                             this.state
-                                .update(cx, |state, cx| state.clear_draft_matrix(cx));
-                        }),
-                    ))
-                }),
-        )
-        .child(matrix_url)
-        .child(pill_button(
-            "draft-matrix-save-url",
-            "Save URL",
-            false,
-            cx.listener(|this, _, _, cx| {
-                let url = this.matrix_url_input.read(cx).content().to_string();
-                this.state
-                    .update(cx, |state, cx| state.set_draft_matrix_url(url, cx));
-                let stored = this.state.read(cx).config.draft_matrix_url.clone();
-                this.matrix_url_input.update(cx, |input, cx| {
-                    if input.content() != stored {
-                        input.set_text_silent(stored, cx);
-                    }
-                });
-            }),
-        ))
-        .into_any_element()
+                                .update(cx, |state, cx| state.set_draft_auto_switch(!on, cx));
+                        }
+                    }),
+                ),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Show hover picks",
+                None,
+                shadcn::switch(
+                    "draft-show-hovers",
+                    model.draft_show_hovers,
+                    cx.listener({
+                        let on = model.draft_show_hovers;
+                        move |this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.set_draft_show_hovers(!on, cx));
+                        }
+                    }),
+                ),
+                false,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(560.))
+                    .pt(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::foreground())
+                            .child(t("5v5 matrix")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::muted_fg())
+                            .child(t(model.matrix_status.clone())),
+                    )
+                    .when_some(model.matrix_source.clone(), |col, src| {
+                        col.child(
+                            div()
+                                .font_family(theme::mono())
+                                .text_size(px(11.))
+                                .text_color(theme::subtle_fg())
+                                .child(t(src)),
+                        )
+                    })
+                    .when_some(model.matrix_note.clone(), |col, note| {
+                        let warn = note.starts_with("Couldn't");
+                        col.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(if warn {
+                                    theme::amber_warn()
+                                } else {
+                                    theme::muted_fg()
+                                })
+                                .child(t(note)),
+                        )
+                    })
+                    .child(matrix_url)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(shadcn::button_sm(
+                                "draft-matrix-save-url",
+                                "Save URL",
+                                ButtonVariant::Primary,
+                                cx.listener(|this, _, _, cx| {
+                                    let url = this.matrix_url_input.read(cx).content().to_string();
+                                    this.state.update(cx, |state, cx| {
+                                        state.set_draft_matrix_url(url, cx)
+                                    });
+                                    let stored =
+                                        this.state.read(cx).config.draft_matrix_url.clone();
+                                    this.matrix_url_input.update(cx, |input, cx| {
+                                        if input.content() != stored {
+                                            input.set_text_silent(stored, cx);
+                                        }
+                                    });
+                                }),
+                            ))
+                            .child(shadcn::button_sm(
+                                "draft-matrix-import",
+                                "Import .json.gz",
+                                ButtonVariant::Secondary,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |state, cx| {
+                                        state.import_draft_matrix_file(cx)
+                                    });
+                                }),
+                            ))
+                            .child(shadcn::button_sm_opts(
+                                "draft-matrix-refresh",
+                                refresh_label,
+                                None,
+                                ButtonVariant::Secondary,
+                                model.matrix_loading,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state
+                                        .update(cx, |state, cx| state.refresh_draft_matrix(cx));
+                                }),
+                            ))
+                            .when(model.matrix_loaded, |row| {
+                                row.child(shadcn::button_sm(
+                                    "draft-matrix-clear",
+                                    "Clear",
+                                    ButtonVariant::Ghost,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state
+                                            .update(cx, |state, cx| state.clear_draft_matrix(cx));
+                                    }),
+                                ))
+                            }),
+                    ),
+            ),
+    )
 }
 
-fn post_game_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    card()
+fn post_game_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    shadcn::section(
+        "Post-Game",
+        "Opens the Post-Game tab when a League match ends, with the scoreboard and the ranked LP change.",
+        shadcn::setting_row(
+            "Auto-open on End of Game",
+            None,
+            shadcn::switch(
+                "post-game-auto-switch",
+                model.post_game_auto_switch,
+                cx.listener({
+                    let on = model.post_game_auto_switch;
+                    move |this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.set_post_game_auto_switch(!on, cx));
+                    }
+                }),
+            ),
+            true,
+        ),
+    )
+}
+
+fn footer(connected: bool) -> AnyElement {
+    let conn = if connected {
+        "Connected to League Client"
+    } else {
+        "Waiting for League"
+    };
+    div()
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .child(section_label("POST-GAME"))
-        .child(muted(
-            "Opens the Post-Game tab when a League match ends, with the scoreboard and the ranked LP change.",
-        ))
-        .child(bool_toggle(
-            "post-game-auto-switch",
-            "Auto-open on End of Game",
-            model.post_game_auto_switch,
-            cx,
-            |state, on, cx| state.set_post_game_auto_switch(on, cx),
-        ))
+        .child(shadcn::separator())
+        .child(
+            div()
+                .py(px(16.))
+                .text_size(px(11.))
+                .text_color(theme::subtle_fg())
+                .child(t(format!("YumBao Desktop App · Windows x64 · {conn}"))),
+        )
         .into_any_element()
-}
-
-fn bool_toggle(
-    id: &'static str,
-    label: &'static str,
-    enabled: bool,
-    cx: &mut Context<MainWindowView>,
-    apply: impl Fn(&mut AppState, bool, &mut Context<AppState>) + 'static + Copy,
-) -> AnyElement {
-    toggle_line(id, label, enabled, cx, apply)
 }
 
 fn nudge_button(
@@ -936,10 +1567,10 @@ fn nudge_button(
     cx: &mut Context<MainWindowView>,
     apply: impl Fn(&mut AppState, &mut Context<AppState>) + 'static + Copy,
 ) -> AnyElement {
-    pill_button(
+    shadcn::button_sm(
         id,
         label,
-        false,
+        ButtonVariant::Secondary,
         cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |state, cx| apply(state, cx));
         }),

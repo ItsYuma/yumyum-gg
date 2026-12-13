@@ -7,6 +7,7 @@ mod champion_detail_view;
 mod charts;
 mod draft_view;
 mod format;
+pub mod glyph;
 mod live_view;
 mod main_window;
 mod names;
@@ -17,7 +18,6 @@ mod rune_editor;
 mod settings_view;
 pub mod shadcn;
 mod text_input;
-mod widgets;
 
 pub use main_window::MainWindowView;
 pub use overlays::{
@@ -34,7 +34,7 @@ pub(crate) fn brand_icon() -> Arc<Image> {
     ICON.get_or_init(|| {
         Arc::new(Image::from_bytes(
             ImageFormat::Png,
-            include_bytes!("../../../../assets/yum-bao-icon.png").to_vec(),
+            include_bytes!("../../../../assets/yumbao-icon-128.png").to_vec(),
         ))
     })
     .clone()

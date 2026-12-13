@@ -2,6 +2,7 @@
 // console. A parent that passes std handles (`cargo run`) still receives logs.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod assets;
 mod icons;
 mod matrix_io;
 mod shell;
@@ -29,9 +30,9 @@ use crate::state::{AppDeps, AppEvent};
 
 fn main() {
     if let Err(err) = boot() {
-        let message = format!("Bao.gg failed to start:\n\n{err:#}");
+        let message = format!("YumBao failed to start:\n\n{err:#}");
         eprintln!("{message}");
-        yumyum_win32::show_error_dialog("Bao.gg", &message);
+        yumyum_win32::show_error_dialog("YumBao", &message);
         std::process::exit(1);
     }
 }
@@ -112,7 +113,7 @@ fn boot() -> anyhow::Result<()> {
         let _ = window_tx.try_send(AppRuntimeEvent::LeagueWindowChanged(rect));
     });
 
-    tracing::info!("Bao.gg ready on a 2-thread runtime");
+    tracing::info!("YumBao ready on a 2-thread runtime");
     shell::launch(LaunchArgs {
         deps: AppDeps {
             rt: runtime.handle().clone(),

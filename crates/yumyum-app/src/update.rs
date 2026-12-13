@@ -63,6 +63,7 @@ pub(crate) struct UpdateOffer {
     pub exe_url: String,
     pub sha256: Option<String>,
     pub sha256_url: Option<String>,
+    pub remote_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -587,6 +588,7 @@ fn decide(local_sha: &str, dirty: bool, release: &ParsedRelease) -> UpdateOffer 
         exe_url: release.exe_url.clone(),
         sha256: release.sha256.clone(),
         sha256_url: release.sha256_url.clone(),
+        remote_commit: release.commit.clone(),
     }
 }
 
@@ -767,7 +769,7 @@ fn same_commit(local: &str, remote: &str) -> bool {
     full.starts_with(short)
 }
 
-fn short_sha(sha: &str) -> String {
+pub(crate) fn short_sha(sha: &str) -> String {
     let sha = sha.trim();
     let end = sha.len().min(7);
     sha[..end].to_ascii_lowercase()
@@ -976,6 +978,7 @@ mod tests {
 
         let newer = decide(LOCAL, true, &release);
         assert_eq!(newer.status, UpdateStatus::Available);
+        assert_eq!(newer.remote_commit.as_deref(), Some(REMOTE));
         assert!(newer.summary.contains("1111111"));
         assert!(newer.summary.contains("2222222"));
         assert!(phase_can_install(&UpdatePhase::Ready(newer.clone())));

@@ -59,6 +59,20 @@ impl TierGrade {
             Self::D => 5,
         }
     }
+
+    /// Maps core draft tier labels (`"OP"`, `"S"`, `"A"`, `"B"`, `"C"`, `"D"`) to a [`TierGrade`].
+    /// `"OP"` (and `"S+"` / `"Z"`) map to [`TierGrade::Z`] (the S+ badge).
+    pub fn from_draft_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_uppercase().as_str() {
+            "OP" | "S+" | "Z" => Some(Self::Z),
+            "S" => Some(Self::S),
+            "A" => Some(Self::A),
+            "B" => Some(Self::B),
+            "C" => Some(Self::C),
+            "D" => Some(Self::D),
+            _ => None,
+        }
+    }
 }
 
 /// Region slice the builds page asks the meta cache for.
@@ -1062,5 +1076,19 @@ mod tests {
         assert!(
             build_tier_list(&table("15.4", vec![]), &[], &TierListFilter::default()).is_empty()
         );
+    }
+
+    #[test]
+    fn from_draft_label_maps_op_to_z_and_ignores_unknown() {
+        assert_eq!(TierGrade::from_draft_label("OP"), Some(TierGrade::Z));
+        assert_eq!(TierGrade::from_draft_label("S+"), Some(TierGrade::Z));
+        assert_eq!(TierGrade::from_draft_label("Z"), Some(TierGrade::Z));
+        assert_eq!(TierGrade::from_draft_label("S"), Some(TierGrade::S));
+        assert_eq!(TierGrade::from_draft_label("a"), Some(TierGrade::A));
+        assert_eq!(TierGrade::from_draft_label("B"), Some(TierGrade::B));
+        assert_eq!(TierGrade::from_draft_label("C"), Some(TierGrade::C));
+        assert_eq!(TierGrade::from_draft_label("D"), Some(TierGrade::D));
+        assert_eq!(TierGrade::from_draft_label(""), None);
+        assert_eq!(TierGrade::from_draft_label("Unknown"), None);
     }
 }

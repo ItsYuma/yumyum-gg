@@ -140,6 +140,25 @@ pub enum DraftQuestion {
     Build,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasonTag {
+    Counter,
+    Synergy,
+    Comfort,
+    Meta,
+}
+
+impl ReasonTag {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Counter => "Counter",
+            Self::Synergy => "Synergy",
+            Self::Comfort => "Comfort",
+            Self::Meta => "Meta",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DraftSuggestion {
     pub champion_id: u32,
@@ -156,6 +175,11 @@ pub struct DraftSuggestion {
     pub physical_share: f32,
     pub magic_share: f32,
     pub mastery_level: u32,
+    pub reason_tag: ReasonTag,
+    pub vs_champion_id: Option<u32>,
+    pub vs_champion_name: Option<String>,
+    /// Matchup win rate in percent (0.0..=100.0) against `vs_champion_id`, when known.
+    pub vs_win_rate: Option<f32>,
     pub reasons: Vec<String>,
     pub off_meta: bool,
 }
@@ -1282,7 +1306,7 @@ fn damage_stack(physical_share: f32) -> f32 {
 
 fn radar_axes(allies: &TeamDraftModel, enemies: &TeamDraftModel) -> Vec<RadarAxis> {
     let (synergy_blue, synergy_red) = synergy_shift(allies.synergy, enemies.synergy);
-    vec![
+    let axes = vec![
         plain_axis("Early", allies.early, enemies.early),
         plain_axis("Mid", allies.mid, enemies.mid),
         plain_axis("Late", allies.late, enemies.late),
@@ -1294,7 +1318,12 @@ fn radar_axes(allies: &TeamDraftModel, enemies: &TeamDraftModel) -> Vec<RadarAxi
             red: synergy_red,
             blue_share: axis_share(synergy_blue, synergy_red),
         },
-    ]
+    ];
+    debug_assert_eq!(
+        axes.iter().map(|axis| axis.label).collect::<Vec<_>>(),
+        ["Early", "Mid", "Late", "Damage", "Frontline", "Synergy"]
+    );
+    axes
 }
 
 fn plain_axis(label: &'static str, blue: f32, red: f32) -> RadarAxis {
@@ -1579,14 +1608,39 @@ fn score_pick(
     let tier_label = row
         .map(|row| tier_label(row.tier, normalize_rate(row.win_rate)))
         .unwrap_or_default();
+    let comp_need = comp_need_reason(input, allies, id, physical, magic);
+    let counter_label = best_counter_label(input, id, role, enemies);
+    let synergy_label = best_synergy_label(input, id, role, allies);
+
+    let (vs_champion_id, vs_champion_name, vs_win_rate) = enemies
+        .seats
+        .iter()
+        .find(|seat| seat.champion_id != 0 && (seat.role == role || !is_lane(role)))
+        .and_then(|seat| {
+            counter_win_rate(input.matchups, seat.champion_id, role, id).map(|rate| {
+                let enemy_name = seat_name(input, seat);
+                (
+                    Some(seat.champion_id),
+                    (!enemy_name.is_empty()).then_some(enemy_name),
+                    Some(rate * 100.0),
+                )
+            })
+        })
+        .unwrap_or((None, None, None));
+
+    let has_counter = vs_win_rate.is_some();
+    let has_synergy = synergy_label.is_some() || comp_need.is_some();
+    let has_comfort = mastery >= 5 || in_pool || personal_games(input, id) > 0;
+    let reason_tag = classify_reason_tag(has_counter, has_synergy, has_comfort);
+
     let mut reasons = Vec::new();
-    if let Some(reason) = comp_need_reason(input, allies, id, physical, magic) {
+    if let Some(reason) = comp_need {
         reasons.push(reason);
     }
-    if let Some(enemy) = best_counter_label(input, id, role, enemies) {
+    if let Some(enemy) = counter_label {
         reasons.push(format!("Counters {enemy}"));
     }
-    if let Some(ally) = best_synergy_label(input, id, role, allies) {
+    if let Some(ally) = synergy_label {
         reasons.push(format!("Synergy w/ {ally}"));
     }
     if tier_label == "OP" || tier_label == "S" {
@@ -1618,8 +1672,24 @@ fn score_pick(
         physical_share: physical,
         magic_share: magic,
         mastery_level: mastery,
+        reason_tag,
+        vs_champion_id,
+        vs_champion_name,
+        vs_win_rate,
         reasons,
         off_meta,
+    }
+}
+
+fn classify_reason_tag(has_counter: bool, has_synergy: bool, has_comfort: bool) -> ReasonTag {
+    if has_counter {
+        ReasonTag::Counter
+    } else if has_synergy {
+        ReasonTag::Synergy
+    } else if has_comfort {
+        ReasonTag::Comfort
+    } else {
+        ReasonTag::Meta
     }
 }
 
@@ -1882,7 +1952,7 @@ fn score_ban(
     let threat = mean_synergy(input, id, role, &allies.seats);
     let ban_rate = row.map(|row| normalize_rate(row.ban_rate)).unwrap_or(0.0);
     let mut counter_boost = 0.0;
-    let mut threatened = None;
+    let mut threatened: Option<(u32, String, f32)> = None;
     for seat in &allies.seats {
         if seat.champion_id == 0 {
             continue;
@@ -1891,7 +1961,7 @@ fn score_ban(
             let edge = shrunk_win_rate(rate, 80.0) - 0.5;
             if edge > counter_boost {
                 counter_boost = edge;
-                threatened = Some(seat.champion_name.clone());
+                threatened = Some((seat.champion_id, seat_name(input, seat), rate * 100.0));
             }
         }
     }
@@ -1907,10 +1977,23 @@ fn score_ban(
     let tier_label = row
         .map(|row| tier_label(row.tier, normalize_rate(row.win_rate)))
         .unwrap_or_default();
+    let (vs_champion_id, vs_champion_name, vs_win_rate) = match &threatened {
+        Some((ally_id, ally_name, rate_pct)) => (
+            Some(*ally_id),
+            (!ally_name.is_empty()).then(|| ally_name.clone()),
+            Some(*rate_pct),
+        ),
+        None => (None, None, None),
+    };
+    let reason_tag = classify_reason_tag(
+        vs_win_rate.is_some() || from_counter || counter_boost > 0.01,
+        false,
+        in_ban_list,
+    );
     let mut reasons = Vec::new();
     if from_counter || counter_boost > 0.01 {
-        if let Some(name) = threatened {
-            reasons.push(format!("Threatens {name}"));
+        if let Some((_, ally_name, _)) = threatened {
+            reasons.push(format!("Threatens {ally_name}"));
         } else if our_laner != 0 {
             reasons.push(format!(
                 "Threatens {}",
@@ -1945,6 +2028,10 @@ fn score_ban(
         physical_share: physical,
         magic_share: magic,
         mastery_level: mastery,
+        reason_tag,
+        vs_champion_id,
+        vs_champion_name,
+        vs_win_rate,
         reasons,
         off_meta,
     }
@@ -3218,5 +3305,15 @@ mod tests {
             direct.win_probability,
             wide.win_probability
         );
+    }
+
+    #[test]
+    fn reason_tag_priority_follows_counter_synergy_comfort_meta() {
+        assert_eq!(classify_reason_tag(true, true, true), ReasonTag::Counter);
+        assert_eq!(classify_reason_tag(true, false, false), ReasonTag::Counter);
+        assert_eq!(classify_reason_tag(false, true, true), ReasonTag::Synergy);
+        assert_eq!(classify_reason_tag(false, true, false), ReasonTag::Synergy);
+        assert_eq!(classify_reason_tag(false, false, true), ReasonTag::Comfort);
+        assert_eq!(classify_reason_tag(false, false, false), ReasonTag::Meta);
     }
 }

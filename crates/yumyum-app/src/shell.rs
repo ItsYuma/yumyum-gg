@@ -45,7 +45,9 @@ pub(crate) struct LaunchArgs {
 }
 
 pub(crate) fn launch(args: LaunchArgs) {
-    gpui_platform::application().run(move |cx| {
+    gpui_platform::application()
+        .with_assets(crate::assets::Assets)
+        .run(move |cx| {
         cx.set_window_appearance(Some(gpui::WindowAppearance::Dark));
         let mono_family = if cx
             .text_system()
@@ -543,7 +545,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
         titlebar: Some(gpui::TitlebarOptions {
-            title: Some("Bao.gg".into()),
+            title: Some("YumBao".into()),
             appears_transparent: true,
             traffic_light_position: None,
         }),

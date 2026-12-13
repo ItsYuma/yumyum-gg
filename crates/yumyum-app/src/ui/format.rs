@@ -106,7 +106,7 @@ pub fn data_source_label(mode: DataSourceMode) -> &'static str {
     match mode {
         DataSourceMode::Hybrid => "Hybrid",
         DataSourceMode::RiotOfficialOnly => "Riot Official",
-        DataSourceMode::OpggMcpOnly => "Meta data",
+        DataSourceMode::OpggMcpOnly => "Fallback MCP",
         DataSourceMode::YumyumApiOnly => "YumYum API",
     }
 }
