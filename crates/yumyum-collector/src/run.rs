@@ -1,5 +1,9 @@
-//! Seed, walk, and export. Requests stay sequential so the rate limiter is the clock.
+//! Seed, walk, and export. Each regional routing cluster runs its own worker so
+//! Europe, Asia, and Americas saturate their independent Riot rate limits.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -12,12 +16,15 @@ use crate::aggregate::{AnalyticsAggregator, PairTotals};
 use crate::export::{self, write_bytes};
 use crate::items::{ItemClassifier, champions_from_ddragon};
 use crate::limit::{RouteLimiter, retry_after, route_from_url};
-use crate::parse::{self, ClassifyError, LeagueIdentity};
+use crate::parse::{self, ClassifyError, LeagueIdentity, SkipReason};
 use crate::store::Checkpoint;
 use crate::timeline::{apply_timeline, timeline_selected};
 
 const VERSIONS_URL: &str = "https://ddragon.leagueoflegends.com/api/versions.json";
 const DIVISIONS: &[&str] = &["I", "II", "III", "IV"];
+const MIN_UNEXPANDED_BEFORE_SEED: u32 = 200;
+const SEED_MAX_PAGES: u32 = 2;
+const MATCH_LOOKBACK_SECS: i64 = 14 * 24 * 60 * 60;
 
 pub async fn run(args: Args) -> Result<()> {
     let db = Checkpoint::open(&args.db)?;
@@ -96,18 +103,35 @@ pub async fn run(args: Args) -> Result<()> {
 
     if already < args.target_matches {
         for region in &parsed_regions {
+            let unexpanded = db.unexpanded_puuids_for_region(region.platform_id())?;
+            if unexpanded >= MIN_UNEXPANDED_BEFORE_SEED {
+                println!(
+                    "yumyum-collector: {} already has {unexpanded} queued players; skipping re-seed",
+                    region.platform_id()
+                );
+                continue;
+            }
             seed_region(&mut riot, &db, *region, &tiers).await?;
         }
-        walk_players(
-            &mut riot,
-            &db,
+        let shared_db = Arc::new(Mutex::new(db));
+        walk_regions_concurrent(
+            client.clone(),
+            riot.key.clone(),
+            Arc::clone(&shared_db),
+            &parsed_regions,
             &patch,
             args.target_matches,
             &args.queues,
             args.timeline_sample_rate,
-            &items,
+            Arc::new(items),
         )
         .await?;
+        let db = Arc::try_unwrap(shared_db)
+            .map_err(|_| anyhow::anyhow!("collector db still held by worker"))?
+            .into_inner()
+            .unwrap_or_else(|err| err.into_inner());
+        let totals = db.load_totals()?;
+        return publish(&args, &db, &patch, &regions, &totals);
     }
 
     let totals = db.load_totals()?;
@@ -278,7 +302,7 @@ async fn seed_region(
         for division in DIVISIONS {
             let mut page = 1;
             loop {
-                if page > 20 {
+                if page > SEED_MAX_PAGES {
                     break;
                 }
                 let url = format!(
@@ -350,72 +374,199 @@ async fn summoner_puuid(
         .map(str::to_string))
 }
 
-async fn walk_players(
-    riot: &mut Riot,
-    db: &Checkpoint,
+#[allow(clippy::too_many_arguments)]
+async fn walk_regions_concurrent(
+    client: reqwest::Client,
+    key: String,
+    db: Arc<Mutex<Checkpoint>>,
+    parsed_regions: &[Region],
     patch: &str,
     target: u32,
     queues: &[u32],
     timeline_sample_rate: f32,
-    items: &ItemClassifier,
+    items: Arc<ItemClassifier>,
 ) -> Result<()> {
     let started = Instant::now();
-    let baseline = db.collected_matches()?;
-    let mut collected = baseline;
-    let mut since_log = 0_u32;
-    while collected < target {
-        let Some((puuid, region_id)) = db.next_puuid()? else {
-            println!(
-                "yumyum-collector: stopped at {collected}/{target}; no unexpanded players left"
-            );
-            break;
-        };
-        let region = parse_region(&region_id)?;
-        let ids = match_ids(riot, region, &puuid, queues).await?;
-        for match_id in ids {
-            if collected >= target {
-                break;
+    let baseline = lock_db(&db).collected_matches()?;
+    let collected = Arc::new(AtomicU32::new(baseline));
+    let last_logged = Arc::new(AtomicU32::new(baseline));
+    let stop = Arc::new(AtomicBool::new(false));
+    let start_time = unix_now().saturating_sub(MATCH_LOOKBACK_SECS).max(0);
+
+    let stop_signal = Arc::clone(&stop);
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("yumyum-collector: Ctrl+C received; finishing in-flight match and exporting snapshots...");
+            stop_signal.store(true, Ordering::SeqCst);
+        }
+    });
+
+    // Group platform regions by Riot regional routing cluster (`europe`, `asia`, `americas`, `sea`).
+    // Each cluster has its own independent Riot rate limit, so running one worker per cluster
+    // scales throughput linearly with the number of clusters.
+    let mut clusters: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    for region in parsed_regions {
+        clusters
+            .entry(region.regional_routing())
+            .or_default()
+            .push(region.platform_id().to_string());
+    }
+
+    let mut handles = Vec::with_capacity(clusters.len());
+    for (cluster, cluster_regions) in clusters {
+        let mut riot = Riot::new(client.clone(), key.clone());
+        let db = Arc::clone(&db);
+        let collected = Arc::clone(&collected);
+        let last_logged = Arc::clone(&last_logged);
+        let stop = Arc::clone(&stop);
+        let patch = patch.to_string();
+        let queues = queues.to_vec();
+        let items = Arc::clone(&items);
+        handles.push(tokio::spawn(async move {
+            walk_cluster(
+                cluster,
+                &cluster_regions,
+                &mut riot,
+                &db,
+                &patch,
+                target,
+                baseline,
+                started,
+                start_time,
+                &queues,
+                timeline_sample_rate,
+                &items,
+                &collected,
+                &last_logged,
+                &stop,
+            )
+            .await
+        }));
+    }
+
+    let mut first_error = None;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                stop.store(true, Ordering::SeqCst);
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
             }
-            if db.has_seen(&match_id)? {
-                continue;
-            }
-            match fetch_match(riot, region, &match_id, patch, queues).await? {
-                Fetch::Missing => db.remember_skipped(&match_id)?,
-                Fetch::Skipped => db.remember_skipped(&match_id)?,
-                Fetch::Kept(mut game) => {
-                    if timeline_selected(&match_id, timeline_sample_rate) {
-                        let url = format!(
-                            "{}/lol/match/v5/matches/{}/timeline",
-                            regional_base(region),
-                            urlencoding::encode(&match_id)
-                        );
-                        let body = riot.get_text(&url).await?;
-                        if !body.is_empty()
-                            && let Err(err) = apply_timeline(&mut game, &body, items)
-                        {
-                            eprintln!("yumyum-collector: timeline {match_id}: {err}");
-                        }
-                    }
-                    db.store_rich_match(&match_id, &game, region.platform_id())?;
-                    collected = collected.saturating_add(1);
-                    since_log = since_log.saturating_add(1);
-                    if since_log >= 25 {
-                        log_progress(collected, target, baseline, started);
-                        since_log = 0;
-                    }
+            Err(err) => {
+                stop.store(true, Ordering::SeqCst);
+                if first_error.is_none() {
+                    first_error = Some(anyhow::anyhow!("worker task failed: {err}"));
                 }
             }
         }
-        db.mark_expanded(&puuid)?;
     }
-    if collected > baseline {
-        log_progress(collected, target, baseline, started);
+    signal_task.abort();
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    let final_collected = collected.load(Ordering::Acquire);
+    if final_collected > baseline {
+        log_progress(final_collected, target, baseline, started);
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn walk_cluster(
+    cluster: &'static str,
+    cluster_regions: &[String],
+    riot: &mut Riot,
+    db: &Arc<Mutex<Checkpoint>>,
+    patch: &str,
+    target: u32,
+    baseline: u32,
+    started: Instant,
+    start_time: i64,
+    queues: &[u32],
+    timeline_sample_rate: f32,
+    items: &ItemClassifier,
+    collected: &Arc<AtomicU32>,
+    last_logged: &Arc<AtomicU32>,
+    stop: &Arc<AtomicBool>,
+) -> Result<()> {
+    while !stop.load(Ordering::Acquire) && collected.load(Ordering::Acquire) < target {
+        let next = lock_db(db).next_puuid_for_regions(cluster_regions)?;
+        let Some((puuid, region_id)) = next else {
+            println!(
+                "yumyum-collector: [{cluster}] stopped; no unexpanded players left"
+            );
+            break;
+        };
+        let region = parse_region(&region_id)?;
+        for &queue in queues {
+            if stop.load(Ordering::Acquire) || collected.load(Ordering::Acquire) >= target {
+                break;
+            }
+            let ids = match_ids(riot, region, &puuid, queue, start_time).await?;
+            for match_id in ids {
+                if stop.load(Ordering::Acquire) || collected.load(Ordering::Acquire) >= target {
+                    break;
+                }
+                if lock_db(db).has_seen(&match_id)? {
+                    continue;
+                }
+                match fetch_match(riot, region, &match_id, patch, queues).await? {
+                    Fetch::Missing => lock_db(db).remember_skipped(&match_id)?,
+                    Fetch::OldPatch => {
+                        lock_db(db).remember_skipped(&match_id)?;
+                        // Riot returns match IDs newest-first; once a match is from an
+                        // older patch, every remaining match in this queue is older too.
+                        break;
+                    }
+                    Fetch::Skipped => lock_db(db).remember_skipped(&match_id)?,
+                    Fetch::Kept(mut game) => {
+                        if timeline_selected(&match_id, timeline_sample_rate) {
+                            let url = format!(
+                                "{}/lol/match/v5/matches/{}/timeline",
+                                regional_base(region),
+                                urlencoding::encode(&match_id)
+                            );
+                            let body = riot.get_text(&url).await?;
+                            if !body.is_empty()
+                                && let Err(err) = apply_timeline(&mut game, &body, items)
+                            {
+                                eprintln!("yumyum-collector: timeline {match_id}: {err}");
+                            }
+                        }
+                        lock_db(db).store_rich_match(&match_id, &game, region.platform_id())?;
+                        let now_collected = collected.fetch_add(1, Ordering::AcqRel) + 1;
+                        let prev_logged = last_logged.load(Ordering::Acquire);
+                        if now_collected.saturating_sub(prev_logged) >= 25
+                            && last_logged
+                                .compare_exchange(
+                                    prev_logged,
+                                    now_collected,
+                                    Ordering::AcqRel,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            log_progress(now_collected, target, baseline, started);
+                        }
+                    }
+                }
+            }
+        }
+        lock_db(db).mark_expanded(&puuid)?;
+    }
+    Ok(())
+}
+
+fn lock_db(db: &Arc<Mutex<Checkpoint>>) -> std::sync::MutexGuard<'_, Checkpoint> {
+    db.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 enum Fetch {
     Missing,
+    OldPatch,
     Skipped,
     Kept(crate::parse::RichMatch),
 }
@@ -424,23 +575,19 @@ async fn match_ids(
     riot: &mut Riot,
     region: Region,
     puuid: &str,
-    queues: &[u32],
+    queue: u32,
+    start_time: i64,
 ) -> Result<Vec<String>> {
-    let mut ids = Vec::new();
-    for queue in queues {
-        let url = format!(
-            "{}/lol/match/v5/matches/by-puuid/{}/ids?queue={queue}&start=0&count=40",
-            regional_base(region),
-            urlencoding::encode(puuid)
-        );
-        let body = riot.get_text(&url).await?;
-        if body.is_empty() {
-            continue;
-        }
-        let page: Vec<String> = serde_json::from_str(&body).context("decode match ids")?;
-        ids.extend(page);
+    let url = format!(
+        "{}/lol/match/v5/matches/by-puuid/{}/ids?queue={queue}&startTime={start_time}&start=0&count=20",
+        regional_base(region),
+        urlencoding::encode(puuid)
+    );
+    let body = riot.get_text(&url).await?;
+    if body.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(ids)
+    serde_json::from_str(&body).context("decode match ids")
 }
 
 async fn fetch_match(
@@ -461,6 +608,7 @@ async fn fetch_match(
     }
     match parse::parse_rich_match(&body, patch, queues) {
         Ok(game) => Ok(Fetch::Kept(game)),
+        Err(ClassifyError::Skip(SkipReason::Patch)) => Ok(Fetch::OldPatch),
         Err(ClassifyError::Skip(_)) => Ok(Fetch::Skipped),
         Err(ClassifyError::Parse(message)) => {
             eprintln!("yumyum-collector: skip {match_id}: {message}");

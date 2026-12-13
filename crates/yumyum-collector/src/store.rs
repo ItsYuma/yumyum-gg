@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS seeded_puuids (
     expanded INTEGER NOT NULL DEFAULT 0,
     tier TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_seeded_puuids_region_expanded ON seeded_puuids(region, expanded);
 CREATE TABLE IF NOT EXISTS match_rows (
     match_id TEXT NOT NULL,
     champion_id INTEGER NOT NULL,
@@ -227,6 +228,7 @@ impl Checkpoint {
         Ok(tier.filter(|tier| !tier.is_empty()))
     }
 
+    #[allow(dead_code)]
     pub fn next_puuid(&self) -> Result<Option<(String, String)>> {
         self.conn
             .query_row(
@@ -239,6 +241,39 @@ impl Checkpoint {
             )
             .optional()
             .context("read next puuid")
+    }
+
+    pub fn unexpanded_puuids_for_region(&self, region: &str) -> Result<u32> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM seeded_puuids
+                 WHERE region = ?1 AND expanded = 0",
+                params![region],
+                |row| row.get(0),
+            )
+            .context("count unexpanded puuids for region")?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    pub fn next_puuid_for_regions(&self, regions: &[String]) -> Result<Option<(String, String)>> {
+        if regions.is_empty() {
+            return Ok(None);
+        }
+        let placeholders = vec!["?"; regions.len()].join(", ");
+        let sql = format!(
+            "SELECT puuid, region FROM seeded_puuids
+             WHERE expanded = 0 AND region IN ({placeholders})
+             ORDER BY rowid
+             LIMIT 1"
+        );
+        let values: Vec<&dyn ToSql> = regions.iter().map(|region| region as &dyn ToSql).collect();
+        self.conn
+            .query_row(&sql, params_from_iter(values), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .context("read next puuid for regions")
     }
 
     pub fn mark_expanded(&self, puuid: &str) -> Result<()> {
