@@ -181,6 +181,23 @@ pub fn trend_sparkline_chart(
         .into_any_element()
 }
 
+/// Renders a flex-filling GPU-drawn sparkline chart (`w_full` × fixed `height`).
+pub fn trend_sparkline_chart_fill(
+    values: Vec<(f32, bool)>,
+    baseline: Option<f32>,
+    line_color: Rgba,
+    fill_color: Rgba,
+    height: f32,
+) -> AnyElement {
+    div()
+        .w_full()
+        .h(px(height))
+        .child(trend_sparkline_canvas(
+            values, baseline, line_color, fill_color,
+        ))
+        .into_any_element()
+}
+
 fn trend_sparkline_canvas(
     values: Vec<(f32, bool)>,
     baseline: Option<f32>,

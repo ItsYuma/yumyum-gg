@@ -718,20 +718,13 @@ pub fn segment_lg(
 }
 
 pub fn tabs_underline(items: Vec<AnyElement>) -> AnyElement {
-    let mut row = div().flex().items_center().flex_wrap().h_full();
-    for (idx, item) in items.into_iter().enumerate() {
-        if idx > 0 {
-            row = row.child(
-                div()
-                    .w(px(1.))
-                    .h(px(14.))
-                    .bg(theme::border_subtle())
-                    .flex_shrink_0(),
-            );
-        }
-        row = row.child(item);
-    }
-    row.into_any_element()
+    div()
+        .h_full()
+        .flex()
+        .items_stretch()
+        .gap(px(2.))
+        .children(items)
+        .into_any_element()
 }
 
 pub fn tab_underline(
@@ -743,14 +736,19 @@ pub fn tab_underline(
     let p = theme::palette();
     div()
         .id(id)
-        .relative()
-        .h(px(52.))
-        .px(px(14.))
+        .h_full()
+        .px(px(10.))
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .text_size(px(13.))
+        .border_b_2()
+        .border_color(if active {
+            rgb(p.primary)
+        } else {
+            theme::with_alpha(p.background, 0.0)
+        })
+        .text_size(px(12.))
         .whitespace_nowrap()
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -772,17 +770,6 @@ pub fn tab_underline(
         .cursor(CursorStyle::PointingHand)
         .on_click(on_click)
         .child(label.into())
-        .when(active, |tab| {
-            tab.child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left(px(10.))
-                    .right(px(10.))
-                    .h(px(2.))
-                    .bg(rgb(p.primary)),
-            )
-        })
         .into_any_element()
 }
 

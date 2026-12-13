@@ -1224,18 +1224,62 @@ fn lp_trend_card(
         })
         .collect();
 
-    let mut tf_toggle = shadcn::segmented(false);
+    let p = theme::palette();
+    let mut tf_toggle = div()
+        .w_full()
+        .mt(px(6.))
+        .mb(px(8.))
+        .h(px(24.))
+        .p(px(2.))
+        .rounded(px(6.))
+        .bg(theme::secondary())
+        .flex()
+        .items_center()
+        .gap(px(2.));
     for (idx, tf) in charts::LpTimeframe::ALL.iter().copied().enumerate() {
-        tf_toggle = tf_toggle.child(shadcn::segment(
-            ("lp-tf", idx),
-            tf.label(),
-            tf == active_tf,
-            cx.listener(move |this, _, _, cx| {
-                this.profile_lp_timeframe = Some(tf);
-                this.profile_lp_hover_idx = None;
-                cx.notify();
-            }),
-        ));
+        let active = tf == active_tf;
+        tf_toggle = tf_toggle.child(
+            div()
+                .id(("lp-tf", idx))
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .whitespace_nowrap()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .bg(if active {
+                    theme::accent()
+                } else {
+                    theme::with_alpha(p.background, 0.0)
+                })
+                .text_color(if active {
+                    theme::foreground()
+                } else {
+                    theme::muted_fg()
+                })
+                .hover(move |style| {
+                    if active {
+                        style
+                    } else {
+                        style.text_color(theme::foreground())
+                    }
+                })
+                .cursor(CursorStyle::PointingHand)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.profile_lp_timeframe = Some(tf);
+                    this.profile_lp_hover_idx = None;
+                    cx.notify();
+                }))
+                .child(t(tf.label())),
+        );
     }
 
     let delta_pill = net_delta.map(|lp| {
@@ -1249,6 +1293,7 @@ fn lp_trend_card(
             .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(col)
+            .whitespace_nowrap()
             .child(t(format!("{arrow} {} LP", format_signed(lp))))
             .into_any_element()
     });
@@ -1267,10 +1312,10 @@ fn lp_trend_card(
 
     shadcn::card()
         .flex_shrink_0()
+        .overflow_hidden()
         .p(px(14.))
         .flex()
         .flex_col()
-        .gap(px(10.))
         .child(
             div()
                 .w_full()
@@ -1280,20 +1325,14 @@ fn lp_trend_card(
                 .gap(px(8.))
                 .child(
                     div()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::foreground())
-                                .child(t("LP History")),
-                        )
-                        .when_some(delta_pill, |row, pill| row.child(pill)),
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
+                        .child(t("LP History")),
                 )
-                .child(tf_toggle),
+                .when_some(delta_pill, |row, pill| row.child(pill)),
         )
+        .child(tf_toggle)
         .child(if has_curve {
             charts::rank_progression_chart(
                 filtered,
@@ -1689,9 +1728,11 @@ fn match_history_column(
                 .h(px(36.))
                 .px(px(16.))
                 .flex()
-                .items_center()
+                .items_stretch()
                 .justify_between()
                 .gap(px(10.))
+                .border_b_1()
+                .border_color(theme::border_subtle())
                 .child(
                     div()
                         .flex()
@@ -1731,12 +1772,7 @@ fn match_history_column(
                 .child(shadcn::tabs_underline(queue_tabs)),
         )
         .when(filtered_count > 0, |card| {
-            card.child(shadcn::separator()).child(recent_summary_strip(
-                model,
-                cache,
-                tier,
-                avail_w,
-            ))
+            card.child(recent_summary_strip(model, cache, tier, avail_w))
         });
 
     let remaining = filtered_count.saturating_sub(shown_count);
@@ -1770,6 +1806,7 @@ fn match_history_column(
                                 model,
                                 profile,
                                 tier,
+                                avail_w,
                                 cx,
                             )
                         }),
@@ -1854,6 +1891,7 @@ struct RecentSummary {
     avg_a: f32,
     avg_kda: f32,
     avg_cs_per_min: f32,
+    avg_vision_per_game: f32,
     top_champs: Vec<RecentChampAggregate>,
 }
 
@@ -1864,6 +1902,7 @@ fn summarize_recent(matches: &[&MatchSummary]) -> RecentSummary {
     let mut deaths = 0u32;
     let mut assists = 0u32;
     let mut cs_m_sum = 0.0f32;
+    let mut vision_sum = 0u32;
     let mut by_champ: FxHashMap<u32, RecentChampAggregate> = FxHashMap::default();
 
     for m in matches.iter().copied().filter(|m| !m.is_remake) {
@@ -1873,6 +1912,7 @@ fn summarize_recent(matches: &[&MatchSummary]) -> RecentSummary {
         deaths += m.deaths;
         assists += m.assists;
         cs_m_sum += m.cs_per_min();
+        vision_sum += m.vision_score;
         let entry = by_champ
             .entry(m.champion_id)
             .or_insert_with(|| RecentChampAggregate {
@@ -1917,6 +1957,7 @@ fn summarize_recent(matches: &[&MatchSummary]) -> RecentSummary {
         avg_a: assists as f32 / div_g,
         avg_kda: compute_kda_ratio(kills as f32, deaths as f32, assists as f32),
         avg_cs_per_min: cs_m_sum / div_g,
+        avg_vision_per_game: vision_sum as f32 / div_g,
         top_champs,
     }
 }
@@ -1940,9 +1981,33 @@ fn recent_summary_strip(
     let strip_divider = || {
         div()
             .w(px(1.))
-            .h(px(40.))
+            .h(px(38.))
             .bg(theme::border_subtle())
             .flex_shrink_0()
+    };
+
+    let farm_stat_row = |label: &'static str, value: String| {
+        div()
+            .flex()
+            .items_baseline()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme::muted_fg())
+                    .whitespace_nowrap()
+                    .child(t(label)),
+            )
+            .child(
+                div()
+                    .font_family(theme::mono())
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::foreground())
+                    .whitespace_nowrap()
+                    .child(t(value)),
+            )
     };
 
     div()
@@ -1951,8 +2016,8 @@ fn recent_summary_strip(
         .px(px(16.))
         .flex()
         .items_center()
-        .gap(px(12.))
-        // Segment 1: WR Donut (50px, 6px stroke) + 60% / 12W 8L
+        .gap(px(16.))
+        // Segment 1: Win Rate (50px donut + 60% / 12W 8L)
         .child(
             div()
                 .flex_shrink_0()
@@ -1972,6 +2037,7 @@ fn recent_summary_strip(
                                 .line_height(px(18.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::winrate_color(stats.win_rate))
+                                .whitespace_nowrap()
                                 .child(t(format_percent(stats.win_rate))),
                         )
                         .child(
@@ -1979,16 +2045,16 @@ fn recent_summary_strip(
                                 .font_family(theme::mono())
                                 .text_size(px(11.))
                                 .text_color(theme::muted_fg())
+                                .whitespace_nowrap()
                                 .child(t(format!("{}W {}L", stats.wins, stats.losses))),
                         ),
                 ),
         )
         .child(strip_divider())
-        // Segment 2: KDA + compact K/D/A · CS/m line
+        // Segment 2: KDA (no CS/m on this line so it never truncates)
         .child(
             div()
-                .flex_1()
-                .min_w(px(136.))
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .items_start()
@@ -2001,6 +2067,7 @@ fn recent_summary_strip(
                         .line_height(px(18.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::kda_color(stats.avg_kda))
+                        .whitespace_nowrap()
                         .child(t(format!("{:.2} KDA", stats.avg_kda))),
                 )
                 .child(
@@ -2008,22 +2075,35 @@ fn recent_summary_strip(
                         .font_family(theme::mono())
                         .text_size(px(11.))
                         .text_color(theme::muted_fg())
-                        .truncate()
+                        .whitespace_nowrap()
                         .child(t(format!(
-                            "{:.1} / {:.1} / {:.1} · {} CS/m",
-                            stats.avg_k,
-                            stats.avg_d,
-                            stats.avg_a,
-                            format_one_decimal(stats.avg_cs_per_min)
+                            "{:.1} / {:.1} / {:.1}",
+                            stats.avg_k, stats.avg_d, stats.avg_a,
                         ))),
                 ),
         )
-        // Segment 3: KDA Trend Sparkline (height 36px, inline mini-header tucked top-left)
+        .child(strip_divider())
+        // Segment 3: Avg Farm & Vision (CS/m + Vis/g)
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(4.))
+                .child(farm_stat_row("CS/m", format_one_decimal(stats.avg_cs_per_min)))
+                .child(farm_stat_row(
+                    "Vis/g",
+                    format_one_decimal(stats.avg_vision_per_game),
+                )),
+        )
+        // Segment 4: KDA Trend Sparkline (flex-fills available width)
         .when(show_sparkline, |row| {
             row.child(strip_divider()).child(
                 div()
-                    .flex_grow(1.2)
-                    .min_w(px(148.))
+                    .flex_1()
+                    .min_w(px(140.))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .items_start()
@@ -2031,65 +2111,79 @@ fn recent_summary_strip(
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(10.))
+                            .line_height(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::muted_fg())
                             .child(t("KDA Trend")),
                     )
-                    .child(charts::trend_sparkline_chart(
+                    .child(charts::trend_sparkline_chart_fill(
                         cache.kda_trend_points.clone(),
                         Some(3.0),
                         theme::muted_fg(),
                         theme::with_alpha(p.muted_foreground, 0.12),
-                        144.,
                         36.,
                     )),
             )
         })
-        // Segment 4: Top Champions (3 circular 26px icons + crisp 11px WR% beneath)
+        // Segment 5: Top Champions (label over 3 circular 26px icons + 11px WR%)
         .when(!stats.top_champs.is_empty(), |row| {
             row.child(strip_divider()).child(
                 div()
                     .flex_shrink_0()
                     .flex()
-                    .items_center()
+                    .flex_col()
+                    .items_start()
                     .justify_center()
-                    .gap(px(10.))
-                    .children(stats.top_champs.iter().take(max_champs).map(|agg| {
-                        let wr = agg.win_rate();
-                        let icon = model
-                            .icons
-                            .as_ref()
-                            .and_then(|icons| icons.champ(agg.champion_id, &agg.champion_name));
-                        let initials = summoner_initials(&agg.champion_name);
+                    .gap(px(3.))
+                    .child(
                         div()
-                            .flex_shrink_0()
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::muted_fg())
+                            .child(t("Top Champions")),
+                    )
+                    .child(
+                        div()
                             .flex()
-                            .flex_col()
                             .items_center()
-                            .gap(px(3.))
-                            .child(framed_icon(
-                                icon,
-                                26.,
-                                999.,
-                                theme::border(),
-                                theme::secondary(),
+                            .gap(px(10.))
+                            .children(stats.top_champs.iter().take(max_champs).map(|agg| {
+                                let wr = agg.win_rate();
+                                let icon = model.icons.as_ref().and_then(|icons| {
+                                    icons.champ(agg.champion_id, &agg.champion_name)
+                                });
+                                let initials = summoner_initials(&agg.champion_name);
                                 div()
-                                    .text_size(px(9.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::muted_fg())
-                                    .child(t(initials)),
-                            ))
-                            .child(
-                                div()
-                                    .font_family(theme::mono())
-                                    .text_size(px(11.))
-                                    .line_height(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::winrate_color(wr))
-                                    .child(t(format_percent(wr))),
-                            )
-                    })),
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(framed_icon(
+                                        icon,
+                                        26.,
+                                        999.,
+                                        theme::border(),
+                                        theme::secondary(),
+                                        div()
+                                            .text_size(px(9.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::muted_fg())
+                                            .child(t(initials)),
+                                    ))
+                                    .child(
+                                        div()
+                                            .font_family(theme::mono())
+                                            .text_size(px(11.))
+                                            .line_height(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::winrate_color(wr))
+                                            .child(t(format_percent(wr))),
+                                    )
+                            })),
+                    ),
             )
         })
         .into_any_element()
@@ -2103,6 +2197,7 @@ fn match_card(
     model: &ProfileModel,
     profile: &PlayerProfile,
     tier: LayoutTier,
+    avail_w: f32,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let ratio = compute_kda_ratio(
@@ -2123,7 +2218,7 @@ fn match_card(
     let match_id_for_toggle = summary.match_id.clone();
 
     let compact = tier == LayoutTier::Compact;
-    let items_w = 124.0;
+    let show_teams = !compact && avail_w >= 700.0;
 
     let champ_icon = model
         .icons
@@ -2146,6 +2241,7 @@ fn match_card(
                 .text_size(px(11.))
                 .font_weight(FontWeight::BOLD)
                 .text_color(col)
+                .whitespace_nowrap()
                 .child(t(format!("{arrow} {} LP", format_signed(lp))))
                 .into_any_element(),
         )
@@ -2156,6 +2252,7 @@ fn match_card(
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::muted_fg())
+                .whitespace_nowrap()
                 .child(t("? LP"))
                 .into_any_element(),
         )
@@ -2163,16 +2260,17 @@ fn match_card(
         None
     };
 
-    // Zone 1: Meta (w96)
+    // Zone 1: Meta (w-[86px] shrink_0)
     let zone_meta = div()
-        .w(px(96.))
+        .w(px(86.))
         .flex_shrink_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(2.))
         .child(
             div()
-                .text_size(px(13.))
+                .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::foreground())
                 .truncate()
@@ -2183,6 +2281,7 @@ fn match_card(
                 div()
                     .text_size(px(11.))
                     .text_color(theme::muted_fg())
+                    .truncate()
                     .child(t(rel_time)),
             )
         })
@@ -2190,33 +2289,35 @@ fn match_card(
             div()
                 .flex()
                 .items_center()
-                .gap(px(5.))
+                .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(11.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(outcome_color)
+                        .whitespace_nowrap()
                         .child(t(outcome)),
                 )
                 .child(
                     div()
                         .font_family(theme::mono())
-                        .text_size(px(12.))
+                        .text_size(px(11.))
                         .text_color(theme::muted_fg())
+                        .whitespace_nowrap()
                         .child(t(format_duration(summary.duration_secs))),
                 ),
         )
         .when_some(lp_line, |col, lp_el| col.child(lp_el));
 
-    // Zone 2: Champion (w132) — 52x52 round + 16x16 level badge + 2x2 grid of 22x22 runes/spells
+    // Zone 2: Champ + Spells/Runes (w-[92px] shrink_0: 44px portrait + 2x2 20px icons, gap-[3px])
     let champ_avatar = div()
         .relative()
-        .w(px(52.))
-        .h(px(52.))
+        .w(px(44.))
+        .h(px(44.))
         .flex_shrink_0()
         .child(framed_icon(
             champ_icon,
-            52.,
+            44.,
             999.,
             theme::border(),
             theme::secondary(),
@@ -2232,8 +2333,8 @@ fn match_card(
                     .absolute()
                     .bottom(px(-2.))
                     .right(px(-2.))
-                    .w(px(16.))
-                    .h(px(16.))
+                    .w(px(15.))
+                    .h(px(15.))
                     .rounded(px(999.))
                     .bg(theme::secondary())
                     .border_1()
@@ -2274,8 +2375,8 @@ fn match_card(
                         .icons
                         .as_ref()
                         .and_then(|icons| icons.rune(summary.keystone_id)),
-                    22.,
-                    6.,
+                    20.,
+                    5.,
                     theme::border(),
                     theme::muted_bg(),
                     div()
@@ -2289,8 +2390,8 @@ fn match_card(
                         .icons
                         .as_ref()
                         .and_then(|icons| icons.rune(summary.sub_style_id)),
-                    22.,
-                    6.,
+                    20.,
+                    5.,
                     theme::border(),
                     theme::muted_bg(),
                     div()
@@ -2309,8 +2410,8 @@ fn match_card(
                     let icon = model.icons.as_ref().and_then(|icons| icons.spell(spell_id));
                     framed_icon(
                         icon,
-                        22.,
-                        6.,
+                        20.,
+                        5.,
                         theme::border(),
                         theme::secondary(),
                         div()
@@ -2327,69 +2428,87 @@ fn match_card(
         );
 
     let zone_champ = div()
-        .w(px(110.))
+        .w(px(92.))
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(5.))
         .child(champ_avatar)
         .child(rune_spell_grid);
 
-    // Zone 3: KDA (w160)
-    let secondary_stat = if summary.queue.is_aram() && summary.vision_score == 0 {
-        format!("{} KP", format_percent(summary.kill_participation))
+    // Zone 3: KDA & Farm (w-[126px] shrink_0, 3 tight stacked lines)
+    let farm_vis_line = if summary.queue.is_aram() && summary.vision_score == 0 {
+        format!(
+            "{} CS ({}/m) · {} KP",
+            summary.cs + summary.jungle_cs,
+            format_one_decimal(summary.cs_per_min()),
+            format_percent(summary.kill_participation),
+        )
     } else {
-        format!("{} Vision", summary.vision_score)
+        format!(
+            "{} CS ({}/m) · {} Vis",
+            summary.cs + summary.jungle_cs,
+            format_one_decimal(summary.cs_per_min()),
+            summary.vision_score,
+        )
     };
 
     let zone_kda = div()
-        .w(px(160.))
+        .w(px(126.))
         .flex_shrink_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
+        .justify_center()
         .gap(px(2.))
         .child(
             div()
                 .flex()
                 .items_baseline()
-                .gap(px(4.))
+                .gap(px(3.))
                 .font_family(theme::mono())
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(14.))
+                .line_height(px(16.))
+                .font_weight(FontWeight::BOLD)
+                .whitespace_nowrap()
                 .child(
                     div()
                         .text_color(theme::foreground())
-                        .child(t(format!(
-                            "{} / {} / {}",
-                            summary.kills, summary.deaths, summary.assists
-                        ))),
+                        .child(t(summary.kills.to_string())),
                 )
-                .child(div().text_color(theme::subtle_fg()).child(t("·")))
+                .child(div().text_color(theme::subtle_fg()).child(t("/")))
                 .child(
                     div()
-                        .text_color(theme::kda_color(ratio))
-                        .child(t(format!(
-                            "{} KDA",
-                            format_kda(summary.kills, summary.deaths, summary.assists)
-                        ))),
+                        .text_color(theme::foreground())
+                        .child(t(summary.deaths.to_string())),
+                )
+                .child(div().text_color(theme::subtle_fg()).child(t("/")))
+                .child(
+                    div()
+                        .text_color(theme::foreground())
+                        .child(t(summary.assists.to_string())),
                 ),
         )
         .child(
             div()
                 .font_family(theme::mono())
                 .text_size(px(12.))
-                .text_color(theme::muted_fg())
+                .line_height(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::kda_color(ratio))
+                .whitespace_nowrap()
                 .child(t(format!(
-                    "{} CS ({}/m)",
-                    summary.cs + summary.jungle_cs,
-                    format_one_decimal(summary.cs_per_min())
+                    "{} KDA",
+                    format_kda(summary.kills, summary.deaths, summary.assists)
                 ))),
         )
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(11.))
+                .line_height(px(14.))
                 .text_color(theme::muted_fg())
-                .child(t(secondary_stat)),
+                .whitespace_nowrap()
+                .child(t(farm_vis_line)),
         )
         .when_some(multikill, |col, label| {
             col.child(
@@ -2400,13 +2519,13 @@ fn match_card(
             )
         });
 
-    // Zone 4: Items — 4x2 grid of 22x22 radius-5 gap 3 (row 1: 0..4 + trinket; row 2: 4..6 + 2 empty)
+    // Zone 4: Items (w-[112px] shrink_0 — 4x2 grid of 24px icons, gap-[3px], trinket top-right)
     let item_slot = |slot_idx: usize| -> AnyElement {
         let item_id = summary.items.get(slot_idx).copied().unwrap_or(0);
         if item_id > 0 {
             framed_icon(
                 model.icons.as_ref().and_then(|icons| icons.item(item_id)),
-                22.,
+                24.,
                 5.,
                 theme::border(),
                 theme::secondary(),
@@ -2417,8 +2536,8 @@ fn match_card(
             )
         } else {
             div()
-                .w(px(22.))
-                .h(px(22.))
+                .w(px(24.))
+                .h(px(24.))
                 .rounded(px(5.))
                 .bg(theme::muted_bg())
                 .flex_shrink_0()
@@ -2432,7 +2551,7 @@ fn match_card(
                 .icons
                 .as_ref()
                 .and_then(|icons| icons.item(summary.trinket_id)),
-            22.,
+            24.,
             5.,
             theme::border(),
             theme::secondary(),
@@ -2443,8 +2562,8 @@ fn match_card(
         )
     } else {
         div()
-            .w(px(22.))
-            .h(px(22.))
+            .w(px(24.))
+            .h(px(24.))
             .rounded(px(5.))
             .bg(theme::muted_bg())
             .flex_shrink_0()
@@ -2453,18 +2572,19 @@ fn match_card(
 
     let empty_slot = || {
         div()
-            .w(px(22.))
-            .h(px(22.))
+            .w(px(24.))
+            .h(px(24.))
             .rounded(px(5.))
             .bg(theme::muted_bg())
             .flex_shrink_0()
     };
 
     let zone_items = div()
-        .w(px(items_w))
+        .w(px(112.))
         .flex_shrink_0()
         .flex()
         .flex_col()
+        .justify_center()
         .gap(px(3.))
         .child(
             div()
@@ -2474,37 +2594,38 @@ fn match_card(
                 .child(item_slot(0))
                 .child(item_slot(1))
                 .child(item_slot(2))
-                .child(item_slot(3))
-                .child(div().ml(px(3.)).child(trinket_slot)),
+                .child(trinket_slot),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(3.))
+                .child(item_slot(3))
                 .child(item_slot(4))
                 .child(item_slot(5))
-                .child(empty_slot())
                 .child(empty_slot()),
         );
 
-    // Zone 5: Score ring (w40)
+    // Zone 5: Score ring (w-[46px] shrink_0, 36px badge centered)
     let ring_col = if summary.is_remake {
         theme::muted_fg()
     } else {
         outcome_color
     };
     let zone_ring = div()
-        .w(px(40.))
+        .w(px(46.))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
         .when_some(summary.carry_score, |wrap, score| {
-            wrap.child(charts::score_ring(score, 40., ring_col))
+            wrap.child(charts::score_ring(score, 36., ring_col))
         });
 
+    // Zone 7: Chevron (w-[20px] shrink_0)
     let chevron = div()
+        .w(px(20.))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -2548,20 +2669,23 @@ fn match_card(
             .px(px(12.))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(zone_meta)
             .child(zone_champ)
             .child(zone_kda)
             .child(zone_items)
             .child(zone_ring)
-            .child(participants_grid(
-                match_idx,
-                summary,
-                sorted_roster,
-                model,
-                profile,
-                cx,
-            ))
+            .when(show_teams, |row| {
+                row.child(participants_grid(
+                    match_idx,
+                    summary,
+                    sorted_roster,
+                    model,
+                    profile,
+                    cx,
+                ))
+            })
+            .when(!show_teams, |row| row.child(div().flex_1()))
             .child(chevron)
     } else {
         base_row
@@ -2576,7 +2700,7 @@ fn match_card(
                     .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(zone_meta)
                     .child(zone_champ)
                     .child(zone_kda)
@@ -2611,7 +2735,8 @@ fn participants_grid(
     if summary.participants.is_empty() {
         return div()
             .flex_1()
-            .min_w(px(120.))
+            .min_w(px(196.))
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
@@ -2656,11 +2781,11 @@ fn participants_grid(
 
     div()
         .flex_1()
-        .min_w(px(140.))
+        .min_w(px(196.))
         .overflow_hidden()
         .flex()
         .items_start()
-        .gap(px(6.))
+        .gap(px(8.))
         .child(blue_col)
         .child(red_col)
         .into_any_element()
@@ -2705,7 +2830,9 @@ fn participant_chip(
     let name_el = div()
         .flex_1()
         .min_w(px(0.))
-        .truncate()
+        .overflow_hidden()
+        .text_ellipsis()
+        .whitespace_nowrap()
         .text_size(px(11.))
         .font_weight(if is_self {
             FontWeight::SEMIBOLD
@@ -2723,7 +2850,7 @@ fn participant_chip(
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
-        .h(px(15.))
+        .h(px(16.))
         .px(px(2.))
         .rounded(px(3.))
         .flex()
