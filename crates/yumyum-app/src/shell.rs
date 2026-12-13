@@ -45,7 +45,9 @@ pub(crate) struct LaunchArgs {
 }
 
 pub(crate) fn launch(args: LaunchArgs) {
-    gpui_platform::application().run(move |cx| {
+    gpui_platform::application()
+        .with_assets(crate::assets::Assets)
+        .run(move |cx| {
         cx.set_window_appearance(Some(gpui::WindowAppearance::Dark));
         let mono_family = if cx
             .text_system()

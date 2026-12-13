@@ -2,29 +2,133 @@ use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, CursorStyle, ObjectFit, Pixels, Rgba, Window, div, img, prelude::*, px,
+    AnyElement, Context, CursorStyle, FontWeight, ObjectFit, Pixels, Rgba, Window, div, img,
+    prelude::*, px,
 };
 use rustc_hash::FxHashMap;
 use yumyum_core::{
     ChampionCatalog, ChampionPoolEntry, LpSnapshot, MatchDetail, MatchParticipant,
-    MatchPlayerDetail, MatchSummary, PlayerProfile, QueueType, RankedEntry, Role, TagSentiment,
-    TeamObjectives, ThemeId, compute_cs_per_min, compute_kda_ratio, compute_lp_delta, format_kda,
+    MatchPlayerDetail, MatchSummary, PlayerProfile, QueueType, RankedEntry, RiotId, Role,
+    TagSentiment, TeamObjectives, compute_cs_per_min, compute_kda_ratio, format_kda,
 };
 
 use crate::icons::{IconKey, IconStore, normalize_rank_tier, resolve_champion_key};
 use crate::state::{
     AppState, AppTab, ExpandedMatchTab, ProfileDashboard, ProfileLiveSeat, ProfileQueueFilter,
 };
-use crate::theme;
+use crate::theme::{self, TagTone};
 use crate::ui::charts;
 use crate::ui::format::{
     format_duration, format_gold, format_one_decimal, format_percent, format_relative_time,
     format_signed, multikill_label,
 };
+use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::main_window::MainWindowView;
 use crate::ui::names::{rune_name, rune_style_name, summoner_spell_short};
 use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
 use crate::ui::t;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProfileCacheKey {
+    riot_id: RiotId,
+    updated_at_epoch: i64,
+    history_len: usize,
+    queue_filter: ProfileQueueFilter,
+    champion_filter: Option<u32>,
+}
+
+pub struct ProfileComputedCache {
+    key: ProfileCacheKey,
+    filtered_indices: Vec<usize>,
+    recent_summary: RecentSummary,
+    kda_trend_points: Vec<(f32, bool)>,
+    rank_progression: charts::RankProgressionSeries,
+    /// For each entry in `filtered_indices`, `(blue_indices, red_indices)` into `summary.participants`
+    /// pre-sorted by `role_sort_key`.
+    sorted_rosters: Vec<(Vec<usize>, Vec<usize>)>,
+}
+
+impl ProfileComputedCache {
+    fn compute(
+        key: ProfileCacheKey,
+        profile: &PlayerProfile,
+        history: &[LpSnapshot],
+    ) -> Self {
+        let filtered_indices: Vec<usize> = profile
+            .recent_matches
+            .iter()
+            .enumerate()
+            .filter(|(_, summary)| {
+                key.queue_filter.matches(summary.queue)
+                    && key
+                        .champion_filter
+                        .is_none_or(|cid| summary.champion_id == cid)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let filtered_refs: Vec<&MatchSummary> = filtered_indices
+            .iter()
+            .map(|&i| &profile.recent_matches[i])
+            .collect();
+
+        let recent_summary = summarize_recent(&filtered_refs);
+        let kda_trend_points = charts::compute_kda_trend_points(
+            &filtered_refs[..filtered_refs.len().min(20)],
+        );
+        let solo = profile
+            .ranks
+            .iter()
+            .find(|rank| rank.queue == QueueType::RankedSolo);
+        let rank_progression = charts::compute_rank_progression(
+            &profile.recent_matches,
+            history,
+            solo,
+            QueueType::RankedSolo,
+        );
+        let sorted_rosters = filtered_refs
+            .iter()
+            .map(|summary| sort_roster_indices(&summary.participants))
+            .collect();
+
+        Self {
+            key,
+            filtered_indices,
+            recent_summary,
+            kda_trend_points,
+            rank_progression,
+            sorted_rosters,
+        }
+    }
+}
+
+fn sort_roster_indices(participants: &[MatchParticipant]) -> (Vec<usize>, Vec<usize>) {
+    let mut blue: Vec<usize> = participants
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.team_id == 100)
+        .map(|(i, _)| i)
+        .collect();
+    let mut red: Vec<usize> = participants
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.team_id == 200)
+        .map(|(i, _)| i)
+        .collect();
+    if blue.is_empty() && red.is_empty() {
+        let mid = participants.len().div_ceil(2);
+        for i in 0..participants.len() {
+            if i < mid {
+                blue.push(i);
+            } else {
+                red.push(i);
+            }
+        }
+    }
+    blue.sort_by_key(|&i| role_sort_key(participants[i].role));
+    red.sort_by_key(|&i| role_sort_key(participants[i].role));
+    (blue, red)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayoutTier {
@@ -48,34 +152,64 @@ impl LayoutTier {
 }
 
 pub fn profile_view(
-    view: &MainWindowView,
+    view: &mut MainWindowView,
     window: &Window,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let state = view.state.clone();
     let model = {
         let app = view.state.read(cx);
         ProfileModel::capture(app)
     };
     let (tier, content_w) = LayoutTier::from_viewport(window.viewport_size().width);
 
-    match model.profile {
-        Some(ref profile) => div()
+    if let Some(ref profile) = model.profile {
+        let cache_key = ProfileCacheKey {
+            riot_id: profile.riot_id.clone(),
+            updated_at_epoch: profile.updated_at_epoch,
+            history_len: model.history.len(),
+            queue_filter: model.queue_filter,
+            champion_filter: model.champion_filter,
+        };
+        let needs_recompute = view
+            .profile_cache
+            .as_ref()
+            .is_none_or(|cache| cache.key != cache_key);
+        if needs_recompute {
+            let new_profile_or_filter = true;
+            if new_profile_or_filter {
+                view.profile_visible_matches = 20;
+            }
+            view.profile_cache = Some(ProfileComputedCache::compute(
+                cache_key,
+                profile,
+                &model.history,
+            ));
+        }
+        let cache = view.profile_cache.as_ref().expect("cache populated");
+        let visible_matches = view.profile_visible_matches;
+        let show_all_pool = view.profile_show_all_pool;
+
+        div()
             .flex()
             .flex_col()
             .size_full()
             .min_h(px(0.))
             .gap(px(12.))
-            .child(loaded_profile(&model, profile, tier, content_w, state, cx))
-            .into_any_element(),
-        None => div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .gap(px(12.))
-            .child(theme_bar(model.theme, cx))
-            .child(empty_profile(&model, cx))
-            .into_any_element(),
+            .child(loaded_profile(
+                &model,
+                profile,
+                cache,
+                visible_matches,
+                show_all_pool,
+                tier,
+                content_w,
+                cx,
+            ))
+            .into_any_element()
+    } else if model.loading {
+        loading_profile(tier)
+    } else {
+        empty_profile(&model, cx)
     }
 }
 
@@ -272,7 +406,6 @@ impl ProfileIcons {
 }
 
 struct ProfileModel {
-    theme: ThemeId,
     queue_filter: ProfileQueueFilter,
     champion_filter: Option<u32>,
     expanded_match_id: Option<String>,
@@ -321,7 +454,6 @@ impl ProfileModel {
             .as_ref()
             .map(|profile| app.profile_dashboard(&profile.riot_id));
         Self {
-            theme: app.config.theme,
             queue_filter: app.profile_queue_filter,
             champion_filter: app.profile_champion_filter,
             expanded_match_id: app.expanded_match_id.clone(),
@@ -340,91 +472,118 @@ impl ProfileModel {
     }
 }
 
-fn theme_bar(active: ThemeId, cx: &mut Context<MainWindowView>) -> AnyElement {
-    shadcn::card()
-        .px(px(14.))
-        .py(px(8.))
+fn loading_profile(tier: LayoutTier) -> AnyElement {
+    let left_w = if tier == LayoutTier::Wide { 300.0 } else { 264.0 };
+    div()
+        .size_full()
         .flex()
-        .items_center()
-        .justify_between()
+        .flex_col()
         .gap(px(12.))
         .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::foreground())
-                .child(t("Appearance")),
-        )
-        .child(shadcn::theme_switcher("profile-theme", active, cx))
-        .into_any_element()
-}
-
-fn empty_profile(model: &ProfileModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    shadcn::card()
-        .child(
-            shadcn::card_header()
-                .child(shadcn::card_title("Summoner Profile"))
-                .child(shadcn::card_description(
-                    "Open the summoner connected to the League client, or search any Name#TAG.",
-                )),
-        )
-        .child(
-            shadcn::card_content()
-                .when(model.loading, |this| {
-                    this.child(shadcn::alert(
-                        "Fetching summoner",
-                        "Resolving Riot ID, ranked tiers, champion pool, and recent matches...",
-                        false,
-                    ))
-                })
-                .when_some(model.error.clone(), |this, err| {
-                    this.child(shadcn::alert("Lookup failed", err, true))
-                })
+            shadcn::card()
+                .p(px(20.))
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(shadcn::skeleton("prof-skel-av", 56., 56., 999.))
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap(px(8.))
-                        .child(shadcn::button(
-                            "open-client-profile",
-                            "Open Client Profile",
-                            ButtonVariant::Primary,
-                            cx.listener(|this, _, _, cx| {
-                                this.state
-                                    .update(cx, |state, cx| state.open_client_profile(cx));
-                            }),
-                        ))
-                        .child(shadcn::button(
-                            "demo-profile",
-                            "Load Demo Profile",
-                            ButtonVariant::Secondary,
-                            cx.listener(|this, _, _, cx| {
-                                this.state
-                                    .update(cx, |state, cx| state.load_sample_profile(cx));
-                            }),
-                        ))
-                        .child(shadcn::button(
-                            "refresh-empty",
-                            "Refresh",
-                            ButtonVariant::Ghost,
-                            cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |state, cx| {
-                                    state.set_tab(AppTab::Profile, cx);
-                                    state.refresh_profile(cx);
-                                });
-                            }),
-                        )),
+                        .child(shadcn::skeleton("prof-skel-name", 220., 22., 6.))
+                        .child(shadcn::skeleton("prof-skel-sub", 300., 12., 5.)),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .w(px(left_w))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .children((0..3usize).map(|i| {
+                            shadcn::skeleton(("prof-skel-left", i), left_w, 140., 12.)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(shadcn::skeleton("prof-skel-hdr", 680., 140., 12.))
+                        .children((0..4usize).map(|i| {
+                            shadcn::skeleton(("prof-skel-row", i), 680., 96., 10.)
+                        })),
                 ),
         )
         .into_any_element()
 }
 
+fn empty_profile(model: &ProfileModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .when_some(model.error.clone(), |col, err| {
+            col.child(
+                div()
+                    .w(px(460.))
+                    .max_w_full()
+                    .child(shadcn::alert("Lookup failed", err, true)),
+            )
+        })
+        .child(shadcn::empty_state(
+            "Search a summoner",
+            "Type Name#TAG in the search bar and press Enter.",
+            None,
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(shadcn::button_sm(
+                    "open-client-profile",
+                    "Open Client Profile",
+                    ButtonVariant::Primary,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.open_client_profile(cx));
+                    }),
+                ))
+                .child(shadcn::button_sm(
+                    "demo-profile",
+                    "Load Demo Profile",
+                    ButtonVariant::Secondary,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.load_sample_profile(cx));
+                    }),
+                )),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn loaded_profile(
     model: &ProfileModel,
     profile: &PlayerProfile,
+    cache: &ProfileComputedCache,
+    visible_matches: usize,
+    show_all_pool: bool,
     tier: LayoutTier,
     content_w: f32,
-    _state: gpui::Entity<AppState>,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let solo = profile
@@ -441,6 +600,25 @@ fn loaded_profile(
         .filter(|rank| !matches!(rank.queue, QueueType::RankedSolo | QueueType::RankedFlex))
         .collect();
 
+    let error_banner = model.error.clone().map(|err| {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(div().flex_1().child(shadcn::alert("Notice", err, true)))
+            .child(shadcn::button_sm(
+                "profile-retry-err",
+                "Try again",
+                ButtonVariant::Secondary,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.refresh_profile(cx));
+                }),
+            ))
+    });
+
     if tier == LayoutTier::Compact {
         return div()
             .id("profile-compact-scroll")
@@ -452,89 +630,81 @@ fn loaded_profile(
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(12.))
                     .child(hero(model, profile, cx))
                     .when_some(live_dashboard(model, cx), |col, card| col.child(card))
-                    .when_some(model.error.clone(), |col, err| {
-                        col.child(shadcn::alert("Notice", err, true).into_any_element())
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(240.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.))
-                                    .child(solo_rank_card(model, solo))
-                                    .child(lp_trend_card(model, profile, solo)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(220.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(compact_rank_card(model, "Ranked Flex", flex))
-                                    .children(other.iter().map(|rank| {
-                                        compact_rank_card(model, rank.queue.label(), Some(*rank))
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(240.))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .child(champion_pool_card(model, &profile.champion_pool, cx)),
-                    )
-                    .child(match_history_column(model, profile, tier, content_w, cx)),
+                    .when_some(error_banner, |col, el| col.child(el))
+                    .child(solo_rank_card(model, solo))
+                    .child(lp_trend_card(model, cache))
+                    .child(compact_rank_card(model, "Ranked Flex", flex))
+                    .children(other.iter().map(|rank| {
+                        compact_rank_card(model, rank.queue.label(), Some(*rank))
+                    }))
+                    .child(champion_pool_card(
+                        model,
+                        &profile.champion_pool,
+                        show_all_pool,
+                        cx,
+                    ))
+                    .child(match_history_column(
+                        model,
+                        profile,
+                        cache,
+                        visible_matches,
+                        tier,
+                        content_w,
+                        cx,
+                    )),
             )
             .into_any_element();
     }
 
     let sidebar_w = match tier {
-        LayoutTier::Wide => 280.0,
-        LayoutTier::Medium => 248.0,
-        LayoutTier::Compact => 248.0,
+        LayoutTier::Wide => 300.0,
+        LayoutTier::Medium | LayoutTier::Compact => 264.0,
     };
 
     div()
-        .flex()
-        .flex_col()
+        .id("profile-scroll")
         .flex_1()
         .min_h(px(0.))
-        .gap(px(12.))
-        .child(hero(model, profile, cx))
-        .when_some(live_dashboard(model, cx), |col, card| col.child(card))
-        .when_some(model.error.clone(), |col, err| {
-            col.child(shadcn::alert("Notice", err, true))
-        })
+        .overflow_y_scroll()
         .child(
             div()
+                .w_full()
                 .flex()
-                .flex_1()
-                .min_h(px(0.))
+                .flex_col()
                 .gap(px(12.))
-                .child(left_sidebar(
-                    model, profile, solo, flex, &other, sidebar_w, cx,
-                ))
-                .child(match_history_column(
-                    model,
-                    profile,
-                    tier,
-                    (content_w - sidebar_w - 12.0).max(320.0),
-                    cx,
-                )),
+                .child(hero(model, profile, cx))
+                .when_some(live_dashboard(model, cx), |col, card| col.child(card))
+                .when_some(error_banner, |col, el| col.child(el))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(16.))
+                        .child(left_sidebar(
+                            model,
+                            profile,
+                            cache,
+                            solo,
+                            flex,
+                            &other,
+                            sidebar_w,
+                            show_all_pool,
+                            cx,
+                        ))
+                        .child(match_history_column(
+                            model,
+                            profile,
+                            cache,
+                            visible_matches,
+                            tier,
+                            (content_w - sidebar_w - 16.0).max(320.0),
+                            cx,
+                        )),
+                ),
         )
         .into_any_element()
 }
@@ -550,19 +720,14 @@ fn seat_dashboard(
     preview: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let team_color = if seat.team == "Blue" {
-        theme::blue_order()
-    } else {
-        theme::red_chaos()
-    };
-    let mut chips = Vec::new();
+    let mut cells = Vec::new();
     if let Some(score) = &seat.score {
-        chips.push(stat_chip("Level", score.level.to_string()));
-        chips.push(stat_chip(
+        cells.push(flat_stat("Level", score.level.to_string()));
+        cells.push(flat_stat(
             "KDA",
             format!("{}/{}/{}", score.kills, score.deaths, score.assists),
         ));
-        chips.push(stat_chip(
+        cells.push(flat_stat(
             "CS",
             format!(
                 "{} ({}/m)",
@@ -571,110 +736,81 @@ fn seat_dashboard(
             ),
         ));
         if let Some(gold) = score.current_gold {
-            chips.push(stat_chip("Gold", format_gold(gold)));
+            cells.push(flat_stat("Gold", format_gold(gold)));
         }
         if let Some(gpm) = score.gold_per_min {
-            chips.push(stat_chip("GPM", format_one_decimal(gpm)));
+            cells.push(flat_stat("GPM", format_one_decimal(gpm)));
         }
         if let Some(kp) = score.kill_participation {
-            chips.push(stat_chip("KP", format_percent(kp)));
+            cells.push(flat_stat("KP", format_percent(kp)));
         }
         if let Some(vision) = score.vision_per_min {
-            chips.push(stat_chip("Vision", format_one_decimal(vision)));
+            cells.push(flat_stat("Vision", format_one_decimal(vision)));
         }
         if score.is_dead {
-            chips.push(stat_chip("Status", "Dead".into()));
+            cells.push(flat_stat("Status", "Dead".into()));
         }
     }
     if let Some(rank) = &seat.rank {
-        chips.push(stat_chip("Rank", rank.clone()));
+        cells.push(flat_stat("Rank", rank.clone()));
     }
     if let Some(record) = &seat.champion_record {
-        chips.push(stat_chip("Champion", record.clone()));
+        cells.push(flat_stat("Champion", record.clone()));
     }
     if let Some(on_role) = seat.on_role {
-        chips.push(stat_chip(
+        cells.push(flat_stat(
             "Role fit",
             if on_role { "Main" } else { "Off-role" }.into(),
         ));
     }
 
-    let items = seat
-        .score
-        .as_ref()
-        .map(|score| score.items.join("  ·  "))
-        .filter(|items| !items.is_empty());
-
     shadcn::card()
         .flex_shrink_0()
-        .p(px(14.))
+        .p(px(16.))
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(12.))
         .child(
             div()
                 .flex()
-                .items_start()
+                .items_center()
                 .justify_between()
                 .flex_wrap()
                 .gap(px(10.))
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .min_w(px(0.))
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::muted_fg())
-                                .child(t("LIVE DASHBOARD")),
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded(px(999.))
+                                .bg(theme::green_win())
+                                .flex_shrink_0(),
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(theme::foreground())
-                                        .child(t(seat.champion.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme::muted_fg())
-                                        .child(t(seat.role.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(team_color)
-                                        .child(t(seat.team)),
-                                )
-                                .child(shadcn::badge(
-                                    format!("{} · {}", seat.queue, seat.clock),
-                                    BadgeVariant::Outline,
-                                ))
-                                .when(seat.is_local, |row| {
-                                    row.child(shadcn::badge("You", BadgeVariant::Positive))
-                                })
-                                .when(preview, |row| {
-                                    row.child(shadcn::badge("Preview", BadgeVariant::Secondary))
-                                })
-                                .children(seat.tags.iter().map(|tag| {
-                                    shadcn::badge(tag.clone(), BadgeVariant::Secondary)
-                                })),
-                        ),
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground())
+                                .child(t(format!("In game · {}", seat.queue))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::muted_fg())
+                                .child(t(format!("{} · {}", seat.champion, seat.clock))),
+                        )
+                        .when(preview, |row| {
+                            row.child(shadcn::tag_pill("Preview", TagTone::Neutral))
+                        }),
                 )
-                .child(shadcn::button(
+                .child(shadcn::button_sm(
                     "profile-open-live",
-                    "Live Game",
+                    "Open Live Game",
                     ButtonVariant::Outline,
                     cx.listener(|this, _, _, cx| {
                         this.state
@@ -682,39 +818,28 @@ fn seat_dashboard(
                     }),
                 )),
         )
-        .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
-        .when_some(items, |card, items| {
-            card.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::muted_fg())
-                    .child(t(items)),
-            )
+        .when(!cells.is_empty(), |card| {
+            card.child(div().flex().flex_wrap().gap(px(20.)).children(cells))
         })
         .into_any_element()
 }
 
-fn stat_chip(label: &str, value: String) -> AnyElement {
+fn flat_stat(label: &'static str, value: String) -> AnyElement {
     div()
-        .px(px(10.))
-        .py(px(6.))
-        .rounded(px(8.))
-        .bg(theme::secondary())
-        .border_1()
-        .border_color(theme::border())
         .flex()
         .flex_col()
         .gap(px(2.))
         .child(
             div()
-                .text_xs()
+                .text_size(px(11.))
                 .text_color(theme::muted_fg())
                 .child(t(label)),
         )
         .child(
             div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_family(theme::mono())
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::foreground())
                 .child(t(value)),
         )
@@ -727,42 +852,53 @@ fn hero(
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let initials = summoner_initials(&profile.riot_id.game_name);
-    let p = theme::palette();
     let profile_icon_path = model.icons.as_ref().and_then(|icons| icons.profile.clone());
 
     let avatar_widget = if let Some(path) = profile_icon_path {
         div()
             .relative()
-            .w(px(64.))
-            .h(px(64.))
+            .w(px(56.))
+            .h(px(56.))
             .flex_shrink_0()
-            .child(framed_icon(
-                Some(path),
-                64.,
-                14.,
-                theme::primary(),
-                theme::accent(),
-                div(),
-            ))
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(999.))
+                    .p(px(2.))
+                    .border(px(2.))
+                    .border_color(theme::primary())
+                    .bg(theme::card_bg())
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(999.))
+                            .overflow_hidden()
+                            .child(img(path).size_full().object_fit(ObjectFit::Cover)),
+                    ),
+            )
             .child(
                 div()
                     .absolute()
                     .bottom(px(-6.))
-                    .left(px(10.))
-                    .right(px(10.))
+                    .left_0()
+                    .right_0()
                     .flex()
                     .justify_center()
                     .child(
                         div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(6.))
-                            .bg(theme::primary())
+                            .h(px(16.))
+                            .px(px(7.))
+                            .rounded(px(999.))
+                            .bg(theme::secondary())
                             .border_1()
                             .border_color(theme::card_bg())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(theme::mono())
                             .text_size(px(10.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::primary_fg())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::foreground())
                             .child(t(profile.summoner_level.to_string())),
                     ),
             )
@@ -773,18 +909,17 @@ fn hero(
 
     shadcn::card()
         .flex_shrink_0()
-        .px(px(16.))
-        .py(px(12.))
+        .p(px(20.))
         .flex()
         .items_center()
         .justify_between()
         .flex_wrap()
-        .gap(px(12.))
+        .gap(px(16.))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(14.))
+                .gap(px(16.))
                 .min_w(px(0.))
                 .child(avatar_widget)
                 .child(
@@ -798,33 +933,29 @@ fn hero(
                                 .flex()
                                 .items_center()
                                 .flex_wrap()
-                                .gap(px(6.))
+                                .gap(px(4.))
                                 .child(
                                     div()
-                                        .text_xl()
-                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_size(px(22.))
+                                        .font_weight(FontWeight::BOLD)
                                         .text_color(theme::foreground())
                                         .child(t(profile.riot_id.game_name.clone())),
                                 )
                                 .child(
                                     div()
-                                        .text_base()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::muted_fg())
+                                        .text_size(px(22.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(theme::subtle_fg())
                                         .child(t(format!("#{}", profile.riot_id.tag_line))),
                                 )
-                                .child(shadcn::badge(
+                                .child(div().ml(px(4.)).child(shadcn::badge(
                                     profile.riot_id.region.short_label(),
-                                    BadgeVariant::Outline,
-                                ))
-                                .child(shadcn::badge(
-                                    profile.source_label.clone(),
                                     BadgeVariant::Secondary,
-                                )),
+                                ))),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(12.))
                                 .text_color(theme::muted_fg())
                                 .child(t(format!(
                                     "Level {} · {} recent matches · {} champions",
@@ -836,17 +967,18 @@ fn hero(
                         .when(!profile.tags.is_empty(), |col| {
                             col.child(
                                 div()
+                                    .mt(px(4.))
                                     .flex()
                                     .items_center()
                                     .flex_wrap()
-                                    .gap(px(5.))
+                                    .gap(px(6.))
                                     .children(profile.tags.iter().map(|tag| {
-                                        let variant = match tag.sentiment {
-                                            TagSentiment::Positive => BadgeVariant::Positive,
-                                            TagSentiment::Warning => BadgeVariant::Warning,
-                                            TagSentiment::Neutral => BadgeVariant::Secondary,
+                                        let tone = match tag.sentiment {
+                                            TagSentiment::Positive => TagTone::Positive,
+                                            TagSentiment::Warning => TagTone::Warning,
+                                            TagSentiment::Neutral => TagTone::Neutral,
                                         };
-                                        shadcn::badge(tag.label.clone(), variant)
+                                        shadcn::tag_pill(tag.label.clone(), tone)
                                     })),
                             )
                         }),
@@ -854,61 +986,49 @@ fn hero(
         )
         .child(
             div()
+                .ml_auto()
                 .flex()
-                .flex_col()
-                .items_end()
+                .items_center()
                 .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(shadcn::button(
-                            "refresh-profile",
-                            if model.loading {
-                                "Updating..."
-                            } else {
-                                "Update"
-                            },
-                            ButtonVariant::Primary,
-                            cx.listener(move |this, _, _, cx| {
-                                this.state.update(cx, |state, cx| {
-                                    state.set_tab(AppTab::Profile, cx);
-                                    state.refresh_profile(cx);
-                                });
-                            }),
-                        ))
-                        .child(shadcn::button(
-                            "profile-to-builds",
-                            "Builds",
-                            ButtonVariant::Outline,
-                            cx.listener(move |this, _, _, cx| {
-                                this.state
-                                    .update(cx, |state, cx| state.set_tab(AppTab::Builds, cx));
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(4.))
-                        .rounded(px(10.))
-                        .bg(theme::with_alpha(p.muted, 0.55))
-                        .border_1()
-                        .border_color(theme::border())
-                        .child(shadcn::theme_switcher("profile-theme", model.theme, cx)),
-                ),
+                .child(shadcn::button_disabled(
+                    "refresh-profile",
+                    if model.loading {
+                        "Updating…"
+                    } else {
+                        "Update"
+                    },
+                    ButtonVariant::Primary,
+                    model.loading,
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |state, cx| {
+                            state.set_tab(AppTab::Profile, cx);
+                            state.refresh_profile(cx);
+                        });
+                    }),
+                ))
+                .child(shadcn::button(
+                    "profile-to-builds",
+                    "Builds",
+                    ButtonVariant::Outline,
+                    cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.set_tab(AppTab::Builds, cx));
+                    }),
+                )),
         )
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn left_sidebar(
     model: &ProfileModel,
     profile: &PlayerProfile,
+    cache: &ProfileComputedCache,
     solo: Option<&RankedEntry>,
     flex: Option<&RankedEntry>,
     other: &[&RankedEntry],
     width: f32,
+    show_all_pool: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     div()
@@ -916,72 +1036,70 @@ fn left_sidebar(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .min_h(px(0.))
-        .gap(px(10.))
+        .gap(px(12.))
         .child(solo_rank_card(model, solo))
-        .child(lp_trend_card(model, profile, solo))
+        .child(lp_trend_card(model, cache))
         .child(compact_rank_card(model, "Ranked Flex", flex))
         .children(
             other
                 .iter()
                 .map(|rank| compact_rank_card(model, rank.queue.label(), Some(*rank))),
         )
-        .child(champion_pool_card(model, &profile.champion_pool, cx))
+        .child(champion_pool_card(
+            model,
+            &profile.champion_pool,
+            show_all_pool,
+            cx,
+        ))
         .into_any_element()
 }
 
 fn solo_rank_card(model: &ProfileModel, rank: Option<&RankedEntry>) -> AnyElement {
-    let delta = rank.and_then(|rank| lp_delta(&model.history, rank.queue));
     let tier_key = rank.map(|r| r.tier.as_str()).unwrap_or("UNRANKED");
     let emblem_path = model.icons.as_ref().and_then(|icons| icons.rank(tier_key));
-    let p = theme::palette();
+    let unranked = rank.is_none();
 
     shadcn::card()
         .flex_shrink_0()
-        .p(px(14.))
+        .p(px(16.))
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(12.))
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::muted_fg())
-                        .child(t("Ranked Solo / Duo")),
-                )
-                .when_some(delta, |row, lp| {
-                    let variant = if lp > 0 {
-                        BadgeVariant::Positive
-                    } else if lp < 0 {
-                        BadgeVariant::Destructive
-                    } else {
-                        BadgeVariant::Secondary
-                    };
-                    row.child(shadcn::badge(format!("{} LP", format_signed(lp)), variant))
-                }),
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .child(t("Ranked Solo / Duo")),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.))
-                .child(framed_icon(
-                    emblem_path,
-                    56.,
-                    12.,
-                    theme::border(),
-                    theme::with_alpha(p.muted, 0.7),
+                .gap(px(14.))
+                .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::muted_fg())
-                        .child(t(tier_short(tier_key))),
-                ))
+                        .w(px(72.))
+                        .h(px(72.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(unranked, |box_el| box_el.opacity(0.40))
+                        .child(if let Some(path) = emblem_path {
+                            img(path)
+                                .size_full()
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::muted_fg())
+                                .child(t(tier_short(tier_key)))
+                                .into_any_element()
+                        }),
+                )
                 .child(match rank {
                     Some(rank) => {
                         let wr = rank.win_rate();
@@ -993,39 +1111,33 @@ fn solo_rank_card(model: &ProfileModel, rank: Option<&RankedEntry>) -> AnyElemen
                             .gap(px(3.))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_baseline()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(theme::foreground())
-                                            .child(t(tier_division_label(rank))),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(theme::primary())
-                                            .child(t(format!("{} LP", rank.lp.max(0)))),
-                                    ),
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::foreground())
+                                    .truncate()
+                                    .child(t(tier_division_label(rank))),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::mono())
+                                    .text_size(px(13.))
+                                    .text_color(theme::muted_fg())
+                                    .child(t(format!("{} LP", rank.lp.max(0)))),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .text_xs()
+                                    .gap(px(4.))
+                                    .font_family(theme::mono())
+                                    .text_size(px(12.))
                                     .child(
                                         div()
                                             .text_color(theme::muted_fg())
-                                            .child(t(format!("{}W {}L", rank.wins, rank.losses))),
+                                            .child(t(format!("{}W {}L ·", rank.wins, rank.losses))),
                                     )
                                     .child(
                                         div()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::winrate_color(wr))
                                             .child(t(format!("{} WR", format_percent(wr)))),
                                     ),
@@ -1036,43 +1148,49 @@ fn solo_rank_card(model: &ProfileModel, rank: Option<&RankedEntry>) -> AnyElemen
                         .flex()
                         .flex_col()
                         .flex_1()
-                        .gap(px(2.))
+                        .gap(px(3.))
                         .child(
                             div()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::foreground())
                                 .child(t("Unranked")),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(12.))
                                 .text_color(theme::muted_fg())
-                                .child(t("Play placements to unlock rank tracking.")),
+                                .child(t("No ranked games yet")),
                         )
                         .into_any_element(),
                 }),
         )
         .when_some(rank.filter(|r| !is_apex_tier(&r.tier)), |card, r| {
-            card.child(shadcn::progress_bar(
-                (r.lp.clamp(0, 100)) as f32,
-                theme::primary(),
-            ))
+            let pct = (r.lp.clamp(0, 100)) as f32;
+            card.child(
+                div()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded(px(999.))
+                    .overflow_hidden()
+                    .bg(theme::accent())
+                    .flex()
+                    .when(pct > 0.5, |bar| {
+                        bar.child(
+                            div()
+                                .h_full()
+                                .flex_grow(pct.max(0.01))
+                                .bg(theme::green_win()),
+                        )
+                    })
+                    .child(div().h_full().flex_grow((100.0 - pct).max(0.01))),
+            )
         })
         .into_any_element()
 }
 
-fn lp_trend_card(
-    model: &ProfileModel,
-    profile: &PlayerProfile,
-    solo: Option<&RankedEntry>,
-) -> AnyElement {
-    let series = charts::compute_rank_progression(
-        &profile.recent_matches,
-        &model.history,
-        solo,
-        QueueType::RankedSolo,
-    );
+fn lp_trend_card(model: &ProfileModel, cache: &ProfileComputedCache) -> AnyElement {
+    let series = &cache.rank_progression;
     let has_curve = series.points.len() >= 2;
     let delta_30d = series.delta_30d;
     let delta_7d = series.delta_7d;
@@ -1086,52 +1204,37 @@ fn lp_trend_card(
         })
         .collect();
 
-    let delta_pill = |label: &'static str, delta: Option<i32>| -> AnyElement {
-        let p = theme::palette();
+    let delta_cell = |label: &'static str, delta: Option<i32>| -> AnyElement {
         div()
             .flex()
-            .items_center()
-            .gap(px(4.))
+            .flex_col()
+            .items_end()
+            .gap(px(1.))
             .child(
                 div()
                     .text_size(px(10.))
-                    .text_color(theme::muted_fg())
+                    .text_color(theme::subtle_fg())
                     .child(t(label)),
             )
             .child(match delta {
                 Some(lp) => {
                     let (arrow, col) = if lp >= 0 {
-                        ("▲", theme::profile_win())
+                        ("▲", theme::green_win())
                     } else {
-                        ("▼", theme::profile_loss())
+                        ("▼", theme::destructive())
                     };
                     div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(6.))
-                        .bg(theme::with_alpha(p.muted, 0.85))
-                        .border_1()
-                        .border_color(theme::border())
-                        .flex()
-                        .items_center()
-                        .gap(px(3.))
-                        .child(div().text_size(px(8.)).text_color(col).child(t(arrow)))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::foreground())
-                                .child(t(format!("{} LP", format_signed(lp)))),
-                        )
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(col)
+                        .child(t(format!("{arrow} {} LP", format_signed(lp))))
                         .into_any_element()
                 }
                 None => div()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(6.))
-                    .bg(theme::with_alpha(p.muted, 0.6))
-                    .text_size(px(10.))
-                    .text_color(theme::muted_fg())
+                    .font_family(theme::mono())
+                    .text_size(px(12.))
+                    .text_color(theme::subtle_fg())
                     .child(t("—"))
                     .into_any_element(),
             })
@@ -1140,28 +1243,40 @@ fn lp_trend_card(
 
     shadcn::card()
         .flex_shrink_0()
-        .p(px(12.))
+        .p(px(16.))
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(12.))
         .child(
             div()
                 .flex()
-                .items_center()
+                .items_start()
                 .justify_between()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(delta_pill("30d", delta_30d))
-                .child(delta_pill("7d", delta_7d)),
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
+                        .child(t("LP History")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(delta_cell("30d", delta_30d))
+                        .child(delta_cell("7d", delta_7d)),
+                ),
         )
-        .child(charts::rank_progression_chart(series, rank_icons, 132.))
-        .when(!has_curve, |card| {
-            card.child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(theme::muted_fg())
-                    .child(t("Refresh after ranked games to plot your LP climb.")),
-            )
+        .child(if has_curve {
+            charts::rank_progression_chart(series.clone(), rank_icons, 150.)
+        } else {
+            div()
+                .text_size(px(12.))
+                .text_color(theme::muted_fg())
+                .child(t("Refresh after ranked games to plot your LP climb."))
+                .into_any_element()
         })
         .into_any_element()
 }
@@ -1169,27 +1284,37 @@ fn lp_trend_card(
 fn compact_rank_card(model: &ProfileModel, title: &str, rank: Option<&RankedEntry>) -> AnyElement {
     let tier_key = rank.map(|r| r.tier.as_str()).unwrap_or("UNRANKED");
     let emblem_path = model.icons.as_ref().and_then(|icons| icons.rank(tier_key));
-    let p = theme::palette();
+    let unranked = rank.is_none();
 
     shadcn::card()
         .flex_shrink_0()
-        .px(px(14.))
-        .py(px(10.))
+        .p(px(14.))
         .flex()
         .items_center()
-        .gap(px(10.))
-        .child(framed_icon(
-            emblem_path,
-            40.,
-            10.,
-            theme::border(),
-            theme::with_alpha(p.muted, 0.7),
+        .gap(px(12.))
+        .child(
             div()
-                .text_size(px(10.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::muted_fg())
-                .child(t(tier_short(tier_key))),
-        ))
+                .w(px(40.))
+                .h(px(40.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(unranked, |box_el| box_el.opacity(0.40))
+                .child(if let Some(path) = emblem_path {
+                    img(path)
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::muted_fg())
+                        .child(t(tier_short(tier_key)))
+                        .into_any_element()
+                }),
+        )
         .child(
             div()
                 .flex()
@@ -1199,66 +1324,80 @@ fn compact_rank_card(model: &ProfileModel, title: &str, rank: Option<&RankedEntr
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::muted_fg())
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
                         .child(t(title.to_string())),
                 )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::foreground())
-                        .truncate()
-                        .child(t(match rank {
-                            Some(rank) => rank.display_rank(),
-                            None => "Unranked".to_string(),
-                        })),
-                ),
+                .child(match rank {
+                    Some(rank) => {
+                        let wr = rank.win_rate();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::muted_fg())
+                                    .truncate()
+                                    .child(t(format!(
+                                        "{} · {} LP",
+                                        tier_division_label(rank),
+                                        rank.lp.max(0)
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .font_family(theme::mono())
+                                    .text_size(px(11.))
+                                    .child(
+                                        div()
+                                            .text_color(theme::muted_fg())
+                                            .child(t(format!("{}W {}L ·", rank.wins, rank.losses))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme::winrate_color(wr))
+                                            .child(t(format!("{} WR", format_percent(wr)))),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    None => div()
+                        .text_size(px(12.))
+                        .text_color(theme::muted_fg())
+                        .child(t("Unranked"))
+                        .into_any_element(),
+                }),
         )
-        .when_some(rank, |row, rank| {
-            let wr = rank.win_rate();
-            row.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::winrate_color(wr))
-                            .child(t(format_percent(wr))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::muted_fg())
-                            .child(t(format!("{}W {}L", rank.wins, rank.losses))),
-                    ),
-            )
-        })
         .into_any_element()
 }
 
 fn champion_pool_card(
     model: &ProfileModel,
     pool: &[ChampionPoolEntry],
+    show_all: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let p = theme::palette();
+    let total_capped = pool.len().min(24);
+    let shown_count = if show_all {
+        total_capped
+    } else {
+        total_capped.min(8)
+    };
 
     shadcn::card()
+        .flex_shrink_0()
+        .p(px(16.))
         .flex()
         .flex_col()
-        .flex_1()
-        .min_h(px(0.))
+        .gap(px(10.))
         .child(
             div()
-                .flex_shrink_0()
-                .px(px(14.))
-                .py(px(10.))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1267,26 +1406,26 @@ fn champion_pool_card(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(1.))
+                        .gap(px(2.))
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::foreground())
                                 .child(t("Champion Stats")),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(12.))
                                 .text_color(theme::muted_fg())
                                 .child(t("Click a champion to filter")),
                         ),
                 )
                 .when(model.champion_filter.is_some(), |hdr| {
-                    hdr.child(shadcn::button(
+                    hdr.child(shadcn::button_sm(
                         "clear-champ-filter",
                         "Clear",
-                        ButtonVariant::Outline,
+                        ButtonVariant::Ghost,
                         cx.listener(|this, _, _, cx| {
                             this.state
                                 .update(cx, |state, cx| state.clear_profile_champion_filter(cx));
@@ -1294,43 +1433,50 @@ fn champion_pool_card(
                     ))
                 }),
         )
-        .child(shadcn::separator())
         .child(
             div()
-                .id("champion-pool-scroll")
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .w_full()
-                        .p(px(8.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .children(pool.iter().take(24).enumerate().map(|(idx, entry)| {
-                            pool_row(
-                                idx,
-                                entry,
-                                model
-                                    .icons
-                                    .as_ref()
-                                    .and_then(|icons| {
-                                        icons.champ(entry.champion_id, &entry.champion_name)
-                                    }),
-                                model.champion_filter == Some(entry.champion_id),
-                                &p,
-                                cx,
-                            )
-                        }))
-                        .when(pool.is_empty(), |this| {
-                            this.p(px(6.)).child(shadcn::alert(
-                                "No champion stats",
-                                "Search a player with ranked or normal games to populate their pool.",
-                                false,
-                            ))
-                        }),
-                ),
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(pool.iter().take(shown_count).enumerate().map(|(idx, entry)| {
+                    pool_row(
+                        idx,
+                        entry,
+                        model
+                            .icons
+                            .as_ref()
+                            .and_then(|icons| icons.champ(entry.champion_id, &entry.champion_name)),
+                        model.champion_filter == Some(entry.champion_id),
+                        cx,
+                    )
+                }))
+                .when(pool.is_empty(), |this| {
+                    this.child(shadcn::alert(
+                        "No champion stats",
+                        "Search a player with ranked or normal games to populate their pool.",
+                        false,
+                    ))
+                })
+                .when(total_capped > 8, |col| {
+                    col.child(
+                        div().pt(px(6.)).flex().justify_center().child(
+                            shadcn::button_sm(
+                                "pool-show-all",
+                                if show_all {
+                                    "Show fewer".to_string()
+                                } else {
+                                    format!("Show all {total_capped}")
+                                },
+                                ButtonVariant::Ghost,
+                                cx.listener(|this, _, _, cx| {
+                                    this.profile_show_all_pool = !this.profile_show_all_pool;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -1340,34 +1486,27 @@ fn pool_row(
     entry: &ChampionPoolEntry,
     champ_icon: Option<PathBuf>,
     selected: bool,
-    palette: &theme::ThemePalette,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let wr = entry.win_rate();
     let kda = entry.kda();
     let champ_id = entry.champion_id;
     let initials = summoner_initials(&entry.champion_name);
+    let p = theme::palette();
 
     div()
         .id(("champ-pool-row", idx))
         .w_full()
-        .flex_shrink_0()
+        .h(px(56.))
         .px(px(8.))
-        .py(px(6.))
         .rounded(px(8.))
-        .border_1()
-        .border_color(if selected {
-            theme::with_alpha(0xFFFFFF, 0.28)
-        } else {
-            theme::with_alpha(palette.border, 0.0)
-        })
         .bg(if selected {
-            theme::with_alpha(palette.primary, 0.14)
+            theme::with_alpha(p.primary, 0.14)
         } else {
-            theme::with_alpha(palette.card, 0.0)
+            theme::with_alpha(p.card, 0.0)
         })
         .cursor(CursorStyle::PointingHand)
-        .hover(|style| style.bg(theme::accent()).border_color(theme::border()))
+        .hover(|style| style.bg(theme::accent()))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |state, cx| {
                 state.toggle_profile_champion_filter(champ_id, cx);
@@ -1375,16 +1514,16 @@ fn pool_row(
         }))
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(10.))
         .child(framed_icon(
             champ_icon,
-            32.,
-            8.,
+            36.,
+            999.,
             theme::border(),
             theme::secondary(),
             div()
                 .text_size(px(10.))
-                .font_weight(gpui::FontWeight::BOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_color(theme::muted_fg())
                 .child(t(initials)),
         ))
@@ -1397,15 +1536,27 @@ fn pool_row(
                 .gap(px(1.))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(12.))
+                        .line_height(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
                         .truncate()
                         .child(t(entry.champion_name.clone())),
                 )
                 .child(
                     div()
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
+                        .line_height(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::kda_color(kda))
+                        .child(t(format!("{}:1 KDA", format_one_decimal(kda)))),
+                )
+                .child(
+                    div()
+                        .font_family(theme::mono())
                         .text_size(px(11.))
+                        .line_height(px(13.))
                         .text_color(theme::muted_fg())
                         .truncate()
                         .child(t(format!(
@@ -1416,46 +1567,36 @@ fn pool_row(
         )
         .child(
             div()
-                .w(px(50.))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .items_end()
-                .gap(px(1.))
+                .gap(px(2.))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::kda_color(kda))
-                        .child(t(format!("{}:1", format_one_decimal(kda)))),
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::winrate_color(wr))
+                                .child(t(format!("{} WR", format_percent(wr)))),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme::muted_fg())
+                                .child(t(format!("· {}G", entry.games))),
+                        ),
                 )
                 .child(
                     div()
+                        .font_family(theme::mono())
                         .text_size(px(11.))
                         .text_color(theme::muted_fg())
                         .child(t(format!("{:.0} CS", entry.avg_cs))),
-                ),
-        )
-        .child(
-            div()
-                .w(px(44.))
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::winrate_color(wr))
-                        .child(t(format_percent(wr))),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme::muted_fg())
-                        .child(t(format!("{}g", entry.games))),
                 ),
         )
         .into_any_element()
@@ -1464,20 +1605,15 @@ fn pool_row(
 fn match_history_column(
     model: &ProfileModel,
     profile: &PlayerProfile,
+    cache: &ProfileComputedCache,
+    visible_matches: usize,
     tier: LayoutTier,
     avail_w: f32,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let matches = &profile.recent_matches;
-    let filtered: Vec<&MatchSummary> = matches
-        .iter()
-        .filter(|summary| {
-            model.queue_filter.matches(summary.queue)
-                && model
-                    .champion_filter
-                    .is_none_or(|cid| summary.champion_id == cid)
-        })
-        .collect();
+    let total_matches = profile.recent_matches.len();
+    let filtered_count = cache.filtered_indices.len();
+    let shown_count = filtered_count.min(visible_matches);
 
     let filtered_champ_name = model.champion_filter.and_then(|cid| {
         profile
@@ -1494,109 +1630,170 @@ fn match_history_column(
             })
     });
 
-    let mut tabs = shadcn::tabs_list();
-    for (idx, filter) in ProfileQueueFilter::ALL.iter().copied().enumerate() {
-        tabs = tabs.child(shadcn::tabs_trigger(
-            ("profile-queue-tab", idx),
-            filter.label(),
-            filter == model.queue_filter,
-            cx.listener(move |this, _, _, cx| {
-                this.state
-                    .update(cx, |state, cx| state.set_profile_queue_filter(filter, cx));
-            }),
-        ));
-    }
+    let queue_tabs: Vec<AnyElement> = ProfileQueueFilter::ALL
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(idx, filter)| {
+            shadcn::tab_underline(
+                ("profile-queue-tab", idx),
+                filter.label(),
+                filter == model.queue_filter,
+                cx.listener(move |this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.set_profile_queue_filter(filter, cx));
+                }),
+            )
+        })
+        .collect();
 
-    let list_inner = div()
+    let header_card = shadcn::card()
         .w_full()
-        .max_w(px(1160.))
-        .p(px(6.))
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .children(
-            filtered
-                .iter()
-                .enumerate()
-                .map(|(idx, summary)| match_card(idx, summary, model, profile, tier, avail_w, cx)),
-        )
-        .when(filtered.is_empty(), |this| {
-            this.child(shadcn::alert(
-                "No matches in this filter",
-                "Switch queue tabs, clear the champion filter, or click Update to load recent games.",
-                false,
-            ))
-        });
-
-    let mut card = shadcn::card()
-        .flex()
-        .flex_col()
-        .min_w(px(0.))
-        .when(tier != LayoutTier::Compact, |c| c.flex_1().min_h(px(0.)))
-        .when(tier == LayoutTier::Compact, |c| c.w_full().flex_shrink_0())
         .child(
             div()
-                .flex_shrink_0()
-                .px(px(16.))
-                .py(px(12.))
+                .min_h(px(52.))
+                .px(px(20.))
                 .flex()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .flex_wrap()
-                        .gap(px(10.))
+                        .gap(px(8.))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(shadcn::card_title("Match History"))
-                                .child(shadcn::card_description(format!(
-                                    "Showing {} of {} games",
-                                    filtered.len(),
-                                    matches.len()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground())
+                                .child(t("Match History")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::muted_fg())
+                                .child(t(format!(
+                                    "Showing {shown_count} of {total_matches} games"
                                 ))),
                         )
                         .when_some(filtered_champ_name, |row, cname| {
-                            row.child(shadcn::button(
-                                "active-champ-chip",
-                                format!("Champion: {cname} ×"),
-                                ButtonVariant::Secondary,
+                            row.child(
+                                div()
+                                    .id("active-champ-chip")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |state, cx| {
+                                            state.clear_profile_champion_filter(cx);
+                                        });
+                                    }))
+                                    .child(shadcn::tag_pill(
+                                        format!("Champion: {cname} ✕"),
+                                        TagTone::Neutral,
+                                    )),
+                            )
+                        }),
+                )
+                .child(shadcn::tabs_underline(queue_tabs)),
+        )
+        .when(filtered_count > 0, |card| {
+            card.child(shadcn::separator()).child(recent_summary_strip(
+                model,
+                cache,
+                tier,
+                avail_w,
+            ))
+        });
+
+    let remaining = filtered_count.saturating_sub(shown_count);
+
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(header_card)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(
+                    cache
+                        .filtered_indices
+                        .iter()
+                        .take(shown_count)
+                        .enumerate()
+                        .map(|(filtered_idx, &orig_idx)| {
+                            let summary = &profile.recent_matches[orig_idx];
+                            let roster = &cache.sorted_rosters[filtered_idx];
+                            match_card(
+                                filtered_idx,
+                                summary,
+                                roster,
+                                model,
+                                profile,
+                                tier,
+                                cx,
+                            )
+                        }),
+                )
+                .when(filtered_count == 0, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(div().flex_1().child(shadcn::alert(
+                                "No matches in this filter",
+                                "Switch queue tabs, clear the champion filter, or click Update to load recent games.",
+                                false,
+                            )))
+                            .child(shadcn::button_sm(
+                                "profile-show-all-queues",
+                                "Show all queues",
+                                ButtonVariant::Ghost,
                                 cx.listener(|this, _, _, cx| {
                                     this.state.update(cx, |state, cx| {
+                                        state.set_profile_queue_filter(
+                                            ProfileQueueFilter::All,
+                                            cx,
+                                        );
                                         state.clear_profile_champion_filter(cx);
                                     });
                                 }),
-                            ))
-                        }),
-                )
-                .child(tabs),
+                            )),
+                    )
+                })
+                .when(remaining > 0, |col| {
+                    col.child(
+                        div()
+                            .pt(px(4.))
+                            .pb(px(8.))
+                            .flex()
+                            .justify_center()
+                            .child(shadcn::button(
+                                "profile-show-more",
+                                "Show 20 more",
+                                ButtonVariant::Secondary,
+                                cx.listener(|this, _, _, cx| {
+                                    this.profile_visible_matches =
+                                        this.profile_visible_matches.saturating_add(20);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                }),
         )
-        .when(!filtered.is_empty(), |card| {
-            card.child(shadcn::separator())
-                .child(recent_summary_strip(model, &filtered, tier, avail_w))
-        })
-        .child(shadcn::separator());
-
-    if tier == LayoutTier::Compact {
-        card = card.child(list_inner);
-    } else {
-        card = card.child(
-            div()
-                .id("match-history")
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .child(list_inner),
-        );
-    }
-
-    card.into_any_element()
+        .into_any_element()
 }
 
 struct RecentChampAggregate {
@@ -1617,14 +1814,9 @@ impl RecentChampAggregate {
             100.0 * self.wins as f32 / self.games as f32
         }
     }
-
-    fn kda(&self) -> f32 {
-        compute_kda_ratio(self.kills as f32, self.deaths as f32, self.assists as f32)
-    }
 }
 
 struct RecentSummary {
-    games: u32,
     wins: u32,
     losses: u32,
     win_rate: f32,
@@ -1632,7 +1824,6 @@ struct RecentSummary {
     avg_d: f32,
     avg_a: f32,
     avg_kda: f32,
-    avg_kp: f32,
     avg_cs_per_min: f32,
     top_champs: Vec<RecentChampAggregate>,
 }
@@ -1643,7 +1834,6 @@ fn summarize_recent(matches: &[&MatchSummary]) -> RecentSummary {
     let mut kills = 0u32;
     let mut deaths = 0u32;
     let mut assists = 0u32;
-    let mut kp_sum = 0.0f32;
     let mut cs_m_sum = 0.0f32;
     let mut by_champ: FxHashMap<u32, RecentChampAggregate> = FxHashMap::default();
 
@@ -1653,7 +1843,6 @@ fn summarize_recent(matches: &[&MatchSummary]) -> RecentSummary {
         kills += m.kills;
         deaths += m.deaths;
         assists += m.assists;
-        kp_sum += m.kill_participation;
         cs_m_sum += m.cs_per_min();
         let entry = by_champ
             .entry(m.champion_id)
@@ -1691,7 +1880,6 @@ fn summarize_recent(matches: &[&MatchSummary]) -> RecentSummary {
     top_champs.truncate(3);
 
     RecentSummary {
-        games,
         wins,
         losses,
         win_rate,
@@ -1699,7 +1887,6 @@ fn summarize_recent(matches: &[&MatchSummary]) -> RecentSummary {
         avg_d: deaths as f32 / div_g,
         avg_a: assists as f32 / div_g,
         avg_kda: compute_kda_ratio(kills as f32, deaths as f32, assists as f32),
-        avg_kp: kp_sum / div_g,
         avg_cs_per_min: cs_m_sum / div_g,
         top_champs,
     }
@@ -1707,276 +1894,240 @@ fn summarize_recent(matches: &[&MatchSummary]) -> RecentSummary {
 
 fn recent_summary_strip(
     model: &ProfileModel,
-    matches: &[&MatchSummary],
+    cache: &ProfileComputedCache,
     tier: LayoutTier,
     avail_w: f32,
 ) -> AnyElement {
-    let stats = summarize_recent(matches);
+    let stats = &cache.recent_summary;
     let p = theme::palette();
 
     let show_sparkline = tier == LayoutTier::Wide || avail_w >= 620.0;
-    let max_champs = if avail_w >= 760.0 {
-        3
-    } else if avail_w >= 540.0 {
-        2
-    } else {
-        1
+    let max_champs = match tier {
+        LayoutTier::Wide => 3,
+        LayoutTier::Medium => 2,
+        LayoutTier::Compact => 1,
     };
 
-    let kda_pts = charts::compute_kda_trend_points(matches);
-    let sparkline_block = div()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::muted_fg())
-                        .child(t("KDA Trend")),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::kda_color(stats.avg_kda))
-                        .child(t(format!("{:.2}", stats.avg_kda))),
-                ),
-        )
-        .child(charts::trend_sparkline_chart(
-            kda_pts,
-            Some(3.0),
-            theme::primary(),
-            theme::with_alpha(p.primary, 0.16),
-            152.,
-            40.,
-        ));
+    let strip_divider = || {
+        div()
+            .w(px(1.))
+            .h(px(56.))
+            .bg(theme::border_subtle())
+            .flex_shrink_0()
+    };
 
     div()
         .w_full()
-        .flex_shrink_0()
-        .px(px(16.))
-        .py(px(10.))
-        .bg(theme::with_alpha(p.muted, 0.45))
+        .min_h(px(112.))
         .flex()
         .items_center()
-        .justify_between()
         .flex_wrap()
-        .gap(px(14.))
+        // Col A: Donut + WR
         .child(
             div()
+                .w(px(240.))
+                .px(px(20.))
+                .py(px(16.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .child(charts::winrate_donut_chart(stats.wins, stats.losses, 56.))
+                .gap(px(14.))
+                .child(charts::winrate_donut_chart(stats.wins, stats.losses, 72.))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(px(3.))
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
+                                .font_family(theme::mono())
+                                .text_size(px(22.))
+                                .line_height(px(24.))
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(theme::winrate_color(stats.win_rate))
-                                .child(t(format!("{} WR", format_percent(stats.win_rate)))),
+                                .child(t(format_percent(stats.win_rate))),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(12.))
                                 .text_color(theme::muted_fg())
-                                .child(t(format!("Last {} games", stats.games))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme::muted_fg())
-                                .child(t(format!("{}W {}L", stats.wins, stats.losses))),
+                                .child(t(format!(
+                                    "{} WR · {}W {}L",
+                                    format_percent(stats.win_rate),
+                                    stats.wins,
+                                    stats.losses
+                                ))),
                         ),
                 ),
         )
-        .child(div().w(px(1.)).h(px(36.)).bg(theme::border()))
+        .child(strip_divider())
+        // Col B: KDA
         .child(
             div()
-                .flex_shrink_0()
+                .flex_1()
+                .min_w(px(136.))
+                .px(px(12.))
+                .py(px(12.))
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .items_center()
+                .justify_center()
+                .gap(px(3.))
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .font_family(theme::mono())
+                        .text_size(px(22.))
+                        .line_height(px(24.))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme::kda_color(stats.avg_kda))
                         .child(t(format!("{:.2} KDA", stats.avg_kda))),
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_baseline()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(
-                            div()
-                                .text_color(theme::foreground())
-                                .child(t(format!("{:.1} / ", stats.avg_k))),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme::red_chaos())
-                                .child(t(format!("{:.1}", stats.avg_d))),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme::foreground())
-                                .child(t(format!(" / {:.1}", stats.avg_a))),
-                        ),
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
+                        .text_color(theme::muted_fg())
+                        .child(t(format!(
+                            "{:.1} / {:.1} / {:.1}",
+                            stats.avg_k, stats.avg_d, stats.avg_a
+                        ))),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
                         .text_color(theme::muted_fg())
                         .child(t(format!(
-                            "KP {} · {} CS/m",
-                            format_percent(stats.avg_kp),
+                            "{} CS/m",
                             format_one_decimal(stats.avg_cs_per_min)
                         ))),
                 ),
         )
+        // Col C: KDA Trend
         .when(show_sparkline, |row| {
-            row.child(div().w(px(1.)).h(px(36.)).bg(theme::border()))
-                .child(sparkline_block)
-        })
-        .when(!stats.top_champs.is_empty(), |row| {
-            row.child(div().w(px(1.)).h(px(36.)).bg(theme::border()))
-                .child(div().flex().items_center().gap(px(12.)).children(
-                    stats.top_champs.into_iter().take(max_champs).map(|agg| {
-                        let wr = agg.win_rate();
-                        let kda = agg.kda();
-                        let losses = agg.games.saturating_sub(agg.wins);
-                        let icon = model
-                            .icons
-                            .as_ref()
-                            .and_then(|icons| icons.champ(agg.champion_id, &agg.champion_name));
-                        let initials = summoner_initials(&agg.champion_name);
+            row.child(strip_divider()).child(
+                div()
+                    .flex_grow(1.4)
+                    .min_w(px(176.))
+                    .px(px(12.))
+                    .py(px(12.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .child(
                         div()
-                            .flex_shrink_0()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::foreground())
+                            .child(t("KDA Trend")),
+                    )
+                    .child(charts::trend_sparkline_chart(
+                        cache.kda_trend_points.clone(),
+                        Some(3.0),
+                        theme::muted_fg(),
+                        theme::with_alpha(p.muted_foreground, 0.12),
+                        160.,
+                        44.,
+                    )),
+            )
+        })
+        // Col D: Top Champions
+        .when(!stats.top_champs.is_empty(), |row| {
+            row.child(strip_divider()).child(
+                div()
+                    .flex_1()
+                    .min_w(px(136.))
+                    .px(px(12.))
+                    .py(px(12.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::foreground())
+                            .child(t("Top Champions")),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .items_center()
-                            .gap(px(7.))
-                            .child(framed_icon(
-                                icon,
-                                34.,
-                                8.,
-                                theme::border(),
-                                theme::secondary(),
+                            .justify_center()
+                            .gap(px(10.))
+                            .children(stats.top_champs.iter().take(max_champs).map(|agg| {
+                                let wr = agg.win_rate();
+                                let icon = model.icons.as_ref().and_then(|icons| {
+                                    icons.champ(agg.champion_id, &agg.champion_name)
+                                });
+                                let initials = summoner_initials(&agg.champion_name);
                                 div()
-                                    .text_size(px(10.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::muted_fg())
-                                    .child(t(initials)),
-                            ))
-                            .child(
-                                div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(1.))
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(framed_icon(
+                                        icon,
+                                        32.,
+                                        999.,
+                                        theme::border(),
+                                        theme::secondary(),
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::muted_fg())
+                                            .child(t(initials)),
+                                    ))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_baseline()
-                                            .gap(px(3.))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(theme::winrate_color(wr))
-                                                    .child(t(format_percent(wr))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme::muted_fg())
-                                                    .child(t(format!("({}W {losses}L)", agg.wins))),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
+                                            .font_family(theme::mono())
                                             .text_size(px(11.))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme::kda_color(kda))
-                                            .child(t(format!("{kda:.2} KDA"))),
-                                    ),
-                            )
-                    }),
-                ))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::winrate_color(wr))
+                                            .child(t(format_percent(wr))),
+                                    )
+                            })),
+                    ),
+            )
         })
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_card(
     match_idx: usize,
     summary: &MatchSummary,
+    sorted_roster: &(Vec<usize>, Vec<usize>),
     model: &ProfileModel,
     profile: &PlayerProfile,
     tier: LayoutTier,
-    avail_w: f32,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let p = theme::palette();
     let ratio = compute_kda_ratio(
         summary.kills as f32,
         summary.deaths as f32,
         summary.assists as f32,
     );
-    let (stripe, stripe_hex, outcome, tint, border_col) = if summary.is_remake {
-        (
-            theme::amber_warn(),
-            p.warning,
-            "REMAKE",
-            theme::with_alpha(p.warning, 0.08),
-            theme::with_alpha(p.warning, 0.35),
-        )
+    let outcome_color = theme::outcome_ink(summary.win, summary.is_remake);
+    let (outcome, tint, tint_hover) = if summary.is_remake {
+        ("REMAKE", theme::remake_tint(), theme::remake_tint_hover())
     } else if summary.win {
-        let win_hex = theme::profile_win_hex();
-        (
-            theme::profile_win(),
-            win_hex,
-            "WIN",
-            theme::with_alpha(win_hex, 0.08),
-            theme::with_alpha(win_hex, 0.35),
-        )
+        ("WIN", theme::win_tint(), theme::win_tint_hover())
     } else {
-        let loss_hex = theme::profile_loss_hex();
-        (
-            theme::profile_loss(),
-            loss_hex,
-            "LOSS",
-            theme::with_alpha(loss_hex, 0.08),
-            theme::with_alpha(loss_hex, 0.35),
-        )
+        ("LOSS", theme::loss_tint(), theme::loss_tint_hover())
     };
 
     let expanded = model.expanded_match_id.as_deref() == Some(summary.match_id.as_str());
     let match_id_for_toggle = summary.match_id.clone();
 
-    let single_row_roster = match tier {
-        LayoutTier::Wide => true,
-        LayoutTier::Medium => avail_w >= 650.0,
-        LayoutTier::Compact => false,
-    };
-    let (meta_w, champ_zone_w, champ_sz, sub_sz, kda_w, items_w, item_sz, roster_w) = match tier {
-        LayoutTier::Wide => (86.0, 92.0, 44.0, 20.0, 96.0, 102.0, 23.0, 218.0),
-        LayoutTier::Medium => (78.0, 86.0, 40.0, 18.0, 88.0, 94.0, 21.0, 188.0),
-        LayoutTier::Compact => (78.0, 86.0, 40.0, 18.0, 88.0, 94.0, 21.0, 188.0),
-    };
+    let compact = tier == LayoutTier::Compact;
+    let items_w = if tier == LayoutTier::Wide { 136.0 } else { 128.0 };
+    let roster_w = if tier == LayoutTier::Wide { 218.0 } else { 188.0 };
 
     let champ_icon = model
         .icons
@@ -1995,23 +2146,19 @@ fn match_card(
         };
         Some(
             div()
-                .my(px(2.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_sm()
-                .font_weight(gpui::FontWeight::BOLD)
+                .font_family(theme::mono())
+                .text_size(px(11.))
+                .font_weight(FontWeight::BOLD)
                 .text_color(col)
-                .child(div().text_size(px(10.)).child(t(arrow)))
-                .child(t(format!("{} LP", lp.abs())))
+                .child(t(format!("{arrow} {} LP", format_signed(lp))))
                 .into_any_element(),
         )
     } else if is_ranked_queue && !summary.is_remake {
         Some(
             div()
-                .my(px(2.))
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_family(theme::mono())
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::muted_fg())
                 .child(t("? LP"))
                 .into_any_element(),
@@ -2020,16 +2167,17 @@ fn match_card(
         None
     };
 
+    // Zone 1: Meta (w112)
     let zone_meta = div()
-        .w(px(meta_w))
+        .w(px(112.))
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(1.))
+        .gap(px(2.))
         .child(
             div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::foreground())
                 .truncate()
                 .child(t(summary.queue.label())),
@@ -2037,46 +2185,48 @@ fn match_card(
         .when(!rel_time.is_empty(), |col| {
             col.child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(px(11.))
                     .text_color(theme::muted_fg())
                     .child(t(rel_time)),
             )
         })
-        .when_some(lp_line, |col, lp_el| col.child(lp_el))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(5.))
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(stripe)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(outcome_color)
                         .child(t(outcome)),
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
                         .text_color(theme::muted_fg())
                         .child(t(format_duration(summary.duration_secs))),
                 ),
-        );
+        )
+        .when_some(lp_line, |col, lp_el| col.child(lp_el));
 
+    // Zone 2: Champion (w132) — 52x52 round + 16x16 level badge + 2x2 grid of 22x22 runes/spells
     let champ_avatar = div()
         .relative()
-        .w(px(champ_sz))
-        .h(px(champ_sz))
+        .w(px(52.))
+        .h(px(52.))
         .flex_shrink_0()
         .child(framed_icon(
             champ_icon,
-            champ_sz,
-            10.,
+            52.,
+            999.,
             theme::border(),
             theme::secondary(),
             div()
                 .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_color(theme::muted_fg())
                 .child(t(summoner_initials(&summary.champion_name))),
         ))
@@ -2085,44 +2235,23 @@ fn match_card(
                 div()
                     .absolute()
                     .bottom(px(-2.))
-                    .left(px(-2.))
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(6.))
-                    .bg(theme::card_bg())
+                    .right(px(-2.))
+                    .w(px(16.))
+                    .h(px(16.))
+                    .rounded(px(999.))
+                    .bg(theme::secondary())
                     .border_1()
-                    .border_color(theme::border())
-                    .text_size(px(10.))
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .border_color(theme::card_bg())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(theme::mono())
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::foreground())
                     .child(t(summary.level.to_string())),
             )
         });
-
-    let spells_col =
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(3.))
-            .children(summary.summoner_spells.into_iter().map(|spell_id| {
-                let icon = model.icons.as_ref().and_then(|icons| icons.spell(spell_id));
-                framed_icon(
-                    icon,
-                    sub_sz,
-                    5.,
-                    theme::border(),
-                    theme::secondary(),
-                    div()
-                        .text_size(px(9.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::muted_fg())
-                        .child(t(if spell_id > 0 {
-                            summoner_spell_short(spell_id)
-                        } else {
-                            "-"
-                        })),
-                )
-            }));
 
     let keystone_fallback = if summary.keystone_id > 0 {
         rune_short(summary.keystone_id)
@@ -2134,141 +2263,155 @@ fn match_card(
     } else {
         "S".to_string()
     };
-    let runes_col = div()
-        .flex()
-        .flex_col()
-        .gap(px(3.))
-        .child(framed_icon(
-            model
-                .icons
-                .as_ref()
-                .and_then(|icons| icons.rune(summary.keystone_id)),
-            sub_sz,
-            999.,
-            theme::border(),
-            theme::muted_bg(),
-            div()
-                .text_size(px(9.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::muted_fg())
-                .child(t(keystone_fallback)),
-        ))
-        .child(framed_icon(
-            model
-                .icons
-                .as_ref()
-                .and_then(|icons| icons.rune(summary.sub_style_id)),
-            sub_sz,
-            999.,
-            theme::border(),
-            theme::muted_bg(),
-            div()
-                .text_size(px(9.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::muted_fg())
-                .child(t(sub_fallback)),
-        ));
 
-    let zone_champ = div()
-        .w(px(champ_zone_w))
-        .flex_shrink_0()
+    let rune_spell_grid = div()
         .flex()
         .flex_col()
-        .items_start()
         .gap(px(3.))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .child(champ_avatar)
-                .child(spells_col)
-                .child(runes_col),
+                .gap(px(3.))
+                .child(framed_icon(
+                    model
+                        .icons
+                        .as_ref()
+                        .and_then(|icons| icons.rune(summary.keystone_id)),
+                    22.,
+                    6.,
+                    theme::border(),
+                    theme::muted_bg(),
+                    div()
+                        .text_size(px(8.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::muted_fg())
+                        .child(t(keystone_fallback)),
+                ))
+                .child(framed_icon(
+                    model
+                        .icons
+                        .as_ref()
+                        .and_then(|icons| icons.rune(summary.sub_style_id)),
+                    22.,
+                    6.,
+                    theme::border(),
+                    theme::muted_bg(),
+                    div()
+                        .text_size(px(8.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::muted_fg())
+                        .child(t(sub_fallback)),
+                )),
         )
-        .when_some(multikill, |col, label| {
-            col.child(
-                div()
-                    .px(px(6.))
-                    .py(px(1.))
-                    .rounded(px(6.))
-                    .bg(theme::with_alpha(p.warning, 0.18))
-                    .border_1()
-                    .border_color(theme::with_alpha(p.warning, 0.45))
-                    .text_size(px(9.))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::amber_warn())
-                    .child(t(label)),
-            )
-        });
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .children(summary.summoner_spells.into_iter().map(|spell_id| {
+                    let icon = model.icons.as_ref().and_then(|icons| icons.spell(spell_id));
+                    framed_icon(
+                        icon,
+                        22.,
+                        6.,
+                        theme::border(),
+                        theme::secondary(),
+                        div()
+                            .text_size(px(8.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::muted_fg())
+                            .child(t(if spell_id > 0 {
+                                summoner_spell_short(spell_id)
+                            } else {
+                                "-"
+                            })),
+                    )
+                })),
+        );
 
+    let zone_champ = div()
+        .w(px(132.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(champ_avatar)
+        .child(rune_spell_grid);
+
+    // Zone 3: KDA (w156)
     let secondary_stat = if summary.queue.is_aram() && summary.vision_score == 0 {
         format!("{} KP", format_percent(summary.kill_participation))
     } else {
-        format!("{} vision", summary.vision_score)
+        format!("{} Vision", summary.vision_score)
     };
 
     let zone_kda = div()
-        .w(px(kda_w))
+        .w(px(156.))
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(1.))
+        .gap(px(2.))
         .child(
             div()
                 .flex()
                 .items_baseline()
-                .text_sm()
-                .font_weight(gpui::FontWeight::BOLD)
+                .gap(px(4.))
+                .font_family(theme::mono())
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(
                     div()
                         .text_color(theme::foreground())
-                        .child(t(format!("{} / ", summary.kills))),
+                        .child(t(format!(
+                            "{} / {} / {}",
+                            summary.kills, summary.deaths, summary.assists
+                        ))),
                 )
+                .child(div().text_color(theme::subtle_fg()).child(t("·")))
                 .child(
                     div()
-                        .text_color(theme::red_chaos())
-                        .child(t(summary.deaths.to_string())),
-                )
-                .child(
-                    div()
-                        .text_color(theme::foreground())
-                        .child(t(format!(" / {}", summary.assists))),
+                        .text_color(theme::kda_color(ratio))
+                        .child(t(format!(
+                            "{} KDA",
+                            format_kda(summary.kills, summary.deaths, summary.assists)
+                        ))),
                 ),
         )
         .child(
             div()
-                .text_size(px(11.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::kda_color(ratio))
-                .child(t(format!(
-                    "{} KDA",
-                    format_kda(summary.kills, summary.deaths, summary.assists)
-                ))),
-        )
-        .child(
-            div()
-                .text_size(px(10.))
+                .font_family(theme::mono())
+                .text_size(px(12.))
                 .text_color(theme::muted_fg())
                 .child(t(format!(
-                    "{} CS ({})",
+                    "{} CS ({}/m)",
                     summary.cs + summary.jungle_cs,
                     format_one_decimal(summary.cs_per_min())
                 ))),
         )
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(12.))
                 .text_color(theme::muted_fg())
                 .child(t(secondary_stat)),
-        );
+        )
+        .when_some(multikill, |col, label| {
+            col.child(
+                div()
+                    .mt(px(1.))
+                    .flex()
+                    .child(shadcn::tag_pill(format!("{label} Kill"), TagTone::Gold)),
+            )
+        });
 
+    // Zone 4: Items — 4x2 grid of 24x24 radius-5 gap 3 (row 1: 0..4 + trinket; row 2: 4..6 + 2 empty)
     let item_slot = |slot_idx: usize| -> AnyElement {
         let item_id = summary.items.get(slot_idx).copied().unwrap_or(0);
         if item_id > 0 {
             framed_icon(
                 model.icons.as_ref().and_then(|icons| icons.item(item_id)),
-                item_sz,
-                6.,
+                24.,
+                5.,
                 theme::border(),
                 theme::secondary(),
                 div()
@@ -2278,12 +2421,10 @@ fn match_card(
             )
         } else {
             div()
-                .w(px(item_sz))
-                .h(px(item_sz))
-                .rounded(px(6.))
-                .bg(theme::with_alpha(p.muted, 0.72))
-                .border_1()
-                .border_color(theme::with_alpha(p.border, 0.65))
+                .w(px(24.))
+                .h(px(24.))
+                .rounded(px(5.))
+                .bg(theme::muted_bg())
                 .flex_shrink_0()
                 .into_any_element()
         }
@@ -2295,9 +2436,9 @@ fn match_card(
                 .icons
                 .as_ref()
                 .and_then(|icons| icons.item(summary.trinket_id)),
-            item_sz,
-            999.,
-            theme::with_alpha(p.primary, 0.6),
+            24.,
+            5.,
+            theme::border(),
             theme::secondary(),
             div()
                 .text_size(px(8.))
@@ -2306,26 +2447,23 @@ fn match_card(
         )
     } else {
         div()
-            .w(px(item_sz))
-            .h(px(item_sz))
-            .rounded(px(999.))
-            .bg(theme::with_alpha(p.muted, 0.55))
-            .border_1()
-            .border_color(theme::with_alpha(p.border, 0.6))
+            .w(px(24.))
+            .h(px(24.))
+            .rounded(px(5.))
+            .bg(theme::muted_bg())
             .flex_shrink_0()
             .into_any_element()
     };
 
-    let empty_grid_corner = div()
-        .w(px(item_sz))
-        .h(px(item_sz))
-        .rounded(px(6.))
-        .bg(theme::with_alpha(p.muted, 0.4))
-        .border_1()
-        .border_color(theme::with_alpha(p.border, 0.45))
-        .flex_shrink_0();
+    let empty_slot = || {
+        div()
+            .w(px(24.))
+            .h(px(24.))
+            .rounded(px(5.))
+            .bg(theme::muted_bg())
+            .flex_shrink_0()
+    };
 
-    // U.GG 4x2 item grid: items 0..2 + trinket on top row, items 3..5 + corner slot on bottom row.
     let zone_items = div()
         .w(px(items_w))
         .flex_shrink_0()
@@ -2340,107 +2478,130 @@ fn match_card(
                 .child(item_slot(0))
                 .child(item_slot(1))
                 .child(item_slot(2))
-                .child(trinket_slot),
+                .child(item_slot(3))
+                .child(div().ml(px(3.)).child(trinket_slot)),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(3.))
-                .child(item_slot(3))
                 .child(item_slot(4))
                 .child(item_slot(5))
-                .child(empty_grid_corner),
+                .child(empty_slot())
+                .child(empty_slot()),
         );
 
-    let zone_participants = participants_grid(
-        match_idx,
-        summary,
-        model,
-        profile,
-        if single_row_roster {
-            Some(roster_w)
-        } else {
-            None
-        },
-        cx,
-    );
-
-    let mut content_col = div()
-        .flex_1()
-        .min_w(px(0.))
-        .px(px(9.))
-        .py(px(5.))
-        .flex()
-        .flex_col()
-        .gap(px(4.));
-
-    let mut top_zones = div()
-        .w_full()
+    // Zone 5: Score ring (w44)
+    let ring_col = if summary.is_remake {
+        theme::muted_fg()
+    } else {
+        outcome_color
+    };
+    let zone_ring = div()
+        .w(px(44.))
+        .flex_shrink_0()
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(6.))
-        .child(zone_meta)
-        .child(zone_champ)
-        .child(zone_kda)
-        .child(zone_items)
-        .when_some(summary.carry_score, |row, score| {
-            row.child(charts::score_ring_badge(score, summary.win))
+        .justify_center()
+        .when_some(summary.carry_score, |wrap, score| {
+            wrap.child(charts::score_ring(score, 40., ring_col))
         });
 
-    if single_row_roster {
-        top_zones = top_zones.child(zone_participants);
-        content_col = content_col.child(top_zones);
-    } else {
-        content_col = content_col.child(top_zones).child(zone_participants);
-    }
-
-    let top_row = div()
-        .id(("match-card", match_idx))
-        .w_full()
-        .min_h(px(74.))
+    let chevron = div()
+        .ml_auto()
+        .flex_shrink_0()
         .flex()
-        .items_stretch()
+        .items_center()
+        .justify_center()
+        .child(glyph(
+            if expanded {
+                Glyph::ChevronUp
+            } else {
+                Glyph::ChevronDown
+            },
+            14.,
+            theme::muted_fg(),
+        ));
+
+    let base_row = div()
+        .id(("match-card", match_idx))
+        .relative()
+        .w_full()
+        .rounded(px(10.))
+        .overflow_hidden()
+        .bg(tint)
         .cursor(CursorStyle::PointingHand)
-        .hover(|style| style.bg(theme::with_alpha(p.accent, 0.32)))
+        .hover(move |style| style.bg(tint_hover))
         .on_click(cx.listener(move |this, _, _, cx| {
             let id = match_id_for_toggle.clone();
             this.state
                 .update(cx, |state, cx| state.toggle_expanded_match(id, cx));
         }))
-        .child(div().w(px(4.)).bg(stripe).flex_shrink_0())
-        .child(content_col)
         .child(
             div()
-                .w(px(22.))
-                .flex_shrink_0()
-                .bg(theme::with_alpha(stripe_hex, 0.18))
-                .border_l_1()
-                .border_color(border_col)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.))
-                .text_color(stripe)
-                .child(t(if expanded { "▲" } else { "▼" })),
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(3.))
+                .bg(outcome_color),
         );
+    let row = if !compact {
+        base_row
+            .h(px(96.))
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(zone_meta)
+            .child(zone_champ)
+            .child(zone_kda)
+            .child(zone_items)
+            .child(zone_ring)
+            .child(participants_grid(
+                match_idx,
+                summary,
+                sorted_roster,
+                model,
+                profile,
+                roster_w,
+                cx,
+            ))
+            .child(chevron)
+    } else {
+        base_row
+            .min_h(px(96.))
+            .px(px(16.))
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(zone_meta)
+                    .child(zone_champ)
+                    .child(zone_kda)
+                    .child(zone_ring)
+                    .child(chevron),
+            )
+            .child(zone_items)
+    };
 
     div()
         .w_full()
         .flex_shrink_0()
-        .rounded(px(10.))
-        .bg(tint)
-        .border_1()
-        .border_color(border_col)
-        .overflow_hidden()
         .flex()
         .flex_col()
-        .child(top_row)
-        .when(expanded, |card| {
-            card.child(shadcn::separator()).child(expanded_match_panel(
+        .child(row)
+        .when(expanded, |col| {
+            col.child(div().mt(px(4.)).child(expanded_match_panel(
                 match_idx, summary, model, profile, tier, cx,
-            ))
+            )))
         })
         .into_any_element()
 }
@@ -2448,62 +2609,43 @@ fn match_card(
 fn participants_grid(
     match_idx: usize,
     summary: &MatchSummary,
+    sorted_roster: &(Vec<usize>, Vec<usize>),
     model: &ProfileModel,
     profile: &PlayerProfile,
-    fixed_width: Option<f32>,
+    width: f32,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     if summary.participants.is_empty() {
         return div()
-            .when_some(fixed_width, |d, w| d.w(px(w)).flex_shrink_0())
-            .when(fixed_width.is_none(), |d| d.w_full())
+            .w(px(width))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
             .text_size(px(11.))
-            .text_color(theme::muted_fg())
+            .text_color(theme::subtle_fg())
             .child(t("Roster unavailable"))
             .into_any_element();
     }
 
-    let mut team_blue: Vec<&MatchParticipant> = summary
-        .participants
-        .iter()
-        .filter(|part| part.team_id == 100)
-        .collect();
-    let mut team_red: Vec<&MatchParticipant> = summary
-        .participants
-        .iter()
-        .filter(|part| part.team_id == 200)
-        .collect();
-
-    if team_blue.is_empty() && team_red.is_empty() {
-        let mid = summary.participants.len().div_ceil(2);
-        for (i, part) in summary.participants.iter().enumerate() {
-            if i < mid {
-                team_blue.push(part);
-            } else {
-                team_red.push(part);
-            }
-        }
-    }
-
-    team_blue.sort_by_key(|part| role_sort_key(part.role));
-    team_red.sort_by_key(|part| role_sort_key(part.role));
-
     let mut row_counter = 0usize;
-    let mut render_team = |team: Vec<&MatchParticipant>, counter: &mut usize| -> AnyElement {
-        let mut rows = Vec::with_capacity(team.len());
-        for part in team {
-            let slot_idx = *counter;
-            *counter += 1;
-            rows.push(participant_chip(
-                match_idx * 16 + slot_idx,
-                part,
-                model
-                    .icons
-                    .as_ref()
-                    .and_then(|icons| icons.champ(part.champion_id, &part.champion_name)),
-                profile,
-                cx,
-            ));
+    let mut render_team = |indices: &[usize], counter: &mut usize| -> AnyElement {
+        let mut rows = Vec::with_capacity(indices.len());
+        for &part_idx in indices.iter().take(5) {
+            if let Some(part) = summary.participants.get(part_idx) {
+                let slot_idx = *counter;
+                *counter += 1;
+                rows.push(participant_chip(
+                    match_idx * 16 + slot_idx,
+                    part,
+                    model
+                        .icons
+                        .as_ref()
+                        .and_then(|icons| icons.champ(part.champion_id, &part.champion_name)),
+                    profile,
+                    cx,
+                ));
+            }
         }
         div()
             .flex_1()
@@ -2515,12 +2657,12 @@ fn participants_grid(
             .into_any_element()
     };
 
-    let blue_col = render_team(team_blue, &mut row_counter);
-    let red_col = render_team(team_red, &mut row_counter);
+    let blue_col = render_team(&sorted_roster.0, &mut row_counter);
+    let red_col = render_team(&sorted_roster.1, &mut row_counter);
 
     div()
-        .when_some(fixed_width, |d, w| d.w(px(w)).flex_shrink_0())
-        .when(fixed_width.is_none(), |d| d.w_full())
+        .w(px(width))
+        .flex_shrink_0()
         .flex()
         .items_start()
         .gap(px(6.))
@@ -2554,17 +2696,13 @@ fn participant_chip(
 
     let icon_box = framed_icon(
         champ_icon,
-        15.,
-        if is_self { 999. } else { 3. },
-        if is_self {
-            theme::primary()
-        } else {
-            theme::border()
-        },
+        14.,
+        999.,
+        theme::border(),
         theme::secondary(),
         div()
             .text_size(px(7.))
-            .font_weight(gpui::FontWeight::BOLD)
+            .font_weight(FontWeight::BOLD)
             .text_color(theme::muted_fg())
             .child(t(initials)),
     );
@@ -2573,11 +2711,11 @@ fn participant_chip(
         .flex_1()
         .min_w(px(0.))
         .truncate()
-        .text_size(px(10.))
+        .text_size(px(11.))
         .font_weight(if is_self {
-            gpui::FontWeight::BOLD
+            FontWeight::SEMIBOLD
         } else {
-            gpui::FontWeight::NORMAL
+            FontWeight::NORMAL
         })
         .text_color(if is_self {
             theme::foreground()
@@ -2623,11 +2761,9 @@ fn expanded_match_panel(
     tier: LayoutTier,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let p = theme::palette();
-
-    let mut tabs = shadcn::tabs_list();
+    let mut tabs = shadcn::segmented(true);
     for (idx, tab) in ExpandedMatchTab::ALL.iter().copied().enumerate() {
-        tabs = tabs.child(shadcn::tabs_trigger(
+        tabs = tabs.child(shadcn::segment(
             ("match-detail-tab", match_idx * 4 + idx),
             tab.label(),
             tab == model.expanded_match_tab,
@@ -2642,13 +2778,10 @@ fn expanded_match_panel(
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(shadcn::alert(
-                "Loading full match breakdown...",
-                "Fetching 10-player scoreboard, damage, gold, carry scores, and team objectives...",
-                false,
-            ))
-            .child(expanded_quick_stats(summary, model))
+            .gap(px(6.))
+            .children((0..6usize).map(|i| {
+                shadcn::skeleton(("match-detail-skel", i), 640., 32., 6.)
+            }))
             .into_any_element()
     } else if let Some(detail) = model.expanded_match_detail.as_ref() {
         match model.expanded_match_tab {
@@ -2659,24 +2792,48 @@ fn expanded_match_panel(
             ExpandedMatchTab::Graphs => expanded_graphs_tab(summary, detail, model),
         }
     } else {
+        let retry_id = summary.match_id.clone();
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .when_some(model.match_detail_error.clone(), |col, err| {
-                col.child(shadcn::alert("Detailed scoreboard unavailable", err, true))
+                col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(shadcn::alert("Detailed scoreboard unavailable", err, true)),
+                        )
+                        .child(shadcn::button_sm(
+                            ("retry-match-detail", match_idx),
+                            "Retry",
+                            ButtonVariant::Ghost,
+                            cx.listener(move |this, _, _, cx| {
+                                let id = retry_id.clone();
+                                this.state.update(cx, |state, cx| {
+                                    state.toggle_expanded_match(id.clone(), cx);
+                                    state.toggle_expanded_match(id, cx);
+                                });
+                            }),
+                        )),
+                )
             })
             .child(expanded_quick_stats(summary, model))
             .into_any_element()
     };
 
     div()
-        .px(px(12.))
-        .py(px(10.))
-        .bg(theme::with_alpha(p.card, 0.88))
+        .p(px(16.))
+        .rounded(px(10.))
+        .bg(theme::muted_bg())
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(12.))
         .child(
             div()
                 .w_full()
@@ -2692,21 +2849,21 @@ fn expanded_match_panel(
                         .items_center()
                         .flex_wrap()
                         .gap(px(6.))
-                        .child(shadcn::badge(
+                        .child(shadcn::tag_pill(
                             format!("{} · {}", summary.champion_name, summary.role.short_label()),
-                            BadgeVariant::Outline,
+                            TagTone::Neutral,
                         ))
-                        .child(shadcn::badge(
+                        .child(shadcn::tag_pill(
                             format!("KP {}", format_percent(summary.kill_participation)),
-                            BadgeVariant::Secondary,
+                            TagTone::Neutral,
                         ))
                         .when_some(summary.carry_score, |row, score| {
-                            row.child(shadcn::badge(
+                            row.child(shadcn::tag_pill(
                                 format!("Carry {score}"),
                                 if score >= 85 {
-                                    BadgeVariant::Default
+                                    TagTone::Gold
                                 } else {
-                                    BadgeVariant::Secondary
+                                    TagTone::Primary
                                 },
                             ))
                         }),
@@ -3885,16 +4042,6 @@ fn framed_icon(
     }
 
     box_el.into_any_element()
-}
-
-fn lp_delta(history: &[LpSnapshot], queue: QueueType) -> Option<i32> {
-    let rows: Vec<&LpSnapshot> = history
-        .iter()
-        .filter(|row| row.queue_id == queue.queue_id())
-        .collect();
-    let (curr, prev) = rows.first().zip(rows.get(1))?;
-    let won = curr.wins > prev.wins;
-    Some(compute_lp_delta(prev, curr, won))
 }
 
 fn tier_division_label(rank: &RankedEntry) -> String {

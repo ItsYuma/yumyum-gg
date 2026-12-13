@@ -24,28 +24,17 @@ pub fn donut_win_ratio(wins: u32, losses: u32) -> f32 {
     }
 }
 
-/// Renders a GPU-drawn circular Win/Loss donut chart with centered win-rate percentage.
+/// Renders a GPU-drawn circular Win/Loss donut chart.
 pub fn winrate_donut_chart(wins: u32, losses: u32, size: f32) -> AnyElement {
     let total = wins.saturating_add(losses);
     let ratio = donut_win_ratio(wins, losses);
-    let wr = ratio * 100.0;
-    let label = if total == 0 {
-        "—".to_string()
-    } else {
-        format!("{wr:.0}%")
-    };
 
     let bg_ring = if total == 0 {
-        theme::muted_bg()
+        theme::accent()
     } else {
         theme::profile_loss()
     };
     let fg_ring = theme::profile_win();
-    let label_color = if total == 0 {
-        theme::muted_fg()
-    } else {
-        theme::winrate_color(wr)
-    };
 
     div()
         .relative()
@@ -65,7 +54,7 @@ pub fn winrate_donut_chart(wins: u32, losses: u32, size: f32) -> AnyElement {
                     let oy = f32::from(bounds.origin.y);
                     let cx = ox + w * 0.5;
                     let cy = oy + h * 0.5;
-                    let stroke_w = (w.min(h) * 0.13).clamp(4.0, 8.0);
+                    let stroke_w = (w.min(h) * 0.125).clamp(5.0, 9.0);
                     let radius = (w.min(h) * 0.5 - stroke_w * 0.5 - 1.0).max(2.0);
                     let segments = 64usize;
 
@@ -109,21 +98,6 @@ pub fn winrate_donut_chart(wins: u32, losses: u32, size: f32) -> AnyElement {
                 },
             )
             .size_full(),
-        )
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(label_color)
-                        .child(t(label)),
-                ),
         )
         .into_any_element()
 }
@@ -255,7 +229,7 @@ fn trend_sparkline_canvas(
                     window.paint_path(path, fill_color);
                 }
 
-                let mut line = PathBuilder::stroke(px(2.0));
+                let mut line = PathBuilder::stroke(px(1.5));
                 for (idx, &(x, y, _)) in points.iter().enumerate() {
                     let pt = point(px(ox + x), px(oy + y));
                     if idx == 0 {
@@ -269,7 +243,7 @@ fn trend_sparkline_canvas(
                 }
             }
 
-            let dot_r = 2.6;
+            let dot_r = 2.0;
             let dot_segs = 12usize;
             for &(x, y, is_win) in &points {
                 let cx = ox + x;
@@ -639,125 +613,95 @@ struct SeriesStyle {
     stroke: f32,
 }
 
-/// Renders a compact U.GG/OP.GG-style score pill with bold score + MVP/ACE label on the left
-/// and a GPU-drawn circular ring gauge on the right.
-pub fn score_ring_badge(score: u32, is_win: bool) -> AnyElement {
-    let p = theme::palette();
+/// Circular score gauge with centered tabular number.
+///
+/// Sweep = `score / 100 * 360°` clockwise from 12 o'clock. Scores >= 85 use gold;
+/// otherwise `color` (typically `theme::outcome_ink`).
+pub fn score_ring(score: u32, size: f32, color: Rgba) -> AnyElement {
     let ratio = (score as f32 / 100.0).clamp(0.0, 1.0);
-    let is_top = score >= 85;
-    let ring_col = if is_top {
-        theme::amber_warn()
-    } else if score >= 70 {
-        theme::primary()
+    let ring_col = if score >= 85 { theme::gold() } else { color };
+    let track_col = theme::accent();
+    let (font_size, weight) = if size >= 56.0 {
+        (22.0, gpui::FontWeight::BOLD)
     } else {
-        theme::muted_fg()
-    };
-    let track_col = theme::with_alpha(p.muted, 0.9);
-    let border_col = if is_top {
-        theme::with_alpha(p.warning, 0.45)
-    } else {
-        theme::with_alpha(p.border, 0.8)
-    };
-    let sub_label = if is_top {
-        if is_win { "MVP" } else { "ACE" }
-    } else {
-        "OP"
+        (13.0, gpui::FontWeight::SEMIBOLD)
     };
 
     div()
+        .relative()
+        .w(px(size))
+        .h(px(size))
         .flex_shrink_0()
-        .h(px(34.))
-        .pl(px(9.))
-        .pr(px(5.))
-        .rounded(px(999.))
-        .bg(theme::with_alpha(p.card, 0.92))
-        .border_1()
-        .border_color(border_col)
-        .flex()
-        .items_center()
-        .gap(px(6.))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .line_height(px(12.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(ring_col)
-                        .child(t(score.to_string())),
-                )
-                .child(
-                    div()
-                        .text_size(px(8.))
-                        .line_height(px(9.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(ring_col)
-                        .child(t(sub_label)),
-                ),
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if w <= 2.0 || h <= 2.0 {
+                        return;
+                    }
+                    let cx = f32::from(bounds.origin.x) + w * 0.5;
+                    let cy = f32::from(bounds.origin.y) + h * 0.5;
+                    let stroke_w = (w.min(h) * 0.09).clamp(2.8, 6.0);
+                    let radius = (w.min(h) * 0.5 - stroke_w * 0.5 - 0.5).max(2.0);
+                    let segs = 40usize;
+
+                    let mut bg = PathBuilder::stroke(px(stroke_w));
+                    for i in 0..=segs {
+                        let angle = -PI * 0.5 + TAU * (i as f32 / segs as f32);
+                        let pt =
+                            point(px(cx + radius * angle.cos()), px(cy + radius * angle.sin()));
+                        if i == 0 {
+                            bg.move_to(pt);
+                        } else {
+                            bg.line_to(pt);
+                        }
+                    }
+                    bg.close();
+                    if let Ok(path) = bg.build() {
+                        window.paint_path(path, track_col);
+                    }
+
+                    if ratio > 0.01 {
+                        let arc_segs = ((segs as f32 * ratio).ceil() as usize).max(2);
+                        let mut fg = PathBuilder::stroke(px(stroke_w));
+                        for i in 0..=arc_segs {
+                            let frac = (i as f32 / arc_segs as f32) * ratio;
+                            let angle = -PI * 0.5 + TAU * frac;
+                            let pt = point(
+                                px(cx + radius * angle.cos()),
+                                px(cy + radius * angle.sin()),
+                            );
+                            if i == 0 {
+                                fg.move_to(pt);
+                            } else {
+                                fg.line_to(pt);
+                            }
+                        }
+                        if ratio >= 0.999 {
+                            fg.close();
+                        }
+                        if let Ok(path) = fg.build() {
+                            window.paint_path(path, ring_col);
+                        }
+                    }
+                },
+            )
+            .size_full(),
         )
         .child(
-            div().w(px(24.)).h(px(24.)).flex_shrink_0().child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let w = f32::from(bounds.size.width);
-                        let h = f32::from(bounds.size.height);
-                        if w <= 2.0 || h <= 2.0 {
-                            return;
-                        }
-                        let cx = f32::from(bounds.origin.x) + w * 0.5;
-                        let cy = f32::from(bounds.origin.y) + h * 0.5;
-                        let stroke_w = 3.4;
-                        let radius = (w.min(h) * 0.5 - stroke_w * 0.5 - 0.5).max(2.0);
-                        let segs = 40usize;
-
-                        let mut bg = PathBuilder::stroke(px(stroke_w));
-                        for i in 0..=segs {
-                            let angle = -PI * 0.5 + TAU * (i as f32 / segs as f32);
-                            let pt =
-                                point(px(cx + radius * angle.cos()), px(cy + radius * angle.sin()));
-                            if i == 0 {
-                                bg.move_to(pt);
-                            } else {
-                                bg.line_to(pt);
-                            }
-                        }
-                        bg.close();
-                        if let Ok(path) = bg.build() {
-                            window.paint_path(path, track_col);
-                        }
-
-                        if ratio > 0.01 {
-                            let arc_segs = ((segs as f32 * ratio).ceil() as usize).max(2);
-                            let mut fg = PathBuilder::stroke(px(stroke_w));
-                            for i in 0..=arc_segs {
-                                let frac = (i as f32 / arc_segs as f32) * ratio;
-                                let angle = -PI * 0.5 + TAU * frac;
-                                let pt = point(
-                                    px(cx + radius * angle.cos()),
-                                    px(cy + radius * angle.sin()),
-                                );
-                                if i == 0 {
-                                    fg.move_to(pt);
-                                } else {
-                                    fg.line_to(pt);
-                                }
-                            }
-                            if ratio >= 0.999 {
-                                fg.close();
-                            }
-                            if let Ok(path) = fg.build() {
-                                window.paint_path(path, ring_col);
-                            }
-                        }
-                    },
-                )
-                .size_full(),
-            ),
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(theme::mono())
+                .text_size(px(font_size))
+                .font_weight(weight)
+                .text_color(theme::foreground())
+                .child(t(score.to_string())),
         )
         .into_any_element()
 }
@@ -1220,9 +1164,8 @@ pub fn rank_progression_chart(
     rank_icons: Vec<(usize, Option<PathBuf>)>,
     height: f32,
 ) -> AnyElement {
-    let p = theme::palette();
-    let dash_color = theme::with_alpha(p.border, 0.9);
-    let mid_dash_color = theme::with_alpha(p.border, 0.35);
+    let dash_color = theme::border_subtle();
+    let mid_dash_color = theme::with_alpha(theme::palette().border, 0.25);
 
     let pad_y = 12.0_f32;
     let inner_h = (height - pad_y * 2.0).max(10.0);
@@ -1232,7 +1175,7 @@ pub fn rank_progression_chart(
         pad_y + inner_h * (1.0 - norm)
     };
 
-    let icon_size = 18.0_f32;
+    let icon_size = 16.0_f32;
     let y_axis_icons: Vec<AnyElement> = series
         .tier_bands
         .iter()
@@ -1385,9 +1328,13 @@ pub fn rank_progression_chart(
                             smooth.push(last);
                         }
 
-                        // Subtle translucent fill underneath the curve
+                        // Flat 14% translucent fill underneath the curve
                         let bottom_y = oy + h - pad_y * 0.5;
-                        let fill_col = theme::with_alpha(p.foreground, 0.08);
+                        let line_col = smooth
+                            .last()
+                            .map(|&(_, _, lp)| abs_lp_stroke_color(lp))
+                            .unwrap_or_else(theme::green_win);
+                        let fill_col = with_opacity(line_col, 0.14);
                         let mut area = PathBuilder::fill();
                         area.move_to(point(px(smooth[0].0), px(bottom_y)));
                         for &(x, y, _) in &smooth {
@@ -1594,8 +1541,6 @@ pub fn radar_vertex(share: f32, index: usize, count: usize) -> (f32, f32) {
 
 const RADAR_LABEL_W: f32 = 84.0;
 const RADAR_LABEL_H: f32 = 26.0;
-const RADAR_LEGEND_W: f32 = 116.0;
-const RADAR_LEGEND_H: f32 = 14.0;
 
 struct RadarFrame {
     outer_w: f32,
@@ -1603,7 +1548,6 @@ struct RadarFrame {
     origin_x: f32,
     origin_y: f32,
     labels: Vec<(f32, f32)>,
-    legend: (f32, f32),
 }
 
 /// Places each axis name outside the polygon and inside the widget bounds.
@@ -1648,8 +1592,7 @@ fn radar_frame(size: f32, count: usize) -> RadarFrame {
     let shift_x = -min_x;
     let shift_y = -min_y;
     let outer_w = max_x - min_x;
-    let legend_y = labels_bottom + shift_y + 3.0;
-    let outer_h = legend_y + RADAR_LEGEND_H + margin;
+    let outer_h = labels_bottom + shift_y;
     RadarFrame {
         outer_w,
         outer_h,
@@ -1659,7 +1602,6 @@ fn radar_frame(size: f32, count: usize) -> RadarFrame {
             .into_iter()
             .map(|(left, top)| (left + shift_x, top + shift_y))
             .collect(),
-        legend: (((outer_w - RADAR_LEGEND_W) * 0.5).max(0.0), legend_y),
     }
 }
 
@@ -1703,7 +1645,16 @@ pub fn draft_radar_chart(axes: Vec<(&'static str, f32)>, size: f32) -> AnyElemen
                             let ox = f32::from(bounds.origin.x);
                             let oy = f32::from(bounds.origin.y);
                             paint_radar_grid(window, ox, oy, scale, count, grid);
-                            paint_radar_polygon(window, ox, oy, scale, &red, red_fill, red_stroke);
+                            paint_radar_polygon(
+                                window,
+                                ox,
+                                oy,
+                                scale,
+                                &red,
+                                red_fill,
+                                red_stroke,
+                                false,
+                            );
                             paint_radar_polygon(
                                 window,
                                 ox,
@@ -1712,6 +1663,7 @@ pub fn draft_radar_chart(axes: Vec<(&'static str, f32)>, size: f32) -> AnyElemen
                                 &blue,
                                 blue_fill,
                                 blue_stroke,
+                                true,
                             );
                         },
                     )
@@ -1746,6 +1698,7 @@ pub fn draft_radar_chart(axes: Vec<(&'static str, f32)>, size: f32) -> AnyElemen
                         )
                         .child(
                             div()
+                                .font_family(theme::mono())
                                 .text_size(px(9.))
                                 .line_height(px(11.))
                                 .text_color(theme::text_muted())
@@ -1753,51 +1706,14 @@ pub fn draft_radar_chart(axes: Vec<(&'static str, f32)>, size: f32) -> AnyElemen
                         )
                 }),
         )
-        .child(
-            div()
-                .absolute()
-                .left(px(frame.legend.0))
-                .top(px(frame.legend.1))
-                .w(px(RADAR_LEGEND_W))
-                .h(px(RADAR_LEGEND_H))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(8.))
-                .child(radar_legend_dot(theme::blue_order(), "Blue"))
-                .child(radar_legend_dot(theme::red_chaos(), "Red")),
-        )
         .into_any_element()
 }
 
-fn radar_legend_dot(color: Rgba, label: &str) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .child(
-            div()
-                .w(px(7.))
-                .h(px(7.))
-                .rounded(px(999.))
-                .bg(color)
-                .flex_shrink_0(),
-        )
-        .child(
-            div()
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .text_color(theme::text_muted())
-                .child(t(label.to_string())),
-        )
-        .into_any_element()
-}
-
-/// 10px ally-versus-enemy win share. Blue is always the local side.
-pub fn win_probability_track(blue_share: f32) -> AnyElement {
+/// Ally-versus-enemy win share bar with configurable height. Blue is always the local side.
+pub fn win_probability_track_h(blue_share: f32, height: f32) -> AnyElement {
     let share = blue_share.clamp(0.0, 1.0);
     div()
-        .h(px(10.))
+        .h(px(height))
         .w_full()
         .rounded(px(999.))
         .overflow_hidden()
@@ -1811,6 +1727,11 @@ pub fn win_probability_track(blue_share: f32) -> AnyElement {
         )
         .child(div().h_full().flex_grow(((1.0 - share) * 100.0).max(0.01)))
         .into_any_element()
+}
+
+/// 10px ally-versus-enemy win share. Blue is always the local side.
+pub fn win_probability_track(blue_share: f32) -> AnyElement {
+    win_probability_track_h(blue_share, 10.0)
 }
 
 fn paint_radar_grid(
@@ -1856,6 +1777,7 @@ fn paint_radar_grid(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_radar_polygon(
     window: &mut gpui::Window,
     ox: f32,
@@ -1864,6 +1786,7 @@ fn paint_radar_polygon(
     shares: &[f32],
     fill: Rgba,
     stroke: Rgba,
+    draw_dots: bool,
 ) {
     if shares.len() < 3 {
         return;
@@ -1889,24 +1812,12 @@ fn paint_radar_polygon(
     if let Ok(path) = outline.build() {
         window.paint_path(path, stroke);
     }
-    for (index, share) in shares.iter().enumerate() {
-        let (x, y) = radar_vertex(*share, index, shares.len());
-        let cx = ox + x * scale;
-        let cy = oy + y * scale;
-        let mut dot = PathBuilder::fill();
-        let radius = 2.6;
-        for step in 0..=8 {
-            let angle = TAU * (step as f32 / 8.0);
-            let point = point(px(cx + radius * angle.cos()), px(cy + radius * angle.sin()));
-            if step == 0 {
-                dot.move_to(point);
-            } else {
-                dot.line_to(point);
-            }
-        }
-        dot.close();
-        if let Ok(path) = dot.build() {
-            window.paint_path(path, stroke);
+    if draw_dots {
+        for (index, share) in shares.iter().enumerate() {
+            let (x, y) = radar_vertex(*share, index, shares.len());
+            let cx = ox + x * scale;
+            let cy = oy + y * scale;
+            paint_circle(window, cx, cy, 2.2, stroke);
         }
     }
 }
@@ -2116,25 +2027,6 @@ mod tests {
                     "axis {index} overlaps axis {other}"
                 );
             }
-        }
-        let (legend_x, legend_y) = frame.legend;
-        assert!(legend_x >= -0.5 && legend_y >= -0.5);
-        assert!(legend_x + super::RADAR_LEGEND_W <= frame.outer_w + 0.5);
-        assert!(legend_y + super::RADAR_LEGEND_H <= frame.outer_h + 0.5);
-        for (left, top) in frame.labels {
-            assert!(
-                !rects_overlap(
-                    left,
-                    top,
-                    label_w,
-                    label_h,
-                    legend_x,
-                    legend_y,
-                    super::RADAR_LEGEND_W,
-                    super::RADAR_LEGEND_H,
-                ),
-                "legend overlaps a label"
-            );
         }
     }
 

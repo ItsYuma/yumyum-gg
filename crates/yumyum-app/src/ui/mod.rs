@@ -7,6 +7,7 @@ mod champion_detail_view;
 mod charts;
 mod draft_view;
 mod format;
+pub mod glyph;
 mod live_view;
 mod main_window;
 mod names;
@@ -17,7 +18,6 @@ mod rune_editor;
 mod settings_view;
 pub mod shadcn;
 mod text_input;
-mod widgets;
 
 pub use main_window::MainWindowView;
 pub use overlays::{

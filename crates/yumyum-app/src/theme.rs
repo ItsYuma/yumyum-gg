@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{Rgba, rgb};
-use yumyum_core::{ProfileLossColor, ProfileWinColor, ThemeId, TierGrade};
+use yumyum_core::{ProfileLossColor, ProfileWinColor, TagSentiment, ThemeId, TierGrade};
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static PROFILE_WIN_COLOR: AtomicU8 = AtomicU8::new(0);
@@ -328,6 +328,7 @@ pub fn canvas() -> Rgba {
     background()
 }
 
+#[allow(dead_code)]
 pub fn surface() -> Rgba {
     card_bg()
 }
@@ -411,14 +412,18 @@ pub fn red_chaos() -> Rgba {
 }
 
 pub fn gold() -> Rgba {
-    gold_for(active_theme())
+    rgb(gold_hex())
 }
 
-fn gold_for(id: ThemeId) -> Rgba {
+pub fn gold_hex() -> u32 {
+    gold_hex_for(active_theme())
+}
+
+fn gold_hex_for(id: ThemeId) -> u32 {
     if light_surface(id) {
-        rgb(GOLD_PAPER)
+        GOLD_PAPER
     } else {
-        rgb(GOLD_DARK)
+        GOLD_DARK
     }
 }
 
@@ -432,6 +437,103 @@ pub fn green_win() -> Rgba {
 
 pub fn amber_warn() -> Rgba {
     rgb(palette().warning)
+}
+
+pub fn win_tint() -> Rgba {
+    with_alpha(profile_win_hex(), 0.12)
+}
+
+pub fn win_tint_hover() -> Rgba {
+    with_alpha(profile_win_hex(), 0.16)
+}
+
+pub fn loss_tint() -> Rgba {
+    with_alpha(profile_loss_hex(), 0.12)
+}
+
+pub fn loss_tint_hover() -> Rgba {
+    with_alpha(profile_loss_hex(), 0.16)
+}
+
+pub fn remake_tint() -> Rgba {
+    with_alpha(palette().warning, 0.10)
+}
+
+pub fn remake_tint_hover() -> Rgba {
+    with_alpha(palette().warning, 0.14)
+}
+
+pub fn outcome_ink(win: bool, remake: bool) -> Rgba {
+    if remake {
+        amber_warn()
+    } else if win {
+        profile_win()
+    } else {
+        profile_loss()
+    }
+}
+
+pub fn sentiment_ink(sentiment: &TagSentiment) -> Rgba {
+    match sentiment {
+        TagSentiment::Positive => green_win(),
+        TagSentiment::Warning => amber_warn(),
+        TagSentiment::Neutral => muted_fg(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TagTone {
+    Positive,
+    Primary,
+    Gold,
+    Warning,
+    Danger,
+    Neutral,
+}
+
+pub fn tone(tone: TagTone) -> (Rgba, Rgba) {
+    let p = palette();
+    match tone {
+        TagTone::Positive => (with_alpha(p.positive, 0.14), rgb(p.positive)),
+        TagTone::Primary => (with_alpha(p.primary, 0.14), rgb(p.primary)),
+        TagTone::Gold => (with_alpha(gold_hex(), 0.14), gold()),
+        TagTone::Warning => (with_alpha(p.warning, 0.14), rgb(p.warning)),
+        TagTone::Danger => (with_alpha(p.destructive, 0.14), rgb(p.destructive)),
+        TagTone::Neutral => (rgb(p.accent), rgb(p.muted_foreground)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Objective {
+    Turret,
+    Dragon,
+    Baron,
+    Herald,
+    Inhibitor,
+}
+
+pub fn objective_ink(objective: Objective) -> Rgba {
+    objective_ink_for(active_theme(), objective)
+}
+
+fn objective_ink_for(id: ThemeId, objective: Objective) -> Rgba {
+    let hex = match objective {
+        Objective::Turret => 0x60A5FA,
+        Objective::Dragon => 0x3B82F6,
+        Objective::Baron => 0xA855F7,
+        Objective::Herald => 0xA855F7,
+        Objective::Inhibitor => 0x3B82F6,
+    };
+    if light_surface(id) {
+        let darken = |c: u32| ((c as f32 * 0.88).round().clamp(0.0, 255.0)) as u32;
+        let r = darken((hex >> 16) & 0xFF);
+        let g = darken((hex >> 8) & 0xFF);
+        let b = darken(hex & 0xFF);
+        rgb((r << 16) | (g << 8) | b)
+    } else {
+        rgb(hex)
+    }
 }
 
 /// U.GG KDA bands: gold ≥ 5, green ≥ 3, blue ≥ 2, red below.

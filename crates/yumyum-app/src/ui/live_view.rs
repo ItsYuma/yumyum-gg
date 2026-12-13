@@ -1,19 +1,19 @@
-use gpui::{AnyElement, Context, CursorStyle, Rgba, div, prelude::*, px};
+use gpui::{AnyElement, Context, CursorStyle, FontWeight, Rgba, div, prelude::*, px};
 use yumyum_core::{
     DraftEdge, GoldDiffSnapshot, LiveBenchmark, LiveGameScouting, LivePlayer, LiveScoutingPlayer,
     LiveWinProbability, RankedEntry, Role, SkillAndTrinketAdvice, compute_head_to_head_score,
     strip_riot_tag, tier_elo_score,
 };
 
-use crate::theme;
+use crate::theme::{self, TagTone};
 use crate::ui::charts::win_probability_track;
 use crate::ui::format::{
     format_gold, format_one_decimal, format_percent, format_signed, format_signed_one,
     skill_priority,
 };
 use crate::ui::main_window::MainWindowView;
-use crate::ui::shadcn;
-use crate::ui::widgets::{card, muted, pill_button, section_label, sentiment_color, t};
+use crate::ui::shadcn::{self, ButtonVariant};
+use crate::ui::t;
 
 pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
     let model = {
@@ -38,6 +38,8 @@ pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> Any
     };
 
     div()
+        .id("live-scroll")
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .size_full()
@@ -49,10 +51,16 @@ pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> Any
         )
         .child(match model.gold.clone() {
             Some(snapshot) => gold_panel(snapshot, &model.players, cx),
-            None => card()
-                .child(section_label("TEAM GOLD"))
-                .child(muted(
-                    "No live match. Start a game, or turn on Preview Overlays to inspect the HUD with sample data.",
+            None => shadcn::card()
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(section_title("Team gold"))
+                .child(shadcn::empty_state(
+                    "No live match",
+                    "Start a game, or turn on Overlays preview to inspect the HUD with sample data.",
+                    None,
                 ))
                 .into_any_element(),
         })
@@ -74,30 +82,59 @@ struct LiveModel {
     preview: bool,
 }
 
+fn section_title(text: &'static str) -> AnyElement {
+    div()
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::foreground())
+        .child(t(text))
+        .into_any_element()
+}
+
 fn header(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(12.))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .child(section_label("LIVE GAME"))
-                .child(t(if model.preview {
-                    "Preview sample".to_string()
-                } else {
-                    model.phase.clone()
-                })),
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground())
+                                .child(t("Live Game")),
+                        )
+                        .when(model.preview, |row| {
+                            row.child(shadcn::tag_pill("Preview sample", TagTone::Neutral))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::muted_fg())
+                        .child(t(model.phase.clone())),
+                ),
         )
-        .child(pill_button(
+        .child(shadcn::button_sm_opts(
             "fetch-scouting",
             if model.loading {
-                "Scouting..."
+                "Scouting…"
             } else {
                 "Fetch Live Scouting"
             },
-            true,
+            None,
+            ButtonVariant::Primary,
+            model.loading,
             cx.listener(|this, _, _, cx| {
                 this.state
                     .update(cx, |state, cx| state.fetch_live_scouting(cx));
@@ -143,7 +180,7 @@ fn intel_card(model: &LiveModel) -> AnyElement {
                 .when(
                     model.win.is_none() && model.benchmark.is_none() && model.skill.is_none(),
                     |content| {
-                        content.child(muted(
+                        content.child(shadcn::card_description(
                             "The live read appears once the match client sends a scoreboard.",
                         ))
                     },
@@ -177,8 +214,9 @@ fn win_block(prob: &LiveWinProbability) -> AnyElement {
 
 fn side_percent(percent: i32, side: &str, color: Rgba) -> AnyElement {
     div()
+        .font_family(theme::mono())
         .text_sm()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
         .child(t(format!("{percent}% {side}")))
         .into_any_element()
@@ -219,11 +257,11 @@ fn benchmark_block(bench: &LiveBenchmark) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(section_label("PACE"))
+                .child(section_title("Pace"))
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pace_color(&bench.pace_label))
                         .child(t(bench.pace_label.clone())),
                 ),
@@ -277,8 +315,9 @@ fn stat_cell(label: &str, value: String, detail: String, detail_color: Rgba) -> 
         )
         .child(
             div()
+                .font_family(theme::mono())
                 .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_primary())
                 .child(t(value)),
         )
@@ -336,16 +375,9 @@ fn skill_block(advice: &SkillAndTrinketAdvice) -> AnyElement {
 
 fn desktop_skill_pill(advice: &SkillAndTrinketAdvice) -> AnyElement {
     match advice.next_skill {
-        Some(skill) if advice.level_up_now => div()
-            .px(px(8.))
-            .py(px(3.))
-            .rounded(px(999.))
-            .bg(theme::primary())
-            .text_color(theme::primary_fg())
-            .text_xs()
-            .font_weight(gpui::FontWeight::BOLD)
-            .child(t(format!("LEVEL UP {skill}")))
-            .into_any_element(),
+        Some(skill) if advice.level_up_now => {
+            shadcn::tag_pill(format!("LEVEL UP {skill}"), TagTone::Primary)
+        }
         Some(skill) => div()
             .text_xs()
             .text_color(theme::text_muted())
@@ -360,18 +392,7 @@ fn desktop_skill_pill(advice: &SkillAndTrinketAdvice) -> AnyElement {
 }
 
 fn desktop_trinket_pill(hint: &yumyum_core::TrinketSwapHint) -> AnyElement {
-    div()
-        .px(px(8.))
-        .py(px(3.))
-        .rounded(px(999.))
-        .bg(theme::secondary())
-        .border_1()
-        .border_color(theme::border())
-        .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme::text_primary())
-        .child(t(format!("Swap to {}", hint.suggested_name)))
-        .into_any_element()
+    shadcn::tag_pill(format!("Swap to {}", hint.suggested_name), TagTone::Neutral)
 }
 
 fn ranks_label(ranks: yumyum_core::LiveAbilityLevels) -> String {
@@ -418,35 +439,47 @@ fn gold_panel(
         format_percent(snapshot.local_kill_participation),
         format_one_decimal(snapshot.local_vision_per_min),
     );
-    card()
+    shadcn::card()
+        .p(px(16.))
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .child(section_label("TEAM GOLD"))
+        .gap(px(12.))
+        .child(section_title("Team gold"))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_color(theme::blue_order()).child(t(format!(
-                    "ORDER {}",
-                    format_gold(snapshot.order_total_gold)
-                ))))
                 .child(
                     div()
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .font_family(theme::mono())
+                        .text_color(theme::blue_order())
+                        .child(t(format!(
+                            "ORDER {}",
+                            format_gold(snapshot.order_total_gold)
+                        ))),
+                )
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme::signed_delta_color(snapshot.team_gold_diff))
                         .child(t(format!(
                             "Ally {}",
                             format_signed(snapshot.team_gold_diff)
                         ))),
                 )
-                .child(div().text_color(theme::red_chaos()).child(t(format!(
-                    "CHAOS {}",
-                    format_gold(snapshot.chaos_total_gold)
-                )))),
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_color(theme::red_chaos())
+                        .child(t(format!(
+                            "CHAOS {}",
+                            format_gold(snapshot.chaos_total_gold)
+                        ))),
+                ),
         )
-        .child(t(personal))
+        .child(shadcn::card_description(personal))
         .children(snapshot.lanes.into_iter().enumerate().map(|(index, lane)| {
             let local = lane.is_local_lane;
             div()
@@ -457,15 +490,9 @@ fn gold_panel(
                 .py(px(6.))
                 .rounded(px(8.))
                 .bg(if local {
-                    theme::elevated()
+                    theme::with_alpha(theme::palette().primary, 0.10)
                 } else {
-                    theme::canvas()
-                })
-                .border_1()
-                .border_color(if local {
-                    theme::with_alpha(0xFFFFFF, 0.28)
-                } else {
-                    theme::border()
+                    theme::muted_bg()
                 })
                 .child(
                     div()
@@ -486,7 +513,8 @@ fn gold_panel(
                 .child(
                     div()
                         .w(px(72.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_family(theme::mono())
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::signed_delta_color(lane.ally_diff))
                         .child(t(format_signed(lane.ally_diff))),
                 )
@@ -499,10 +527,10 @@ fn gold_panel(
                     riot_raw_for_label(players, &lane.chaos_player),
                     cx,
                 ))
-                .child(pill_button(
+                .child(shadcn::button_sm(
                     ("swap-lane", index),
                     "Swap Lane",
-                    false,
+                    ButtonVariant::Secondary,
                     cx.listener(move |this, _, _, cx| {
                         this.state
                             .update(cx, |state, cx| state.toggle_lane_swap(index, cx));
@@ -513,31 +541,51 @@ fn gold_panel(
 }
 
 fn scouting_panel(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    card()
+    shadcn::card()
+        .p(px(16.))
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(12.))
         .flex_1()
         .min_h(px(0.))
-        .child(section_label("5V5 SCOUTING"))
+        .child(section_title("5v5 scouting"))
         .child(if let Some(error) = &model.error {
             div()
-                .text_sm()
-                .text_color(theme::amber_warn())
-                .child(t(error.clone()))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(shadcn::alert("Scouting failed", error.clone(), true))
+                .child(
+                    div().flex().child(shadcn::button_sm(
+                        "retry-scouting",
+                        "Retry",
+                        ButtonVariant::Secondary,
+                        cx.listener(|this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.fetch_live_scouting(cx));
+                        }),
+                    )),
+                )
+                .into_any_element()
+        } else if model.loading && model.scouting.is_none() {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children((0..10usize).map(|idx| {
+                    div()
+                        .w_full()
+                        .child(shadcn::skeleton(("scouting-skel", idx), 640., 28., 6.))
+                }))
                 .into_any_element()
         } else if !model.in_game && model.scouting.is_none() {
-            muted(
+            shadcn::card_description(
                 "Not in a live game. Connect to League, start a match, then Fetch Live Scouting. Rank, champion W/L, main vs off-role, tags, and head-to-head lane advantage show up here.",
             )
         } else if let Some(scouting) = &model.scouting {
             roster(scouting, cx)
         } else {
-            muted(if model.loading {
-                "Fetching scouting..."
-            } else {
-                "Scouting hasn't been fetched for this game yet."
-            })
+            shadcn::card_description("Scouting hasn't been fetched for this game yet.")
         })
         .into_any_element()
 }
@@ -561,7 +609,9 @@ fn roster(scouting: &LiveGameScouting, cx: &mut Context<MainWindowView>) -> AnyE
                     scouting.game_length_secs % 60
                 ))),
         )
-        .child(muted("Click a player to open their profile dashboard."))
+        .child(shadcn::card_description(
+            "Click a player to open their profile dashboard.",
+        ))
         .children(
             pairs
                 .into_iter()
@@ -596,7 +646,10 @@ fn player_cell(
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let Some(player) = player else {
-        return div().flex_1().child(muted("—")).into_any_element();
+        return div()
+            .flex_1()
+            .child(shadcn::card_description("—"))
+            .into_any_element();
     };
     let games = player.champ_wins + player.champ_losses;
     let wr = if games == 0 {
@@ -648,7 +701,7 @@ fn player_cell(
             .children(player.tags.iter().map(|tag| {
                 div()
                     .text_xs()
-                    .text_color(sentiment_color(&tag.sentiment))
+                    .text_color(theme::sentiment_ink(&tag.sentiment))
                     .child(t(tag.label.clone()))
             }))
             .into_any_element(),

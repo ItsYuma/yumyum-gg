@@ -8,15 +8,39 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, ClickEvent, Context, CursorStyle, ElementId, FontWeight,
-    Image, ImageFormat, IntoElement, ObjectFit, Rgba, SharedString, Window, div, img, prelude::*,
+    Animation, AnimationExt, AnyElement, ClickEvent, CursorStyle, ElementId, FontWeight, Image,
+    ImageFormat, IntoElement, ObjectFit, Rgba, SharedString, Window, div, img, prelude::*,
     pulsating_between, px, rgb,
 };
-use yumyum_core::{ThemeId, TierGrade};
+use yumyum_core::TierGrade;
 
-use crate::theme;
-use crate::ui::main_window::MainWindowView;
+use crate::theme::{self, TagTone};
+use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::{brand_icon, t};
+
+/// Shared scoreboard column widths used by Post-Game and Profile expanded scoreboard.
+#[derive(Debug, Clone, Copy)]
+pub struct ScoreboardCols {
+    pub level: f32,
+    pub kda: f32,
+    pub cs: f32,
+    pub damage: f32,
+    pub vision: f32,
+    pub gold: f32,
+    pub items: f32,
+    pub score: f32,
+}
+
+pub const SB_COLS: ScoreboardCols = ScoreboardCols {
+    level: 52.0,
+    kda: 96.0,
+    cs: 128.0,
+    damage: 120.0,
+    vision: 64.0,
+    gold: 72.0,
+    items: 200.0,
+    score: 120.0,
+};
 
 // ---------------------------------------------------------------------------
 // Surfaces & Cards
@@ -178,6 +202,65 @@ pub fn button(
     button_inner(id, label, variant, 30., 12., on_click)
 }
 
+pub fn button_disabled(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    if !disabled {
+        return button(id, label, variant, on_click);
+    }
+    let p = theme::palette();
+    let (bg, fg, border_col) = match variant {
+        ButtonVariant::Primary => (
+            rgb(p.primary_solid),
+            rgb(p.primary_foreground),
+            rgb(p.primary_solid),
+        ),
+        ButtonVariant::Secondary => (
+            rgb(p.secondary),
+            rgb(p.secondary_foreground),
+            rgb(p.secondary),
+        ),
+        ButtonVariant::Outline => (
+            theme::with_alpha(p.background, 0.0),
+            rgb(p.foreground),
+            theme::border_subtle(),
+        ),
+        ButtonVariant::Ghost => (
+            theme::with_alpha(p.background, 0.0),
+            rgb(p.foreground),
+            theme::with_alpha(p.border, 0.0),
+        ),
+        ButtonVariant::Destructive => (
+            rgb(p.destructive),
+            rgb(p.destructive_foreground),
+            rgb(p.destructive),
+        ),
+    };
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(12.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(border_col)
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .font_weight(FontWeight::MEDIUM)
+        .opacity(0.55)
+        .child(label.into())
+        .into_any_element()
+}
+
 pub fn button_sm(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -187,11 +270,183 @@ pub fn button_sm(
     button_inner(id, label, variant, 26., 10., on_click)
 }
 
+pub fn button_sm_opts(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<Glyph>,
+    variant: ButtonVariant,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let p = theme::palette();
+    let (bg, fg, border_col, hover_bg, hover_border) = match variant {
+        ButtonVariant::Primary => {
+            let hover = if p.primary_solid == p.primary {
+                brighten(p.primary, 0.10)
+            } else {
+                rgb(p.primary)
+            };
+            (
+                rgb(p.primary_solid),
+                rgb(p.primary_foreground),
+                rgb(p.primary_solid),
+                hover,
+                hover,
+            )
+        }
+        ButtonVariant::Secondary => (
+            rgb(p.secondary),
+            rgb(p.secondary_foreground),
+            rgb(p.secondary),
+            rgb(p.accent),
+            rgb(p.accent),
+        ),
+        ButtonVariant::Outline => (
+            theme::with_alpha(p.background, 0.0),
+            rgb(p.foreground),
+            theme::border_subtle(),
+            theme::with_alpha(p.accent, 0.50),
+            rgb(p.border),
+        ),
+        ButtonVariant::Ghost => (
+            theme::with_alpha(p.background, 0.0),
+            rgb(p.foreground),
+            theme::with_alpha(p.border, 0.0),
+            rgb(p.accent),
+            theme::with_alpha(p.border, 0.0),
+        ),
+        ButtonVariant::Destructive => {
+            let hover = brighten(p.destructive, 0.10);
+            (
+                rgb(p.destructive),
+                rgb(p.destructive_foreground),
+                rgb(p.destructive),
+                hover,
+                hover,
+            )
+        }
+    };
+
+    let mut el = div()
+        .id(id)
+        .h(px(26.))
+        .px(px(10.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(border_col)
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .font_weight(FontWeight::MEDIUM);
+
+    if disabled {
+        el = el.opacity(0.55);
+    } else {
+        el = el
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |style| style.bg(hover_bg).border_color(hover_border))
+            .on_click(on_click);
+    }
+
+    el.when_some(icon, |row, g| row.child(glyph(g, 14., fg)))
+        .child(label.into())
+        .into_any_element()
+}
+
+pub fn tag_pill(label: impl Into<SharedString>, tone: TagTone) -> AnyElement {
+    let (bg, fg) = theme::tone(tone);
+    div()
+        .h(px(18.))
+        .px(px(7.))
+        .rounded(px(5.))
+        .bg(bg)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .child(label.into())
+        .into_any_element()
+}
+
+#[allow(dead_code)]
+pub fn tag_pill_mono(label: impl Into<SharedString>, tone: TagTone) -> AnyElement {
+    let (bg, fg) = theme::tone(tone);
+    div()
+        .h(px(18.))
+        .px(px(7.))
+        .rounded(px(5.))
+        .bg(bg)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .font_family(theme::mono())
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .child(label.into())
+        .into_any_element()
+}
+
+pub fn switch(
+    id: impl Into<ElementId>,
+    on: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let p = theme::palette();
+    let (track_bg, track_hover) = if on {
+        (rgb(p.primary_solid), brighten(p.primary_solid, 0.06))
+    } else {
+        (rgb(p.accent), brighten(p.accent, 0.06))
+    };
+    let thumb_left = if on { 18.0 } else { 2.0 };
+
+    div()
+        .id(id)
+        .p(px(6.))
+        .m(px(-6.))
+        .flex_shrink_0()
+        .cursor(CursorStyle::PointingHand)
+        .on_click(on_click)
+        .child(
+            div()
+                .relative()
+                .w(px(34.))
+                .h(px(18.))
+                .rounded(px(999.))
+                .bg(track_bg)
+                .hover(move |style| style.bg(track_hover))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(thumb_left))
+                        .w(px(14.))
+                        .h(px(14.))
+                        .rounded(px(999.))
+                        .bg(rgb(0xFFFFFF)),
+                ),
+        )
+        .into_any_element()
+}
+
 // ---------------------------------------------------------------------------
 // Badge & Tier Badge
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum BadgeVariant {
     Default,
     Secondary,
@@ -335,13 +590,40 @@ pub fn segmented(on_card: bool) -> gpui::Div {
         .gap(px(2.))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentTone {
+    Accent,
+    Primary,
+}
+
 pub fn segment(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    segment_tone(id, label, active, SegmentTone::Accent, on_click)
+}
+
+pub fn segment_tone(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    tone: SegmentTone,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
     let p = theme::palette();
+    let (bg, fg) = if active {
+        match tone {
+            SegmentTone::Accent => (rgb(p.accent), rgb(p.foreground)),
+            SegmentTone::Primary => (rgb(p.primary_solid), rgb(p.primary_foreground)),
+        }
+    } else {
+        (
+            theme::with_alpha(p.background, 0.0),
+            rgb(p.muted_foreground),
+        )
+    };
     div()
         .id(id)
         .h(px(24.))
@@ -358,10 +640,122 @@ pub fn segment(
         } else {
             FontWeight::MEDIUM
         })
-        .bg(if active {
-            rgb(p.accent)
+        .bg(bg)
+        .text_color(fg)
+        .hover(move |style| {
+            if active {
+                style
+            } else {
+                style.text_color(rgb(p.foreground))
+            }
+        })
+        .cursor(CursorStyle::PointingHand)
+        .on_click(on_click)
+        .child(label.into())
+        .into_any_element()
+}
+
+pub fn segmented_lg() -> gpui::Div {
+    div()
+        .w_full()
+        .h(px(36.))
+        .p(px(3.))
+        .rounded(px(8.))
+        .bg(theme::card_bg())
+        .flex()
+        .items_center()
+        .gap(px(3.))
+}
+
+pub fn segment_lg(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<Glyph>,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let p = theme::palette();
+    let (bg, fg) = if active {
+        (rgb(p.primary_solid), rgb(p.primary_foreground))
+    } else {
+        (
+            theme::with_alpha(p.background, 0.0),
+            rgb(p.muted_foreground),
+        )
+    };
+    div()
+        .id(id)
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(30.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
         } else {
-            theme::with_alpha(p.background, 0.0)
+            FontWeight::MEDIUM
+        })
+        .bg(bg)
+        .text_color(fg)
+        .hover(move |style| {
+            if active {
+                style
+            } else {
+                style.text_color(rgb(p.foreground))
+            }
+        })
+        .cursor(CursorStyle::PointingHand)
+        .on_click(on_click)
+        .when_some(icon, |row, g| row.child(glyph(g, 14., fg)))
+        .child(label.into())
+        .into_any_element()
+}
+
+pub fn tabs_underline(items: Vec<AnyElement>) -> AnyElement {
+    let mut row = div().flex().items_center().flex_wrap().h_full();
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            row = row.child(
+                div()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .bg(theme::border_subtle())
+                    .flex_shrink_0(),
+            );
+        }
+        row = row.child(item);
+    }
+    row.into_any_element()
+}
+
+pub fn tab_underline(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let p = theme::palette();
+    div()
+        .id(id)
+        .relative()
+        .h(px(52.))
+        .px(px(14.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .text_size(px(13.))
+        .whitespace_nowrap()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
         })
         .text_color(if active {
             rgb(p.foreground)
@@ -378,20 +772,97 @@ pub fn segment(
         .cursor(CursorStyle::PointingHand)
         .on_click(on_click)
         .child(label.into())
+        .when(active, |tab| {
+            tab.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(10.))
+                    .right(px(10.))
+                    .h(px(2.))
+                    .bg(rgb(p.primary)),
+            )
+        })
         .into_any_element()
 }
 
-pub fn tabs_list() -> gpui::Div {
-    segmented(true)
+pub fn setting_row(
+    title: impl Into<SharedString>,
+    desc: Option<SharedString>,
+    control: impl IntoElement,
+    last: bool,
+) -> AnyElement {
+    div()
+        .w_full()
+        .min_h(px(52.))
+        .py(px(10.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .when(!last, |row| {
+            row.border_b_1().border_color(theme::border_subtle())
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .max_w(px(520.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground())
+                        .child(title.into()),
+                )
+                .when_some(desc, |col, text| {
+                    col.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::muted_fg())
+                            .child(text),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(control),
+        )
+        .into_any_element()
 }
 
-pub fn tabs_trigger(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+pub fn section(
+    title: impl Into<SharedString>,
+    desc: impl Into<SharedString>,
+    content: impl IntoElement,
 ) -> AnyElement {
-    segment(id, label, active, on_click)
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .mt(px(2.))
+                .text_size(px(12.))
+                .text_color(theme::muted_fg())
+                .child(desc.into()),
+        )
+        .child(div().mt(px(12.)).w_full().child(content))
+        .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -640,77 +1111,5 @@ pub fn td_num(
         })
         .text_color(color)
         .child(text.into())
-        .into_any_element()
-}
-
-// ---------------------------------------------------------------------------
-// 5-Theme Swatch Switcher
-// ---------------------------------------------------------------------------
-
-pub fn theme_switcher(
-    id_prefix: &'static str,
-    active: ThemeId,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    let p = theme::palette();
-    div()
-        .flex()
-        .items_center()
-        .flex_wrap()
-        .gap(px(4.))
-        .children(ThemeId::ALL.iter().copied().enumerate().map(|(i, id)| {
-            let selected = id == active;
-            let swatch = rgb(id.swatch_hex());
-            div()
-                .id((id_prefix, i))
-                .h(px(26.))
-                .px(px(9.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(if selected {
-                    theme::with_alpha(id.swatch_hex(), 0.45)
-                } else {
-                    rgb(p.border)
-                })
-                .bg(if selected {
-                    rgb(p.secondary)
-                } else {
-                    rgb(p.card)
-                })
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .cursor(CursorStyle::PointingHand)
-                .text_xs()
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected {
-                    rgb(p.foreground)
-                } else {
-                    rgb(p.muted_foreground)
-                })
-                .hover(|style| {
-                    if selected {
-                        style
-                    } else {
-                        style.bg(rgb(p.accent))
-                    }
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.update(cx, |state, cx| state.set_theme(id, cx));
-                }))
-                .child(
-                    div()
-                        .w(px(8.))
-                        .h(px(8.))
-                        .flex_shrink_0()
-                        .rounded(px(999.))
-                        .bg(swatch),
-                )
-                .child(t(id.label()))
-        }))
         .into_any_element()
 }

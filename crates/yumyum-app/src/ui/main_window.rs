@@ -8,9 +8,10 @@ use crate::state::{AppState, AppTab};
 use crate::theme;
 use crate::ui::builds_view::builds_view;
 use crate::ui::draft_view::draft_view;
+use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::live_view::live_view;
 use crate::ui::post_game_view::post_game_view;
-use crate::ui::profile_view::profile_view;
+use crate::ui::profile_view::{ProfileComputedCache, profile_view};
 use crate::ui::settings_view::settings_view;
 use crate::ui::shadcn::{self, ButtonVariant};
 use crate::ui::text_input::TextInput;
@@ -27,6 +28,12 @@ pub struct MainWindowView {
     pub opponent_input: Entity<TextInput>,
     pub draft_search_input: Entity<TextInput>,
     pub matrix_url_input: Entity<TextInput>,
+    pub draft_show_all: bool,
+    pub last_draft_question: yumyum_core::DraftQuestion,
+    pub profile_visible_matches: usize,
+    pub profile_show_all_pool: bool,
+    pub profile_cache: Option<ProfileComputedCache>,
+    active_image_cache_tab: AppTab,
     image_cache: Entity<gpui::RetainAllImageCache>,
     #[allow(dead_code)]
     input_sync: Option<Subscription>,
@@ -143,14 +150,21 @@ impl MainWindowView {
         });
         let draft_state = state.downgrade();
         let draft_search_input = cx.new(move |cx| {
-            TextInput::new("draft-search", "Search champion", false, String::new(), cx).on_change(
-                move |text, cx| {
-                    draft_state
-                        .update(cx, |state, cx| state.set_draft_search(text, cx))
-                        .ok();
-                },
+            TextInput::new(
+                "draft-search",
+                "Search champion…",
+                false,
+                String::new(),
+                cx,
             )
+            .borderless()
+            .on_change(move |text, cx| {
+                draft_state
+                    .update(cx, |state, cx| state.set_draft_search(text, cx))
+                    .ok();
+            })
         });
+        let initial_tab = state.read(cx).active_tab;
         let image_cache = gpui::RetainAllImageCache::new(cx);
         let mut view = Self {
             state,
@@ -162,6 +176,12 @@ impl MainWindowView {
             opponent_input,
             draft_search_input,
             matrix_url_input,
+            draft_show_all: false,
+            last_draft_question: yumyum_core::DraftQuestion::Pick,
+            profile_visible_matches: 20,
+            profile_show_all_pool: false,
+            profile_cache: None,
+            active_image_cache_tab: initial_tab,
             image_cache,
             input_sync: None,
         };
@@ -228,6 +248,17 @@ impl Render for MainWindowView {
                 recent: state.recent_searches.clone(),
             }
         };
+
+        if snapshot.tab != self.active_image_cache_tab {
+            let leaving_heavy = matches!(
+                self.active_image_cache_tab,
+                AppTab::Profile | AppTab::Draft | AppTab::PostGame
+            );
+            self.active_image_cache_tab = snapshot.tab;
+            if leaving_heavy {
+                self.image_cache = gpui::RetainAllImageCache::new(cx);
+            }
+        }
 
         gpui::image_cache(self.image_cache.clone())
             .size_full()
@@ -726,6 +757,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         .child(nav_button(
             "nav-profile",
             "Profile",
+            Glyph::User,
             AppTab::Profile,
             snapshot.tab,
             None,
@@ -736,6 +768,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         .child(nav_button(
             "nav-draft",
             "Draft",
+            Glyph::Swords,
             AppTab::Draft,
             snapshot.tab,
             None,
@@ -746,6 +779,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         .child(nav_button(
             "nav-live",
             "Live Game",
+            Glyph::Radio,
             AppTab::LiveGame,
             snapshot.tab,
             None,
@@ -756,6 +790,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         .child(nav_button(
             "nav-post-game",
             "Post-Game",
+            Glyph::ChartLine,
             AppTab::PostGame,
             snapshot.tab,
             snapshot.post_game_ready.then_some("New"),
@@ -766,6 +801,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         .child(nav_button(
             "nav-builds",
             "Builds",
+            Glyph::BookMarked,
             AppTab::Builds,
             snapshot.tab,
             None,
@@ -776,6 +812,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         .child(nav_button(
             "nav-settings",
             "Settings",
+            Glyph::Settings,
             AppTab::Settings,
             snapshot.tab,
             snapshot.update_ready.then_some("Update"),
@@ -817,6 +854,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
 fn nav_button(
     id: &'static str,
     label: impl Into<gpui::SharedString>,
+    icon: Glyph,
     tab: AppTab,
     current: AppTab,
     badge_text: Option<&'static str>,
@@ -826,6 +864,11 @@ fn nav_button(
 ) -> impl IntoElement {
     let active = tab == current;
     let hover_bg = theme::with_alpha(theme::palette().accent, 0.55);
+    let icon_color = if active {
+        theme::primary()
+    } else {
+        theme::muted_fg()
+    };
     div()
         .id(id)
         .relative()
@@ -834,7 +877,7 @@ fn nav_button(
         .px(px(10.))
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(10.))
         .rounded(px(7.))
         .cursor(CursorStyle::PointingHand)
         .when(active, |row| row.bg(theme::elevated()))
@@ -875,11 +918,12 @@ fn nav_button(
                     .bg(theme::primary()),
             )
         })
+        .child(glyph(icon, 16., icon_color))
         .when(live, |row| {
             row.child(
                 div()
-                    .w(px(8.))
-                    .h(px(8.))
+                    .w(px(6.))
+                    .h(px(6.))
                     .rounded(px(999.))
                     .bg(theme::green_win())
                     .flex_shrink_0(),
@@ -911,7 +955,7 @@ fn nav_button(
 }
 
 fn body(
-    view: &MainWindowView,
+    view: &mut MainWindowView,
     snapshot: &TopSnapshot,
     window: &Window,
     cx: &mut Context<MainWindowView>,
@@ -925,9 +969,9 @@ fn body(
     }
     match snapshot.tab {
         AppTab::Profile => profile_view(view, window, cx),
-        AppTab::Draft => draft_view(view, cx),
+        AppTab::Draft => draft_view(view, window, cx),
         AppTab::LiveGame => live_view(view, cx),
-        AppTab::PostGame => post_game_view(view, cx),
+        AppTab::PostGame => post_game_view(view, window, cx),
         AppTab::Builds => builds_view(view, cx),
         AppTab::Settings => settings_view(view, cx),
     }

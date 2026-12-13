@@ -1,50 +1,69 @@
-//! Automatic post-game review. Opens from the League end-of-game block,
+//! Automatic post-game review (Wave 2 v2). Opens from the League end-of-game block,
 //! then fills the LP change when the ranked notification arrives.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, ObjectFit, div, img, prelude::*, px};
+use gpui::{AnyElement, Context, CursorStyle, FontWeight, ObjectFit, Window, div, img, prelude::*, px};
 use yumyum_core::{
-    PostGameBadge, PostGamePlayer, PostGameSummary, PostGameTeam, compute_cs_per_min,
+    GameflowPhase, PostGameBadge, PostGamePlayer, PostGameSummary, PostGameTeam,
+    compute_cs_per_min, compute_kda_ratio,
 };
 
 use crate::icons::{IconKey, resolve_champion_key};
 use crate::state::AppState;
-use crate::theme;
-use crate::ui::charts::{score_ring_badge, win_probability_track};
+use crate::theme::{self, Objective, TagTone};
+use crate::ui::charts::{score_ring, win_probability_track_h};
 use crate::ui::format::{format_duration, format_gold};
+use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::main_window::MainWindowView;
-use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
+use crate::ui::shadcn::{self, ButtonVariant, SB_COLS};
 use crate::ui::t;
 
-pub fn post_game_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
+pub fn post_game_view(
+    view: &MainWindowView,
+    window: &Window,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
     let model = {
         let state = view.state.read(cx);
         PostGameModel::from_state(state)
     };
+    let content_w = (f32::from(window.viewport_size().width) - 236.0).max(320.0);
+
     div()
         .id("post-game-scroll")
-        .flex()
-        .flex_col()
         .size_full()
-        .min_w(px(0.))
-        .gap(px(12.))
         .overflow_y_scroll()
-        .child(match &model.summary {
-            Some(summary) => hero(&model, summary, cx),
-            None => empty_state(cx),
-        })
-        .when_some(model.summary.as_ref(), |page, summary| {
-            page.child(comparison(summary))
-                .child(scoreboards(&model, summary, cx))
-        })
+        .child(
+            div()
+                .w_full()
+                .max_w(px(1124.))
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(match &model.summary {
+                    Some(summary) => div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(hero(&model, summary, content_w, cx))
+                        .child(comparison(summary, content_w))
+                        .child(scoreboard(&model, summary, cx))
+                        .into_any_element(),
+                    None if model.waiting_for_stats => loading_state(),
+                    None => empty_state(cx),
+                }),
+        )
         .into_any_element()
 }
 
 struct PostGameModel {
     summary: Option<PostGameSummary>,
     sandbox: bool,
+    waiting_for_stats: bool,
     champions: HashMap<u32, PathBuf>,
     items: HashMap<u32, PathBuf>,
     rank_icon: Option<PathBuf>,
@@ -52,10 +71,13 @@ struct PostGameModel {
 
 impl PostGameModel {
     fn from_state(state: &AppState) -> Self {
+        let waiting_for_stats =
+            state.gameflow_phase == GameflowPhase::WaitingForStats && state.post_game.is_none();
         let Some(summary) = state.post_game.clone() else {
             return Self {
                 summary: None,
                 sandbox: false,
+                waiting_for_stats,
                 champions: HashMap::new(),
                 items: HashMap::new(),
                 rank_icon: None,
@@ -96,6 +118,7 @@ impl PostGameModel {
         Self {
             summary: Some(summary),
             sandbox: state.post_game_sandbox,
+            waiting_for_stats,
             champions,
             items,
             rank_icon,
@@ -113,33 +136,55 @@ impl PostGameModel {
 
 fn empty_state(cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
-        .flex_1()
         .w_full()
-        .min_h(px(280.))
+        .min_h(px(320.))
         .flex()
         .items_center()
         .justify_center()
+        .child(shadcn::empty_state(
+            "No match to review",
+            "Your last game appears here when it ends.",
+            Some(shadcn::button(
+                "post-game-sample",
+                "Preview Sample Post-Game",
+                ButtonVariant::Secondary,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.open_post_game_sample(cx));
+                }),
+            )),
+        ))
+        .into_any_element()
+}
+
+fn loading_state() -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
         .child(
             shadcn::card()
-                .w(px(460.))
-                .max_w_full()
-                .p(px(20.))
+                .h(px(88.))
+                .px(px(20.))
+                .flex()
+                .items_center()
+                .gap(px(24.))
+                .child(shadcn::skeleton("pg-skel-avatar", 52., 52., 999.))
+                .child(shadcn::skeleton("pg-skel-id", 180., 36., 6.))
+                .child(shadcn::skeleton("pg-skel-lp", 110., 36., 6.))
+                .child(shadcn::skeleton("pg-skel-ring", 64., 64., 999.))
+                .child(shadcn::skeleton("pg-skel-stats", 240., 36., 6.)),
+        )
+        .child(
+            shadcn::card()
+                .p(px(16.))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
-                .child(shadcn::card_title("No match to review"))
-                .child(shadcn::card_description(
-                    "After a League game this screen opens on its own, with the scoreboard and the ranked LP change.",
-                ))
-                .child(shadcn::button(
-                    "post-game-sample",
-                    "Preview Sample Post-Game",
-                    ButtonVariant::Primary,
-                    cx.listener(|this, _, _, cx| {
-                        this.state
-                            .update(cx, |state, cx| state.open_post_game_sample(cx));
-                    }),
-                )),
+                .gap(px(6.))
+                .children((0..6usize).map(|i| {
+                    shadcn::skeleton(("pg-skel-row", i), 900., 36., 4.)
+                })),
         )
         .into_any_element()
 }
@@ -147,38 +192,124 @@ fn empty_state(cx: &mut Context<MainWindowView>) -> AnyElement {
 fn hero(
     model: &PostGameModel,
     summary: &PostGameSummary,
+    content_w: f32,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let player = summary
         .local_player()
         .or_else(|| summary.teams[0].players.first());
     let outcome = summary.outcome_label();
-    let outcome_color = if summary.is_remake {
-        theme::text_muted()
+    let outcome_color = theme::outcome_ink(summary.win, summary.is_remake);
+    let tint = if summary.is_remake {
+        theme::remake_tint()
     } else if summary.win {
-        theme::profile_win()
+        theme::win_tint()
     } else {
-        theme::profile_loss()
+        theme::loss_tint()
     };
+    let show_lp = summary.queue.is_ranked() && !summary.is_remake;
+    let narrow = content_w < 980.0;
+
+    let action_btn = {
+        let riot_id = summary
+            .local_riot_id
+            .clone()
+            .or_else(|| player.map(|p| p.riot_id.clone()))
+            .unwrap_or_default();
+        if model.sandbox {
+            shadcn::button_sm(
+                "post-game-exit-sample",
+                "Exit sample",
+                ButtonVariant::Secondary,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |state, cx| state.clear_post_game(cx));
+                }),
+            )
+        } else {
+            shadcn::button_sm(
+                "post-game-open-profile",
+                "Open profile",
+                ButtonVariant::Primary,
+                cx.listener(move |this, _, _, cx| {
+                    let riot_id = riot_id.clone();
+                    this.state
+                        .update(cx, |state, cx| state.open_post_game_profile(&riot_id, cx));
+                }),
+            )
+        }
+    };
+
+    let ring_el = player.map(|p| {
+        let ring_color = if summary.is_remake {
+            theme::muted_fg()
+        } else {
+            outcome_color
+        };
+        div()
+            .w(px(96.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(score_ring(p.carry_score, 64., ring_color))
+    });
+
     shadcn::card()
-        .p(px(16.))
         .w_full()
         .min_w(px(0.))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(16.))
-        .child(hero_identity(
-            model,
-            summary,
-            player,
-            outcome,
-            outcome_color,
-        ))
-        .when(summary.queue.is_ranked() && !summary.is_remake, |card| {
-            card.child(lp_readout(model, summary))
-        })
-        .child(hero_score(model, summary, player, cx))
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .bg(tint)
+                .px(px(20.))
+                .when(!narrow, |row| row.h(px(88.)).flex().items_center())
+                .when(narrow, |row| {
+                    row.py(px(14.)).flex().flex_wrap().items_center().gap(px(16.))
+                })
+                // Zone 1: Identity
+                .child(hero_identity(
+                    model,
+                    summary,
+                    player,
+                    outcome,
+                    outcome_color,
+                ))
+                // Zone 2: LP (only for ranked non-remake)
+                .when(show_lp, |row| {
+                    row.when(!narrow, |r| r.child(hero_divider()))
+                        .child(lp_zone(model, summary))
+                })
+                // Zone 3: Score ring
+                .when_some(ring_el, |row, ring| {
+                    row.when(!narrow, |r| r.child(hero_divider())).child(ring)
+                })
+                // Zone 4: Stats + action button
+                .when(!narrow, |r| r.child(hero_divider()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(240.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.))
+                        .when_some(player, |row, p| {
+                            row.child(stat_strip(p, summary.duration_secs))
+                        })
+                        .child(action_btn),
+                ),
+        )
+        .into_any_element()
+}
+
+fn hero_divider() -> AnyElement {
+    div()
+        .mx(px(20.))
+        .w(px(1.))
+        .h(px(48.))
+        .bg(theme::border_subtle())
+        .flex_shrink_0()
         .into_any_element()
 }
 
@@ -190,84 +321,154 @@ fn hero_identity(
     outcome_color: gpui::Rgba,
 ) -> AnyElement {
     let champion = player
-        .map(|player| player.champion_name.clone())
+        .map(|p| p.champion_name.clone())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "Champion".to_string());
-    let champion_id = player.map(|player| player.champion_id).unwrap_or(0);
+    let champion_id = player.map(|p| p.champion_id).unwrap_or(0);
+    let level = player.map(|p| p.level).unwrap_or(0);
+    let badge = player.and_then(|p| p.badge);
+
     div()
+        .flex_1()
+        .min_w(px(240.))
         .flex()
         .items_center()
-        .gap(px(12.))
-        .min_w(px(220.))
-        .flex_1()
-        .child(portrait(model.champion(champion_id), 56., 8.))
+        .gap(px(14.))
+        .child(
+            div()
+                .relative()
+                .w(px(52.))
+                .h(px(52.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(999.))
+                        .overflow_hidden()
+                        .border(px(2.))
+                        .border_color(outcome_color)
+                        .bg(theme::muted_bg())
+                        .when_some(model.champion(champion_id), |box_el, path| {
+                            box_el.child(
+                                img(path.clone()).size_full().object_fit(ObjectFit::Cover),
+                            )
+                        }),
+                )
+                .when(level > 0, |wrap| {
+                    wrap.child(
+                        div()
+                            .absolute()
+                            .right(px(-2.))
+                            .bottom(px(-2.))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded(px(999.))
+                            .bg(theme::secondary())
+                            .border_1()
+                            .border_color(theme::card_bg())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(theme::mono())
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::foreground())
+                            .child(t(level.to_string())),
+                    )
+                }),
+        )
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(3.))
                 .min_w(px(0.))
-                .child(
-                    div()
-                        .text_size(px(22.))
-                        .line_height(px(26.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(outcome_color)
-                        .child(t(outcome)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .truncate()
-                        .child(t(champion)),
-                )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .flex_wrap()
-                        .child(shadcn::badge(
-                            summary.queue.label(),
-                            BadgeVariant::Secondary,
-                        ))
-                        .child(shadcn::badge(
-                            format_duration(summary.duration_secs),
-                            BadgeVariant::Outline,
-                        ))
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(22.))
+                                .line_height(px(24.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(outcome_color)
+                                .child(t(outcome)),
+                        )
+                        .when_some(badge, |row, b| row.child(award_pill(b)))
                         .when(model.sandbox, |row| {
-                            row.child(shadcn::badge("Sample", BadgeVariant::Outline))
+                            row.child(shadcn::tag_pill("Sample", TagTone::Neutral))
                         }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::muted_fg())
+                        .truncate()
+                        .child(t(format!(
+                            "{champion} · {} · {}",
+                            summary.queue.label(),
+                            format_duration(summary.duration_secs)
+                        ))),
                 ),
         )
         .into_any_element()
 }
 
-fn lp_readout(model: &PostGameModel, summary: &PostGameSummary) -> AnyElement {
-    let (text, color) = match summary.lp_delta {
-        Some(delta) if delta > 0 => (format!("+{delta} LP"), theme::profile_win()),
-        Some(delta) if delta < 0 => (format!("{delta} LP"), theme::profile_loss()),
-        Some(_) => ("0 LP".to_string(), theme::text_muted()),
-        None if summary.lp_pending => ("Fetching LP...".to_string(), theme::text_muted()),
-        None => ("0 LP".to_string(), theme::text_muted()),
+fn lp_zone(model: &PostGameModel, summary: &PostGameSummary) -> AnyElement {
+    if summary.lp_delta.is_none() && summary.lp_pending {
+        return div()
+            .w(px(180.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(shadcn::skeleton("pg-lp-skel", 88., 22., 5.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::muted_fg())
+                    .child(t("Fetching LP…")),
+            )
+            .into_any_element();
+    }
+
+    let (text, color, trend_glyph) = match summary.lp_delta {
+        Some(delta) if delta > 0 => (
+            format!("+{delta} LP"),
+            theme::profile_win(),
+            Some(Glyph::TrendUp),
+        ),
+        Some(delta) if delta < 0 => (
+            format!("{delta} LP"),
+            theme::profile_loss(),
+            Some(Glyph::TrendDown),
+        ),
+        _ => ("0 LP".to_string(), theme::muted_fg(), None),
     };
+
     div()
+        .w(px(180.))
+        .flex_shrink_0()
         .flex()
         .flex_col()
-        .items_center()
-        .justify_center()
         .gap(px(4.))
-        .min_w(px(160.))
-        .flex_1()
         .child(
             div()
-                .text_size(px(28.))
-                .line_height(px(32.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(color)
-                .child(t(text)),
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(22.))
+                        .line_height(px(24.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color)
+                        .child(t(text)),
+                )
+                .when_some(trend_glyph, |row, g| row.child(glyph(g, 16., color))),
         )
         .when_some(summary.local_rank.as_ref(), |col, rank| {
             col.child(
@@ -275,13 +476,18 @@ fn lp_readout(model: &PostGameModel, summary: &PostGameSummary) -> AnyElement {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .when(model.rank_icon.is_some(), |row| {
-                        row.child(portrait(model.rank_icon.as_ref(), 18., 4.))
+                    .when_some(model.rank_icon.as_ref(), |row, path| {
+                        row.child(
+                            div().w(px(16.)).h(px(16.)).flex_shrink_0().child(
+                                img(path.clone()).size_full().object_fit(ObjectFit::Contain),
+                            ),
+                        )
                     })
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
+                            .text_size(px(12.))
+                            .text_color(theme::muted_fg())
+                            .truncate()
                             .child(t(rank.display_rank())),
                     ),
             )
@@ -289,292 +495,293 @@ fn lp_readout(model: &PostGameModel, summary: &PostGameSummary) -> AnyElement {
         .into_any_element()
 }
 
-fn hero_score(
-    model: &PostGameModel,
-    summary: &PostGameSummary,
-    player: Option<&PostGamePlayer>,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    let sandbox = model.sandbox;
-    let riot_id = summary
-        .local_riot_id
-        .clone()
-        .or_else(|| player.map(|player| player.riot_id.clone()))
-        .unwrap_or_default();
-    div()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(px(8.))
-        .min_w(px(240.))
-        .flex_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .when_some(player, |row, player| {
-                    row.child(score_ring_badge(
-                        player.carry_score,
-                        summary.win && !summary.is_remake,
-                    ))
-                    .when_some(player.badge, |row, badge| row.child(award_badge(badge)))
-                }),
-        )
-        .when_some(player, |col, player| {
-            col.child(stat_strip(player, summary.duration_secs))
-        })
-        .child(if sandbox {
-            shadcn::button(
-                "post-game-exit-sample",
-                "Exit sample",
-                ButtonVariant::Secondary,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |state, cx| state.clear_post_game(cx));
-                }),
-            )
-        } else {
-            shadcn::button(
-                "post-game-open-profile",
-                "Open profile",
-                ButtonVariant::Primary,
-                cx.listener(move |this, _, _, cx| {
-                    let riot_id = riot_id.clone();
-                    this.state
-                        .update(cx, |state, cx| state.open_post_game_profile(&riot_id, cx));
-                }),
-            )
-        })
-        .into_any_element()
-}
-
 fn stat_strip(player: &PostGamePlayer, duration_secs: u32) -> AnyElement {
     let cs_per_min = compute_cs_per_min(player.cs, duration_secs);
+    let kda_ratio = compute_kda_ratio(
+        player.kills as f32,
+        player.deaths as f32,
+        player.assists as f32,
+    );
     div()
         .flex()
-        .gap(px(14.))
-        .child(stat_cell(
-            "KDA",
-            format!("{} / {} / {}", player.kills, player.deaths, player.assists),
-        ))
-        .child(stat_cell(
-            "CS",
-            format!("{cs} ({cs_per_min:.1}/min)", cs = player.cs),
-        ))
-        .child(stat_cell("Damage", format_gold(player.damage_dealt)))
-        .child(stat_cell("Vision", player.vision_score.to_string()))
-        .into_any_element()
-}
-
-fn stat_cell(label: &str, value: String) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .text_color(theme::text_muted())
-                .child(t(label.to_string())),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
-                .child(t(value)),
-        )
-        .into_any_element()
-}
-
-fn comparison(summary: &PostGameSummary) -> AnyElement {
-    let order = &summary.teams[0];
-    let chaos = &summary.teams[1];
-    shadcn::card()
-        .p(px(16.))
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
+        .items_start()
+        .flex_wrap()
+        .gap(px(20.))
         .child(
             div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .child(side_label("Order", true, order.win, summary.is_remake))
+                .flex_col()
+                .gap(px(3.))
+                .child(stat_label("KDA"))
+                .child(stat_value(format!(
+                    "{} / {} / {}",
+                    player.kills, player.deaths, player.assists
+                )))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(t("Team comparison")),
-                )
-                .child(side_label("Chaos", false, chaos.win, summary.is_remake)),
+                        .font_family(theme::mono())
+                        .text_size(px(11.))
+                        .text_color(theme::muted_fg())
+                        .child(t(format!("{kda_ratio:.2}"))),
+                ),
         )
-        .child(compare_row("Kills", order.kills, chaos.kills, false))
-        .child(compare_row("Gold", order.gold, chaos.gold, true))
-        .child(compare_row(
-            "Damage",
-            order.damage_dealt,
-            chaos.damage_dealt,
-            true,
-        ))
-        .child(compare_row(
-            "Vision",
-            order.vision_score,
-            chaos.vision_score,
-            false,
-        ))
-        .child(shadcn::separator())
-        .child(objectives_row(order, chaos))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(stat_label("CS"))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(4.))
+                        .child(stat_value(player.cs.to_string()))
+                        .child(
+                            div()
+                                .font_family(theme::mono())
+                                .text_size(px(12.))
+                                .text_color(theme::muted_fg())
+                                .child(t(format!("({cs_per_min:.1}/m)"))),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(stat_label("DMG"))
+                .child(stat_value(format_gold(player.damage_dealt))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(stat_label("Vision"))
+                .child(stat_value(player.vision_score.to_string())),
+        )
         .into_any_element()
 }
 
-fn side_label(name: &'static str, order: bool, win: bool, remake: bool) -> AnyElement {
-    let result = if remake {
-        "Remake"
-    } else if win {
-        "Victory"
-    } else {
-        "Defeat"
-    };
+fn stat_label(label: &'static str) -> AnyElement {
     div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(if order {
-                    theme::blue_order()
-                } else {
-                    theme::red_chaos()
-                })
-                .child(t(name)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(if remake {
-                    theme::text_muted()
-                } else if win {
-                    theme::profile_win()
-                } else {
-                    theme::profile_loss()
-                })
-                .child(t(result)),
-        )
+        .text_size(px(11.))
+        .text_color(theme::muted_fg())
+        .child(t(label))
         .into_any_element()
 }
 
-fn compare_row(label: &str, order: u32, chaos: u32, compact: bool) -> AnyElement {
+fn stat_value(value: String) -> AnyElement {
+    div()
+        .font_family(theme::mono())
+        .text_size(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::foreground())
+        .whitespace_nowrap()
+        .child(t(value))
+        .into_any_element()
+}
+
+fn comparison(summary: &PostGameSummary, content_w: f32) -> AnyElement {
+    let order = &summary.teams[0];
+    let chaos = &summary.teams[1];
+    let narrow = content_w < 900.0;
+
+    let metrics_grid = div()
+        .flex_1()
+        .min_w(px(300.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(16.))
+                .child(compare_cell("KILLS", order.kills, chaos.kills, false))
+                .child(compare_cell("GOLD", order.gold, chaos.gold, true)),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(16.))
+                .child(compare_cell(
+                    "DAMAGE",
+                    order.damage_dealt,
+                    chaos.damage_dealt,
+                    true,
+                ))
+                .child(compare_cell(
+                    "VISION",
+                    order.vision_score,
+                    chaos.vision_score,
+                    false,
+                )),
+        );
+
+    let objectives = objectives_row(order, chaos);
+
+    let card = shadcn::card()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(px(104.))
+        .p(px(16.));
+    if !narrow {
+        card.flex()
+            .items_center()
+            .gap(px(24.))
+            .child(metrics_grid)
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(64.))
+                    .bg(theme::border_subtle())
+                    .flex_shrink_0(),
+            )
+            .child(objectives)
+            .into_any_element()
+    } else {
+        card.flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(metrics_grid)
+            .child(shadcn::separator())
+            .child(objectives)
+            .into_any_element()
+    }
+}
+
+fn compare_cell(label: &'static str, order: u32, chaos: u32, compact: bool) -> AnyElement {
     let total = order.saturating_add(chaos);
     let share = if total == 0 {
         0.5
     } else {
         order as f32 / total as f32
     };
-    let order_text = if compact {
+    let left_txt = if compact {
         format_gold(order)
     } else {
         order.to_string()
     };
-    let chaos_text = if compact {
+    let right_txt = if compact {
         format_gold(chaos)
     } else {
         chaos.to_string()
     };
+
     div()
+        .flex_1()
+        .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(5.))
         .child(
             div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::subtle_fg())
+                .child(t(label)),
+        )
+        .child(
+            div()
+                .w_full()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(metric_value(order_text, theme::blue_order()))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(t(label.to_string())),
+                        .flex_shrink_0()
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
+                        .child(t(left_txt)),
                 )
-                .child(metric_value(chaos_text, theme::red_chaos())),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(40.))
+                        .mx(px(10.))
+                        .child(win_probability_track_h(share, 6.0)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
+                        .child(t(right_txt)),
+                ),
         )
-        .child(win_probability_track(share))
-        .into_any_element()
-}
-
-fn metric_value(text: String, color: gpui::Rgba) -> AnyElement {
-    div()
-        .min_w(px(48.))
-        .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(color)
-        .child(t(text))
         .into_any_element()
 }
 
 fn objectives_row(order: &PostGameTeam, chaos: &PostGameTeam) -> AnyElement {
     div()
+        .flex_1()
+        .min_w(px(260.))
         .flex()
-        .flex_wrap()
-        .gap(px(16.))
+        .items_center()
+        .justify_between()
         .child(objective_cell(
-            "Turrets",
+            Glyph::Castle,
+            Objective::Turret,
             order.objectives.turrets,
             chaos.objectives.turrets,
         ))
         .child(objective_cell(
-            "Dragons",
+            Glyph::Flame,
+            Objective::Dragon,
             order.objectives.dragons,
             chaos.objectives.dragons,
         ))
         .child(objective_cell(
-            "Barons",
+            Glyph::Crown,
+            Objective::Baron,
             order.objectives.barons,
             chaos.objectives.barons,
         ))
         .child(objective_cell(
-            "Heralds",
+            Glyph::Eye,
+            Objective::Herald,
             order.objectives.heralds,
             chaos.objectives.heralds,
         ))
         .child(objective_cell(
-            "Inhibitors",
+            Glyph::Gem,
+            Objective::Inhibitor,
             order.objectives.inhibitors,
             chaos.objectives.inhibitors,
         ))
         .into_any_element()
 }
 
-fn objective_cell(label: &str, order: u32, chaos: u32) -> AnyElement {
+fn objective_cell(g: Glyph, objective: Objective, order: u32, chaos: u32) -> AnyElement {
     div()
+        .flex_1()
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .text_size(px(10.))
-                .line_height(px(12.))
-                .text_color(theme::text_muted())
-                .child(t(label.to_string())),
-        )
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .child(glyph(g, 20., theme::objective_ink(objective)))
         .child(
             div()
                 .flex()
-                .gap(px(8.))
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .items_center()
+                .gap(px(4.))
+                .font_family(theme::mono())
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(
                     div()
                         .text_color(theme::blue_order())
                         .child(t(order.to_string())),
                 )
+                .child(div().text_color(theme::subtle_fg()).child(t("-")))
                 .child(
                     div()
                         .text_color(theme::red_chaos())
@@ -584,7 +791,7 @@ fn objective_cell(label: &str, order: u32, chaos: u32) -> AnyElement {
         .into_any_element()
 }
 
-fn scoreboards(
+fn scoreboard(
     model: &PostGameModel,
     summary: &PostGameSummary,
     cx: &mut Context<MainWindowView>,
@@ -597,54 +804,52 @@ fn scoreboards(
         .max()
         .unwrap_or(1)
         .max(1);
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .w_full()
-        .min_w(px(0.))
-        .child(team_table(model, summary, 0, max_damage, cx))
-        .child(team_table(model, summary, 1, max_damage, cx))
-        .into_any_element()
-}
 
-fn team_table(
-    model: &PostGameModel,
-    summary: &PostGameSummary,
-    team_index: usize,
-    max_damage: u32,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    let team = &summary.teams[team_index];
-    let order = team_index == 0;
+    let local_team_idx = summary
+        .teams
+        .iter()
+        .position(|team| team.players.iter().any(|p| p.is_local))
+        .unwrap_or(0);
+    let team_order = if local_team_idx == 1 { [1, 0] } else { [0, 1] };
+
+    let mut rows = Vec::with_capacity(14);
+    rows.push(table_head());
+
+    for (t_pos, team_index) in team_order.into_iter().enumerate() {
+        let team = &summary.teams[team_index];
+        rows.push(team_band(team_index == 0, team.win, summary.is_remake));
+        let count = team.players.len();
+        for (idx, player) in team.players.iter().enumerate() {
+            let is_last = t_pos == 1 && idx + 1 == count;
+            rows.push(player_row(
+                model,
+                summary,
+                team_index,
+                idx,
+                player,
+                max_damage,
+                is_last,
+                cx,
+            ));
+        }
+    }
+
     shadcn::card()
-        .p(px(12.))
         .w_full()
         .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(side_label(
-            if order { "Order" } else { "Chaos" },
-            order,
-            team.win,
-            summary.is_remake,
-        ))
+        .overflow_hidden()
         .child(
             div()
-                .id(("post-game-team", team_index))
+                .id("post-game-scoreboard-scroll")
                 .w_full()
                 .overflow_x_scroll()
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(940.))
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
-                        .min_w(px(940.))
-                        .child(table_head())
-                        .children(team.players.iter().enumerate().map(|(index, player)| {
-                            player_row(model, summary, team_index, index, player, max_damage, cx)
-                        })),
+                        .children(rows),
                 ),
         )
         .into_any_element()
@@ -652,33 +857,87 @@ fn team_table(
 
 fn table_head() -> AnyElement {
     div()
+        .w_full()
+        .h(px(36.))
+        .px(px(16.))
+        .bg(theme::with_alpha(theme::palette().secondary, 0.55))
+        .border_b_1()
+        .border_color(theme::border_subtle())
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(px(22.))
-        .text_size(px(10.))
-        .line_height(px(12.))
-        .text_color(theme::text_muted())
-        .child(head_cell("Player", 196.))
-        .child(head_cell("Level", 36.))
-        .child(head_cell("KDA", 84.))
-        .child(head_cell("CS", 72.))
-        .child(head_cell("Damage", 108.))
-        .child(head_cell("Vision", 48.))
-        .child(head_cell("Gold", 48.))
-        .child(head_cell("Items", 176.))
-        .child(head_cell("Score", 96.))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::muted_fg())
+        .child(div().flex_1().min_w(px(160.)).child(t("Player")))
+        .child(head_cell("Level", SB_COLS.level))
+        .child(head_cell("KDA", SB_COLS.kda))
+        .child(head_cell("CS", SB_COLS.cs))
+        .child(head_cell("Damage", SB_COLS.damage))
+        .child(head_cell("Vision", SB_COLS.vision))
+        .child(head_cell("Gold", SB_COLS.gold))
+        .child(head_cell("Items", SB_COLS.items))
+        .child(head_cell("Score", SB_COLS.score))
         .into_any_element()
 }
 
-fn head_cell(label: &str, width: f32) -> AnyElement {
+fn head_cell(label: &'static str, width: f32) -> AnyElement {
     div()
         .w(px(width))
         .flex_shrink_0()
-        .child(t(label.to_string()))
+        .child(t(label))
         .into_any_element()
 }
 
+fn team_band(order: bool, win: bool, remake: bool) -> AnyElement {
+    let side = if order { "Order" } else { "Chaos" };
+    let result = if remake {
+        "Remake"
+    } else if win {
+        "Victory"
+    } else {
+        "Defeat"
+    };
+    let dot_col = if order {
+        theme::blue_order()
+    } else {
+        theme::red_chaos()
+    };
+    let text_col = if remake {
+        theme::muted_fg()
+    } else {
+        theme::outcome_ink(win, false)
+    };
+
+    div()
+        .w_full()
+        .h(px(32.))
+        .px(px(16.))
+        .bg(theme::with_alpha(theme::palette().background, 0.35))
+        .border_b_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .w(px(7.))
+                .h(px(7.))
+                .rounded(px(999.))
+                .bg(dot_col)
+                .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(text_col)
+                .child(t(format!("{side} · {result}"))),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn player_row(
     model: &PostGameModel,
     summary: &PostGameSummary,
@@ -686,6 +945,7 @@ fn player_row(
     index: usize,
     player: &PostGamePlayer,
     max_damage: u32,
+    last: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let local = player.is_local;
@@ -698,33 +958,55 @@ fn player_row(
     };
     let riot_id = player.riot_id.clone();
     let cs_per_min = compute_cs_per_min(player.cs, summary.duration_secs);
-    let damage_pct = player.damage_dealt as f32 / max_damage as f32 * 100.0;
+    let damage_frac = (player.damage_dealt as f32 / max_damage as f32).clamp(0.0, 1.0);
+    let team_ink = if team_index == 0 {
+        theme::blue_order()
+    } else {
+        theme::red_chaos()
+    };
+    let hover_bg = theme::with_alpha(theme::palette().accent, 0.55);
+
     div()
+        .relative()
+        .w_full()
+        .h(px(40.))
+        .px(px(16.))
         .flex()
         .items_center()
         .gap(px(8.))
-        .min_h(px(44.))
-        .py(px(4.))
-        .px(px(4.))
-        .rounded(px(6.))
-        .when(local, |row| row.bg(theme::elevated()))
+        .when(!last, |row| {
+            row.border_b_1().border_color(theme::border_subtle())
+        })
+        .when(local, |row| {
+            row.bg(theme::with_alpha(theme::palette().primary, 0.10))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(theme::primary()),
+                )
+        })
+        .hover(move |style| style.bg(hover_bg))
+        // Player
         .child(
             div()
-                .w(px(196.))
-                .flex_shrink_0()
+                .flex_1()
+                .min_w(px(160.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .min_w(px(0.))
-                .child(portrait(model.champion(player.champion_id), 28., 4.))
+                .child(portrait(model.champion(player.champion_id), 24., 999.))
                 .child(
                     div()
                         .id(("post-game-player", team_index * 8 + index))
                         .min_w(px(0.))
                         .flex_1()
                         .overflow_hidden()
-                        .cursor(gpui::CursorStyle::PointingHand)
-                        .hover(|style| style.text_color(theme::text_primary()))
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|style| style.underline())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let riot_id = riot_id.clone();
                             this.state
@@ -732,121 +1014,156 @@ fn player_row(
                         }))
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(if local {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(theme::text_primary())
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::foreground())
                                 .truncate()
                                 .child(t(name)),
                         ),
                 ),
         )
-        .child(fixed_text(36., player.level.to_string()))
-        .child(fixed_text(
-            84.,
-            format!("{} / {} / {}", player.kills, player.deaths, player.assists),
-        ))
+        // Level
         .child(
             div()
-                .w(px(72.))
+                .w(px(SB_COLS.level))
+                .flex_shrink_0()
+                .font_family(theme::mono())
+                .text_size(px(12.))
+                .text_color(theme::muted_fg())
+                .child(t(player.level.to_string())),
+        )
+        // KDA
+        .child(
+            div()
+                .w(px(SB_COLS.kda))
+                .flex_shrink_0()
+                .font_family(theme::mono())
+                .text_size(px(12.))
+                .text_color(theme::foreground())
+                .child(t(format!(
+                    "{} / {} / {}",
+                    player.kills, player.deaths, player.assists
+                ))),
+        )
+        // CS
+        .child(
+            div()
+                .w(px(SB_COLS.cs))
                 .flex_shrink_0()
                 .flex()
-                .flex_col()
+                .items_baseline()
+                .gap(px(4.))
+                .font_family(theme::mono())
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::text_primary())
+                        .text_size(px(12.))
+                        .text_color(theme::foreground())
                         .child(t(player.cs.to_string())),
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .line_height(px(12.))
-                        .text_color(theme::text_muted())
-                        .child(t(format!("{cs_per_min:.1}/min"))),
+                        .text_size(px(11.))
+                        .text_color(theme::muted_fg())
+                        .child(t(format!("({cs_per_min:.1}/m)"))),
                 ),
         )
+        // Damage + micro_bar
         .child(
             div()
-                .w(px(108.))
+                .w(px(SB_COLS.damage))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_primary())
-                        .child(t(format_gold(player.damage_dealt))),
-                )
-                .child(shadcn::progress_bar(
-                    damage_pct,
-                    if team_index == 0 {
-                        theme::blue_order()
-                    } else {
-                        theme::red_chaos()
-                    },
-                )),
-        )
-        .child(fixed_text(48., player.vision_score.to_string()))
-        .child(fixed_text(48., format_gold(player.gold)))
-        .child(item_row(model, player))
-        .child(
-            div()
-                .w(px(96.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
+                        .font_family(theme::mono())
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
+                        .child(t(format_gold(player.damage_dealt))),
+                )
+                .child(shadcn::micro_bar(damage_frac, team_ink, 96.)),
+        )
+        // Vision
+        .child(
+            div()
+                .w(px(SB_COLS.vision))
+                .flex_shrink_0()
+                .font_family(theme::mono())
+                .text_size(px(12.))
+                .text_color(theme::foreground())
+                .child(t(player.vision_score.to_string())),
+        )
+        // Gold
+        .child(
+            div()
+                .w(px(SB_COLS.gold))
+                .flex_shrink_0()
+                .font_family(theme::mono())
+                .text_size(px(12.))
+                .text_color(theme::foreground())
+                .child(t(format_gold(player.gold))),
+        )
+        // Items (6 + 6px gap + trinket at 22px)
+        .child(item_row(model, player))
+        // Score + badge
+        .child(
+            div()
+                .w(px(SB_COLS.score))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
                         .child(t(player.carry_score.to_string())),
                 )
-                .when_some(player.badge, |row, badge| row.child(award_badge(badge))),
+                .when_some(player.badge, |row, badge| row.child(award_pill(badge))),
         )
-        .into_any_element()
-}
-
-fn fixed_text(width: f32, text: String) -> AnyElement {
-    div()
-        .w(px(width))
-        .flex_shrink_0()
-        .text_xs()
-        .text_color(theme::text_primary())
-        .child(t(text))
         .into_any_element()
 }
 
 fn item_row(model: &PostGameModel, player: &PostGamePlayer) -> AnyElement {
     div()
-        .w(px(176.))
+        .w(px(SB_COLS.items))
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(3.))
         .children(player.items.iter().copied().map(|id| item_slot(model, id)))
+        .child(div().w(px(3.)).flex_shrink_0())
         .child(item_slot(model, player.trinket))
         .into_any_element()
 }
 
 fn item_slot(model: &PostGameModel, id: u32) -> AnyElement {
-    portrait((id > 0).then(|| model.item(id)).flatten(), 20., 3.)
+    let path = (id > 0).then(|| model.item(id)).flatten();
+    div()
+        .w(px(22.))
+        .h(px(22.))
+        .rounded(px(5.))
+        .overflow_hidden()
+        .flex_shrink_0()
+        .bg(theme::muted_bg())
+        .when_some(path, |slot, path| {
+            slot.border_1()
+                .border_color(theme::image_outline())
+                .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+        })
+        .into_any_element()
 }
 
-fn award_badge(badge: PostGameBadge) -> AnyElement {
-    shadcn::badge(
-        badge.label(),
-        match badge {
-            PostGameBadge::Mvp => BadgeVariant::Warning,
-            PostGameBadge::Ace => BadgeVariant::Secondary,
-        },
-    )
+fn award_pill(badge: PostGameBadge) -> AnyElement {
+    let tone = match badge {
+        PostGameBadge::Mvp => TagTone::Gold,
+        PostGameBadge::Ace => TagTone::Primary,
+    };
+    shadcn::tag_pill(badge.label(), tone)
 }
 
 fn portrait(path: Option<&PathBuf>, size: f32, radius: f32) -> AnyElement {
@@ -856,13 +1173,9 @@ fn portrait(path: Option<&PathBuf>, size: f32, radius: f32) -> AnyElement {
         .rounded(px(radius))
         .overflow_hidden()
         .flex_shrink_0()
-        .bg(theme::canvas())
+        .bg(theme::muted_bg())
         .border_1()
-        .border_color(if path.is_some() {
-            theme::image_outline()
-        } else {
-            theme::border()
-        });
+        .border_color(theme::image_outline());
     if let Some(path) = path {
         tile = tile.child(img(path.clone()).size_full().object_fit(ObjectFit::Cover));
     }

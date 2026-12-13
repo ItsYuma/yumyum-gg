@@ -2,6 +2,7 @@
 // console. A parent that passes std handles (`cargo run`) still receives logs.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod assets;
 mod icons;
 mod matrix_io;
 mod shell;
