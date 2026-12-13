@@ -9,7 +9,7 @@ use yumyum_core::{
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::format::{format_one_decimal, format_percent, format_signed, format_signed_one};
-use crate::ui::widgets::t;
+use crate::ui::t;
 
 pub const GOLD_BASE_WIDTH: f32 = 1040.0;
 pub const GOLD_BASE_HEIGHT: f32 = 500.0;
@@ -300,9 +300,9 @@ fn render_scoreboard_gold(
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(alpha_hex(0xE8EEF9, 0.72))
                     .child(t(if preview {
-                        "YumBao.gg · PREVIEW"
+                        "Bao.gg preview"
                     } else {
-                        "YumBao.gg"
+                        "Bao.gg"
                     })),
             ),
     );

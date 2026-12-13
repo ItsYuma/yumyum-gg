@@ -4,10 +4,7 @@ use gpui::{
 };
 
 use crate::theme;
-
-pub fn t(text: impl Into<SharedString>) -> SharedString {
-    text.into()
-}
+pub(crate) use crate::ui::t;
 
 pub fn section_label(text: impl Into<SharedString>) -> AnyElement {
     div()

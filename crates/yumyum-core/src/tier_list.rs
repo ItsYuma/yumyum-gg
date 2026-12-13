@@ -39,7 +39,7 @@ impl TierGrade {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Z => "Z",
+            Self::Z => "S+",
             Self::S => "S",
             Self::A => "A",
             Self::B => "B",
@@ -677,7 +677,7 @@ mod tests {
     fn grades_labels_and_rank_order_put_z_first() {
         assert_eq!(
             TierGrade::ALL.map(TierGrade::label),
-            ["Z", "S", "A", "B", "C", "D"]
+            ["S+", "S", "A", "B", "C", "D"]
         );
         for (index, grade) in TierGrade::ALL.into_iter().enumerate() {
             assert_eq!(grade.rank_order(), index as u8);

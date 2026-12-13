@@ -16,7 +16,7 @@ use crate::ui::charts::{score_ring_badge, win_probability_track};
 use crate::ui::format::{format_duration, format_gold};
 use crate::ui::main_window::MainWindowView;
 use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
-use crate::ui::widgets::t;
+use crate::ui::t;
 
 pub fn post_game_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
     let model = {

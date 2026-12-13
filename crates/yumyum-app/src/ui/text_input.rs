@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::theme;
-use crate::ui::widgets::t;
+use crate::ui::t;
 
 pub struct TextInput {
     element_id: &'static str,
@@ -18,6 +18,7 @@ pub struct TextInput {
     content: String,
     cursor: usize,
     masked: bool,
+    borderless: bool,
     on_change: Option<Box<dyn Fn(&str, &mut App) + 'static>>,
     on_submit: Option<Box<dyn Fn(&str, &mut Window, &mut App) + 'static>>,
 }
@@ -39,9 +40,19 @@ impl TextInput {
             content,
             cursor,
             masked,
+            borderless: false,
             on_change: None,
             on_submit: None,
         }
+    }
+
+    pub fn borderless(mut self) -> Self {
+        self.borderless = true;
+        self
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
     }
 
     pub fn on_change(mut self, callback: impl Fn(&str, &mut App) + 'static) -> Self {
@@ -228,20 +239,26 @@ impl Render for TextInput {
             .track_focus(&self.focus_handle)
             .w_full()
             .h(px(32.))
-            .px(px(10.))
+            .when(!self.borderless, |el| {
+                el.px(px(10.))
+                    .bg(if focused {
+                        theme::card_bg()
+                    } else {
+                        theme::muted_bg()
+                    })
+                    .border_1()
+                    .border_color(if focused {
+                        theme::ring()
+                    } else {
+                        theme::border_subtle()
+                    })
+                    .rounded(px(7.))
+            })
             .flex()
             .items_center()
             .gap(px(0.))
-            .bg(theme::canvas())
-            .border_1()
-            .border_color(if focused {
-                theme::ring()
-            } else {
-                theme::border()
-            })
-            .rounded(px(6.))
             .cursor(CursorStyle::IBeam)
-            .text_sm()
+            .text_xs()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -252,7 +269,7 @@ impl Render for TextInput {
                 this.on_key_down(event, window, cx);
             }))
             .text_color(if placeholder {
-                theme::text_muted()
+                theme::subtle_fg()
             } else {
                 theme::text_primary()
             })

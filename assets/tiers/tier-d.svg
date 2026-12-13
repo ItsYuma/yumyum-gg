@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><title>D tier</title>
+  <defs>
+    <linearGradient id="d1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4A505C"/><stop offset="1" stop-color="#262A32"/></linearGradient>
+  </defs>
+  <path d="M3 2.6 H8.6 L12 5.2 L15.4 2.6 H21 V16.6 L16.2 21.6 H7.8 L3 16.6 Z" fill="url(#d1)"/>
+  <path d="M3 2.6 H8.6 L12 5.2 L15.4 2.6 H21 V16.6 L16.2 21.6 H7.8 L3 16.6 Z" stroke="#AEB6C5" stroke-opacity=".5" stroke-width=".6" stroke-linejoin="miter"/>
+  <path d="M9.6 8.5 H12.6 L14.8 10.7 V13.3 L12.6 15.5 H9.6 Z" stroke="#CDD3DD" stroke-width="1.7" stroke-linejoin="miter" stroke-miterlimit="4" stroke-linecap="butt" transform="translate(0 .6)"/>
+</svg>

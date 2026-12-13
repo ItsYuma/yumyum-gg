@@ -12,7 +12,7 @@ use yumyum_core::{
 
 use crate::theme;
 use crate::ui::shadcn;
-use crate::ui::widgets::t;
+use crate::ui::t;
 
 /// Computes normalized `win_ratio` in `[0.0, 1.0]` for the win-rate donut.
 pub fn donut_win_ratio(wins: u32, losses: u32) -> f32 {

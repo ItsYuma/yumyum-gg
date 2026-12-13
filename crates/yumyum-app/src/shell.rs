@@ -47,6 +47,17 @@ pub(crate) struct LaunchArgs {
 pub(crate) fn launch(args: LaunchArgs) {
     gpui_platform::application().run(move |cx| {
         cx.set_window_appearance(Some(gpui::WindowAppearance::Dark));
+        let mono_family = if cx
+            .text_system()
+            .all_font_names()
+            .iter()
+            .any(|name| name == "Cascadia Mono")
+        {
+            "Cascadia Mono"
+        } else {
+            "Consolas"
+        };
+        crate::theme::set_mono_font(mono_family);
         let LaunchArgs {
             deps,
             events,
@@ -532,7 +543,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
         titlebar: Some(gpui::TitlebarOptions {
-            title: Some("YumBao.gg".into()),
+            title: Some("Bao.gg".into()),
             appears_transparent: true,
             traffic_light_position: None,
         }),

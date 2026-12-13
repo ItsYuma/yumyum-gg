@@ -29,9 +29,9 @@ use crate::state::{AppDeps, AppEvent};
 
 fn main() {
     if let Err(err) = boot() {
-        let message = format!("YumBao.gg failed to start:\n\n{err:#}");
+        let message = format!("Bao.gg failed to start:\n\n{err:#}");
         eprintln!("{message}");
-        yumyum_win32::show_error_dialog("YumBao.gg", &message);
+        yumyum_win32::show_error_dialog("Bao.gg", &message);
         std::process::exit(1);
     }
 }
@@ -112,7 +112,7 @@ fn boot() -> anyhow::Result<()> {
         let _ = window_tx.try_send(AppRuntimeEvent::LeagueWindowChanged(rect));
     });
 
-    tracing::info!("YumBao.gg ready on a 2-thread runtime");
+    tracing::info!("Bao.gg ready on a 2-thread runtime");
     shell::launch(LaunchArgs {
         deps: AppDeps {
             rt: runtime.handle().clone(),
