@@ -26,7 +26,7 @@ use crate::ui::names::summoner_spell_name;
 use crate::ui::rune_editor;
 use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
 use crate::ui::text_input::TextInput;
-use crate::ui::widgets::t;
+use crate::ui::t;
 
 pub fn draft_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
     let model = {
@@ -438,7 +438,7 @@ fn status_banner(model: &DraftModel) -> AnyElement {
                     .text_xs()
                     .text_color(theme::destructive())
                     .child(t(format!(
-                        "OP.GG meta · {}",
+                        "Meta data · {}",
                         model.meta_error.clone().unwrap_or_default()
                     ))),
             )
@@ -1602,7 +1602,7 @@ fn build_panel(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEleme
             .gap(px(6.))
             .child(shadcn::card_title("Build"))
             .child(shadcn::card_description(if model.build_loading {
-                "Loading the OP.GG build for the locked champion."
+                "Loading the build for the locked champion."
             } else if let Some(error) = &model.build_error {
                 error.as_str()
             } else {
@@ -1623,7 +1623,7 @@ fn build_panel(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEleme
             build.role.short_label()
         )))
         .child(shadcn::card_description(format!(
-            "OP.GG {:.1}% WR over {} games",
+            "Build {:.1}% WR over {} games",
             build.win_rate(),
             build.matches
         )))

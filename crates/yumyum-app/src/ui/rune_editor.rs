@@ -8,7 +8,7 @@ use crate::state::AppState;
 use crate::theme;
 use crate::ui::main_window::MainWindowView;
 use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
-use crate::ui::widgets::t;
+use crate::ui::t;
 
 #[derive(Clone, Copy)]
 enum RuneEdit {
@@ -43,7 +43,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(header(scope, modified, cx))
+        .when(modified, |col| col.child(header(scope, cx)))
         .child(
             div()
                 .w_full()
@@ -57,7 +57,7 @@ pub fn render(
         .into_any_element()
 }
 
-fn header(scope: &'static str, modified: bool, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn header(scope: &'static str, cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
         .w_full()
         .min_w(px(0.))
@@ -65,22 +65,13 @@ fn header(scope: &'static str, modified: bool, cx: &mut Context<MainWindowView>)
         .flex_wrap()
         .items_center()
         .gap(px(8.))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::foreground())
-                .child(t("Runes")),
-        )
-        .when(modified, |row| {
-            row.child(shadcn::badge("Edited", BadgeVariant::Secondary))
-                .child(shadcn::button(
-                    SharedString::from(format!("{scope}-rune-reset")),
-                    "Reset",
-                    ButtonVariant::Ghost,
-                    dispatch(RuneEdit::Reset, cx),
-                ))
-        })
+        .child(shadcn::badge("Edited", BadgeVariant::Secondary))
+        .child(shadcn::button_sm(
+            SharedString::from(format!("{scope}-rune-reset")),
+            "Reset",
+            ButtonVariant::Ghost,
+            dispatch(RuneEdit::Reset, cx),
+        ))
         .into_any_element()
 }
 

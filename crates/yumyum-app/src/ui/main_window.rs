@@ -1,23 +1,20 @@
-use std::sync::{Arc, OnceLock};
-
 use gpui::{
-    AnyElement, Context, Entity, Image, ImageFormat, IntoElement, MouseButton, ObjectFit, Render,
-    Subscription, Window, WindowControlArea, div, img, prelude::*, px, rgb,
+    AnyElement, Context, CursorStyle, Entity, FontWeight, IntoElement, MouseButton, ObjectFit,
+    Render, Subscription, Window, WindowControlArea, div, img, prelude::*, px, rgb,
 };
-use yumyum_core::{GameId, GameflowPhase, TftDataProvider};
-use yumyum_providers::{ProfileRoute, StubTftProvider, route_profile};
+use yumyum_core::{GameId, GameflowPhase};
 
 use crate::state::{AppState, AppTab};
 use crate::theme;
 use crate::ui::builds_view::builds_view;
 use crate::ui::draft_view::draft_view;
-use crate::ui::format::{data_source_label, phase_label};
 use crate::ui::live_view::live_view;
 use crate::ui::post_game_view::post_game_view;
 use crate::ui::profile_view::profile_view;
 use crate::ui::settings_view::settings_view;
+use crate::ui::shadcn::{self, ButtonVariant};
 use crate::ui::text_input::TextInput;
-use crate::ui::widgets::{card, muted, section_label, t};
+use crate::ui::{brand_icon, t};
 use crate::update;
 
 pub struct MainWindowView {
@@ -53,6 +50,7 @@ impl MainWindowView {
         let search_submit = state.downgrade();
         let search_input = cx.new(move |cx| {
             TextInput::new("search-riot-id", "Name#TAG", false, search_text, cx)
+                .borderless()
                 .on_change(move |text, cx| {
                     search_state
                         .update(cx, |state, _| state.set_search_text(text))
@@ -60,7 +58,10 @@ impl MainWindowView {
                 })
                 .on_submit(move |_text, _window, cx| {
                     search_submit
-                        .update(cx, |state, cx| state.search_profile(cx))
+                        .update(cx, |state, cx| {
+                            state.set_tab(AppTab::Profile, cx);
+                            state.search_profile(cx);
+                        })
                         .ok();
                 })
         });
@@ -106,13 +107,13 @@ impl MainWindowView {
         });
         let champ_state = state.downgrade();
         let champion_input = cx.new(move |cx| {
-            TextInput::new("build-champion", "Champion", false, champion, cx).on_change(
-                move |text, cx| {
+            TextInput::new("build-champion", "Search champion…", false, champion, cx)
+                .borderless()
+                .on_change(move |text, cx| {
                     champ_state
                         .update(cx, |state, cx| state.set_champion_query(text, cx))
                         .ok();
-                },
-            )
+                })
         });
         let opp_state = state.downgrade();
         let opponent_input = cx.new(move |cx| {
@@ -212,7 +213,7 @@ impl Render for MainWindowView {
                 tab: state.active_tab,
                 region: state.search_region.short_label().to_string(),
                 connected: state.lcu_connected,
-                phase: phase_label(state.gameflow_phase).to_string(),
+                phase: state.gameflow_phase,
                 patch: if state.ddragon_patch.is_empty() {
                     "syncing".into()
                 } else {
@@ -224,11 +225,7 @@ impl Render for MainWindowView {
                 update_ready: update::phase_update_ready(&state.update_phase),
                 in_champ_select: state.gameflow_phase == GameflowPhase::ChampSelect,
                 post_game_ready: state.post_game_unseen(),
-                recent: state
-                    .recent_searches
-                    .iter()
-                    .map(|riot| riot.clone())
-                    .collect(),
+                recent: state.recent_searches.clone(),
             }
         };
 
@@ -254,8 +251,16 @@ impl Render for MainWindowView {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .h_full()
-                                    .p(px(16.))
-                                    .child(body(self, &snapshot, window, cx)),
+                                    .px(px(24.))
+                                    .py(px(20.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(1280.))
+                                            .h_full()
+                                            .mx_auto()
+                                            .child(body(self, &snapshot, window, cx)),
+                                    ),
                             ),
                     ),
             )
@@ -267,7 +272,7 @@ struct TopSnapshot {
     tab: AppTab,
     region: String,
     connected: bool,
-    phase: String,
+    phase: GameflowPhase,
     patch: String,
     preview: bool,
     lp_delta: Option<i32>,
@@ -286,17 +291,17 @@ fn top_bar(
 ) -> impl IntoElement {
     let maximized = window.is_maximized();
     div()
-        .h(px(48.))
+        .h(px(44.))
         .w_full()
         .flex_shrink_0()
         .flex()
         .items_center()
-        .bg(theme::surface())
+        .bg(theme::canvas())
         .border_b_1()
-        .border_color(theme::border())
+        .border_color(theme::border_subtle())
         .window_control_area(WindowControlArea::Drag)
         .child(brand_cluster(snapshot, cx))
-        .child(search_cluster(view, snapshot, cx))
+        .child(search_cluster(view, snapshot, window, cx))
         .child(
             div()
                 .flex_1()
@@ -306,17 +311,6 @@ fn top_bar(
         )
         .child(utility_cluster(snapshot, cx))
         .child(window_controls(maximized))
-}
-
-fn brand_icon() -> Arc<Image> {
-    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    ICON.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../../../assets/yum-bao-icon.png").to_vec(),
-        ))
-    })
-    .clone()
 }
 
 fn brand_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
@@ -333,8 +327,8 @@ fn brand_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> im
                 .gap(px(8.))
                 .child(
                     div()
-                        .w(px(22.))
-                        .h(px(22.))
+                        .w(px(20.))
+                        .h(px(20.))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -346,45 +340,41 @@ fn brand_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> im
                         .flex()
                         .items_baseline()
                         .gap(px(0.))
+                        .text_size(px(13.))
                         .child(
                             div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::foreground())
-                                .child(t("YumBao")),
+                                .child(t("Bao")),
                         )
                         .child(
                             div()
-                                .font_weight(gpui::FontWeight::NORMAL)
-                                .text_color(theme::text_muted())
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(theme::muted_fg())
                                 .child(t(".gg")),
                         ),
                 ),
         )
         .child(
-            div()
+            shadcn::segmented(false)
                 .occlude()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(7.))
-                .bg(theme::canvas())
-                .border_1()
-                .border_color(theme::border())
-                .child(game_button(
+                .child(shadcn::segment(
                     "game-lol",
-                    GameId::Lol,
                     "LoL",
-                    snapshot.game,
-                    cx,
+                    snapshot.game == GameId::Lol,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.set_game(GameId::Lol, cx));
+                    }),
                 ))
-                .child(game_button(
+                .child(shadcn::segment(
                     "game-tft",
-                    GameId::Tft,
                     "TFT",
-                    snapshot.game,
-                    cx,
+                    snapshot.game == GameId::Tft,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.set_game(GameId::Tft, cx));
+                    }),
                 )),
         )
 }
@@ -392,14 +382,27 @@ fn brand_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> im
 fn search_cluster(
     view: &MainWindowView,
     snapshot: &TopSnapshot,
+    window: &Window,
     cx: &mut Context<MainWindowView>,
 ) -> impl IntoElement {
+    let focused = view.search_input.read(cx).is_focused(window);
     div()
         .occlude()
         .flex_1()
-        .max_w(px(440.))
+        .max_w(px(360.))
         .min_w(px(0.))
-        .ml(px(12.))
+        .ml(px(16.))
+        .h(px(32.))
+        .pl(px(10.))
+        .pr(px(6.))
+        .rounded(px(8.))
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(if focused {
+            theme::ring()
+        } else {
+            theme::with_alpha(0x000000, 0.0)
+        })
         .flex()
         .items_center()
         .gap(px(6.))
@@ -409,141 +412,91 @@ fn search_cluster(
                 .min_w(px(0.))
                 .child(view.search_input.clone()),
         )
-        .child(region_button(snapshot, cx))
-        .child(search_button(snapshot, cx))
-}
-
-fn region_button(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
-    div()
-        .id("cycle-region")
-        .h(px(32.))
-        .px(px(10.))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .cursor(gpui::CursorStyle::PointingHand)
-        .bg(theme::canvas())
-        .border_1()
-        .border_color(theme::border())
-        .text_xs()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(theme::text_primary())
-        .hover(|style| style.bg(theme::elevated()))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.cycle_search_region(cx));
-        }))
-        .child(t(snapshot.region.clone()))
-}
-
-fn search_button(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
-    div()
-        .id("search-profile")
-        .h(px(32.))
-        .px(px(14.))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .cursor(gpui::CursorStyle::PointingHand)
-        .bg(theme::primary())
-        .text_color(rgb(theme::palette().primary_foreground))
-        .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .hover(|style| style.bg(theme::with_alpha(theme::palette().primary, 0.88)))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.state.update(cx, |state, cx| {
-                state.set_tab(AppTab::Profile, cx);
-                state.search_profile(cx);
-            });
-        }))
-        .child(t(if snapshot.loading {
-            "Searching"
+        .child(if snapshot.loading {
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .text_color(theme::muted_fg())
+                .child(t("Searching…"))
+                .into_any_element()
         } else {
-            "Search"
-        }))
+            div()
+                .id("cycle-region")
+                .h(px(20.))
+                .px(px(6.))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor(CursorStyle::PointingHand)
+                .bg(theme::accent())
+                .font_family(theme::mono())
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::muted_fg())
+                .hover(|style| style.text_color(theme::foreground()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.cycle_search_region(cx));
+                }))
+                .child(t(snapshot.region.clone()))
+                .into_any_element()
+        })
 }
 
 fn utility_cluster(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
-    let preview_label = if snapshot.preview {
-        "Preview"
-    } else {
-        "Overlays"
-    };
     div()
         .occlude()
         .ml(px(12.))
+        .mr(px(8.))
         .flex()
         .items_center()
         .min_w(px(0.))
         .gap(px(8.))
-        .child(preview_button(snapshot, preview_label, cx))
+        .child(preview_button(snapshot, cx))
         .child(lcu_pill(snapshot, cx))
-        .child(
-            div()
-                .w(px(1.))
-                .h(px(18.))
-                .mx(px(4.))
-                .flex_shrink_0()
-                .bg(theme::border()),
-        )
 }
 
-fn preview_button(
-    snapshot: &TopSnapshot,
-    label: &'static str,
-    cx: &mut Context<MainWindowView>,
-) -> impl IntoElement {
+fn preview_button(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
     div()
         .id("preview-overlays")
-        .h(px(28.))
+        .h(px(26.))
         .px(px(10.))
         .flex()
         .flex_shrink_0()
         .items_center()
-        .gap(px(6.))
-        .rounded(px(6.))
-        .cursor(gpui::CursorStyle::PointingHand)
-        .border_1()
-        .border_color(theme::border())
-        .text_xs()
-        .font_weight(gpui::FontWeight::MEDIUM)
+        .justify_center()
+        .rounded(px(7.))
+        .cursor(CursorStyle::PointingHand)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(if snapshot.preview {
-            theme::text_primary()
+            theme::primary()
         } else {
-            theme::text_muted()
+            theme::muted_fg()
         })
         .hover(|style| {
             style
-                .bg(theme::elevated())
-                .text_color(theme::text_primary())
+                .bg(theme::accent())
+                .text_color(theme::foreground())
         })
         .on_click(cx.listener(|this, _, _, cx| {
             this.state.update(cx, |state, cx| state.toggle_preview(cx));
         }))
-        .child(
-            div()
-                .w(px(6.))
-                .h(px(6.))
-                .rounded(px(999.))
-                .flex_shrink_0()
-                .bg(if snapshot.preview {
-                    theme::primary()
-                } else {
-                    theme::text_muted()
-                }),
-        )
-        .child(t(label))
+        .child(t("Overlays"))
 }
 
 fn lcu_pill(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
     let status = if snapshot.connected {
-        format!("Connected · {}", snapshot.phase)
+        match snapshot.phase {
+            GameflowPhase::ChampSelect => "Champ select".to_string(),
+            GameflowPhase::InProgress => "In game".to_string(),
+            _ if snapshot.patch != "syncing" => format!("Connected · Patch {}", snapshot.patch),
+            _ => "Connected".to_string(),
+        }
     } else {
-        "Waiting".to_string()
+        "Waiting for League".to_string()
     };
     let dot = if snapshot.connected {
         theme::green_win()
@@ -552,19 +505,17 @@ fn lcu_pill(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
     };
     div()
         .id("lcu-open-profile")
-        .h(px(28.))
+        .h(px(26.))
         .px(px(10.))
         .min_w(px(0.))
         .flex()
         .items_center()
         .gap(px(6.))
         .overflow_hidden()
-        .rounded(px(6.))
-        .cursor(gpui::CursorStyle::PointingHand)
-        .bg(theme::canvas())
-        .border_1()
-        .border_color(theme::border())
-        .hover(|style| style.bg(theme::elevated()))
+        .rounded(px(7.))
+        .cursor(CursorStyle::PointingHand)
+        .bg(theme::card_bg())
+        .hover(|style| style.bg(theme::accent()))
         .on_click(cx.listener(|this, _, _, cx| {
             this.state
                 .update(cx, |state, cx| state.open_client_profile(cx));
@@ -587,17 +538,11 @@ fn lcu_pill(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
                 .text_color(theme::text_primary())
                 .child(t(status)),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .child(t(snapshot.patch.clone())),
-        )
         .when_some(snapshot.lp_delta, |row, delta| {
             row.child(
                 div()
                     .flex_shrink_0()
+                    .font_family(theme::mono())
                     .text_xs()
                     .text_color(theme::signed_delta_color(delta))
                     .child(t(format!("{delta:+} LP"))),
@@ -712,56 +657,15 @@ fn restore_glyph() -> AnyElement {
                 .w(px(8.))
                 .h(px(8.))
                 .rounded(px(1.))
-                .bg(theme::surface())
+                .bg(theme::canvas())
                 .border_1()
                 .border_color(theme::text_primary()),
         )
         .into_any_element()
 }
 
-fn game_button(
-    id: &'static str,
-    game: GameId,
-    label: &'static str,
-    current: GameId,
-    cx: &mut Context<MainWindowView>,
-) -> impl IntoElement {
-    let active = game == current;
-    div()
-        .id(id)
-        .h(px(24.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(5.))
-        .cursor(gpui::CursorStyle::PointingHand)
-        .text_xs()
-        .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
-        } else {
-            gpui::FontWeight::MEDIUM
-        })
-        .text_color(if active {
-            theme::text_primary()
-        } else {
-            theme::text_muted()
-        })
-        .when(active, |segment| segment.bg(theme::elevated()))
-        .when(!active, |segment| {
-            segment.hover(|style| {
-                style
-                    .bg(theme::elevated())
-                    .text_color(theme::text_primary())
-            })
-        })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.update(cx, |state, cx| state.set_game(game, cx));
-        }))
-        .child(t(label))
-}
-
 fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl IntoElement {
+    let hover_bg = theme::with_alpha(theme::palette().accent, 0.55);
     let mut recent = Vec::new();
     for (index, riot) in snapshot.recent.iter().enumerate() {
         let riot = riot.clone();
@@ -779,8 +683,8 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
                 .justify_start()
                 .gap(px(4.))
                 .overflow_hidden()
-                .cursor(gpui::CursorStyle::PointingHand)
-                .hover(|style| style.bg(theme::elevated()))
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |style| style.bg(hover_bg))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let riot = riot.clone();
                     this.state
@@ -806,25 +710,25 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         );
     }
     div()
-        .w(px(200.))
+        .w(px(188.))
         .flex_shrink_0()
         .overflow_hidden()
         .h_full()
-        .pt(px(10.))
+        .pt(px(12.))
         .px(px(10.))
         .pb(px(12.))
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .bg(theme::surface())
+        .gap(px(2.))
+        .bg(theme::canvas())
         .border_r_1()
-        .border_color(theme::border())
+        .border_color(theme::border_subtle())
         .child(nav_button(
             "nav-profile",
             "Profile",
             AppTab::Profile,
             snapshot.tab,
-            false,
+            None,
             true,
             false,
             cx,
@@ -834,7 +738,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             "Draft",
             AppTab::Draft,
             snapshot.tab,
-            false,
+            None,
             false,
             snapshot.in_champ_select,
             cx,
@@ -844,7 +748,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             "Live Game",
             AppTab::LiveGame,
             snapshot.tab,
-            false,
+            None,
             false,
             false,
             cx,
@@ -854,7 +758,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             "Post-Game",
             AppTab::PostGame,
             snapshot.tab,
-            snapshot.post_game_ready,
+            snapshot.post_game_ready.then_some("New"),
             false,
             false,
             cx,
@@ -864,7 +768,7 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             "Builds",
             AppTab::Builds,
             snapshot.tab,
-            false,
+            None,
             false,
             false,
             cx,
@@ -874,13 +778,22 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
             "Settings",
             AppTab::Settings,
             snapshot.tab,
-            snapshot.update_ready,
+            snapshot.update_ready.then_some("Update"),
             false,
             false,
             cx,
         ))
         .child(div().flex_1())
-        .child(div().px(px(8.)).pt(px(6.)).child(section_label("RECENT")))
+        .child(
+            div()
+                .px(px(8.))
+                .pt(px(6.))
+                .pb(px(2.))
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::muted_fg())
+                .child(t("Recent")),
+        )
         .child(
             div()
                 .w_full()
@@ -890,47 +803,56 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
                 .children(recent),
         )
         .when(snapshot.recent.is_empty(), |this| {
-            this.child(muted("Searches land here."))
+            this.child(
+                div()
+                    .px(px(8.))
+                    .text_size(px(12.))
+                    .text_color(theme::subtle_fg())
+                    .child(t("No recent searches")),
+            )
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nav_button(
     id: &'static str,
     label: impl Into<gpui::SharedString>,
     tab: AppTab,
     current: AppTab,
-    highlight: bool,
+    badge_text: Option<&'static str>,
     opens_client: bool,
     live: bool,
     cx: &mut Context<MainWindowView>,
 ) -> impl IntoElement {
     let active = tab == current;
+    let hover_bg = theme::with_alpha(theme::palette().accent, 0.55);
     div()
         .id(id)
         .relative()
         .w_full()
-        .h(px(34.))
+        .h(px(32.))
         .px(px(10.))
         .flex()
         .items_center()
         .gap(px(8.))
-        .rounded(px(6.))
-        .cursor(gpui::CursorStyle::PointingHand)
+        .rounded(px(7.))
+        .cursor(CursorStyle::PointingHand)
         .when(active, |row| row.bg(theme::elevated()))
+        .text_size(px(13.))
         .text_color(if active {
-            theme::text_primary()
+            theme::foreground()
         } else {
-            theme::text_muted()
+            theme::muted_fg()
         })
         .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
+            FontWeight::SEMIBOLD
         } else {
-            gpui::FontWeight::NORMAL
+            FontWeight::NORMAL
         })
-        .hover(|style| {
+        .hover(move |style| {
             style
-                .bg(theme::elevated())
-                .text_color(theme::text_primary())
+                .bg(if active { theme::elevated() } else { hover_bg })
+                .text_color(theme::foreground())
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |state, cx| {
@@ -946,7 +868,7 @@ fn nav_button(
                 div()
                     .absolute()
                     .left(px(0.))
-                    .top(px(9.))
+                    .top(px(8.))
                     .w(px(2.5))
                     .h(px(16.))
                     .rounded(px(999.))
@@ -972,7 +894,7 @@ fn nav_button(
                 .whitespace_nowrap()
                 .child(t(label)),
         )
-        .when(highlight, |row| {
+        .when_some(badge_text, |row, text| {
             row.child(
                 div()
                     .flex_shrink_0()
@@ -982,8 +904,8 @@ fn nav_button(
                     .bg(theme::with_alpha(theme::palette().primary, 0.16))
                     .text_color(theme::primary())
                     .text_size(px(10.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(t("New")),
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(t(text)),
             )
         })
 }
@@ -993,13 +915,13 @@ fn body(
     snapshot: &TopSnapshot,
     window: &Window,
     cx: &mut Context<MainWindowView>,
-) -> impl IntoElement {
+) -> AnyElement {
     if snapshot.game == GameId::Tft
         && snapshot.tab != AppTab::Settings
         && snapshot.tab != AppTab::Draft
         && snapshot.tab != AppTab::PostGame
     {
-        return tft_view(view, cx);
+        return tft_empty_state(cx);
     }
     match snapshot.tab {
         AppTab::Profile => profile_view(view, window, cx),
@@ -1011,108 +933,25 @@ fn body(
     }
 }
 
-fn tft_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
-    let (mode, key_set, profile_line, recent) = {
-        let state = view.state.read(cx);
-        let route = route_profile(
-            state.config.data_source_mode,
-            state.provider.riot_key_set(),
-            state.provider.yumyum_api_configured(),
-        );
-        let profile_line = state.current_profile.as_ref().map(|profile| {
-            format!(
-                "{} · level {} · {} · {}",
-                profile.riot_id.display(),
-                profile.summoner_level,
-                profile.source_label,
-                profile.ranks.len()
-            )
-        });
-        (
-            route,
-            state.provider.riot_key_set(),
-            profile_line,
-            state.recent_searches.len(),
-        )
-    };
-    let provider = StubTftProvider::new();
+fn tft_empty_state(cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
         .size_full()
-        .child(
-            div()
-                .text_xl()
-                .font_weight(gpui::FontWeight::BOLD)
-                .child(t("Teamfight Tactics")),
-        )
-        .child(muted(
-            "Search Name#TAG above. TFT profiles use the same Riot API and SQLite partition as League.",
-        ))
-        .child(
-            div()
-                .flex()
-                .gap(px(12.))
-                .child(status_card(
-                    "STORAGE",
-                    "SQLite yumyum.db keeps TFT profiles, LP history, and recent searches on their own game id.",
-                ))
-                .child(status_card(
-                    "RIOT TFT API",
-                    &format!(
-                        "{} · key {} · route {}",
-                        data_source_label({
-                            let state = view.state.read(cx);
-                            state.config.data_source_mode
-                        }),
-                        if key_set { "set" } else { "missing" },
-                        route_label(mode)
-                    ),
-                ))
-                .child(status_card(
-                    "COMP PROVIDER",
-                    &format!("{} is wired and returns an empty comp list.", provider.name()),
-                )),
-        )
-        .child(card().flex().flex_col().gap(px(6.)).child(section_label("PROFILE")).child(
-            t(profile_line.unwrap_or_else(|| {
-                format!("No TFT profile loaded. {recent} recent TFT searches are saved.")
-            })),
-        ))
-        .child(
-            card()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(section_label("COMP & AUGMENT OVERLAYS"))
-                .child(muted(
-                    "Coming next. The desktop shell, per-game storage, and TftDataProvider slot are already in place for comp recommendations and augment overlays.",
-                )),
-        )
-        .into_any_element()
-}
-
-fn status_card(title: &str, body: &str) -> AnyElement {
-    card()
-        .flex_1()
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .child(section_label(title))
-        .child(div().text_sm().child(t(body.to_string())))
+        .items_center()
+        .justify_center()
+        .child(shadcn::empty_state(
+            "TFT is coming soon",
+            "Comps and augment overlays are in progress. Draft, Post-Game and Settings still work for League.",
+            Some(shadcn::button(
+                "tft-back",
+                "Back to LoL",
+                ButtonVariant::Secondary,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.set_game(GameId::Lol, cx));
+                }),
+            )),
+        ))
         .into_any_element()
-}
-
-fn route_label(route: ProfileRoute) -> &'static str {
-    match route {
-        ProfileRoute::Opgg => "OP.GG",
-        ProfileRoute::Riot => "Riot official",
-        ProfileRoute::RiotThenOpgg => "Riot, then OP.GG",
-        ProfileRoute::MissingRiotKey => "needs a Riot API key",
-        ProfileRoute::Yumyum => "YumYum API",
-        ProfileRoute::YumyumThenRiotThenOpgg => "YumYum API, then Riot, then OP.GG",
-        ProfileRoute::YumyumThenOpgg => "YumYum API, then OP.GG",
-        ProfileRoute::MissingYumyum => "needs a YumYum API URL",
-    }
 }

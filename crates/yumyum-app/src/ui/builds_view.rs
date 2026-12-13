@@ -3,8 +3,7 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, CursorStyle, FontWeight, IntoElement, ObjectFit, Rgba, div, img,
-    prelude::*, px,
+    AnyElement, Context, CursorStyle, FontWeight, IntoElement, ObjectFit, div, img, prelude::*, px,
 };
 use yumyum_core::{
     ChampionCatalog, GameflowPhase, QueueType, RankBucket, Role, TierGrade, TierListEntry,
@@ -17,10 +16,10 @@ use crate::theme;
 use crate::ui::champion_detail_view;
 use crate::ui::charts;
 use crate::ui::main_window::MainWindowView;
-use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
-use crate::ui::widgets::t;
+use crate::ui::shadcn::{self, ButtonVariant};
+use crate::ui::t;
 
-const TABLE_MIN_WIDTH: f32 = 1080.0;
+const TABLE_MIN_WIDTH: f32 = 720.0;
 
 const RANKS: [RankBucket; 6] = [
     RankBucket::All,
@@ -74,9 +73,6 @@ fn tier_list_page(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> An
         })
         .child(page_header(&model))
         .child(command_bar(&model, view.champion_input.clone(), cx))
-        .when(!model.spots.is_empty(), |page| {
-            page.child(podium(&model, cx))
-        })
         .child(rankings_surface(&model, cx))
         .into_any_element()
 }
@@ -87,11 +83,8 @@ struct TierModel {
     error: Option<String>,
     meta_missing: bool,
     filter: TierListFilter,
-    counts: [usize; 6],
-    all_count: usize,
     summary_champions: usize,
-    summary_games: u32,
-    spots: Vec<SpotCard>,
+    has_trend: bool,
     rows: Vec<TierRow>,
     banner: Option<ChampBanner>,
     open_menu: Option<BuildsFilterMenu>,
@@ -106,18 +99,6 @@ struct ChampBanner {
     portrait: Option<PathBuf>,
 }
 
-struct SpotCard {
-    champion_id: u32,
-    role: Role,
-    name: String,
-    grade: TierGrade,
-    win_rate: f32,
-    pick_rate: f32,
-    ban_rate: f32,
-    portrait: Option<PathBuf>,
-    loading: Option<PathBuf>,
-}
-
 struct TierRow {
     rank: usize,
     champion_id: u32,
@@ -128,7 +109,9 @@ struct TierRow {
     win_rate: f32,
     pick_rate: f32,
     ban_rate: f32,
+    #[allow(dead_code)]
     presence: f32,
+    #[allow(dead_code)]
     kda: f32,
     games: u32,
     trend: Vec<f32>,
@@ -144,23 +127,29 @@ enum Column {
     WinRate,
     PickRate,
     BanRate,
-    Presence,
-    Kda,
-    Games,
+    Matches,
     Trend,
 }
 
 impl Column {
-    const ALL: [Self; 10] = [
+    const BASE: [Self; 7] = [
         Self::Rank,
         Self::Champion,
         Self::Tier,
         Self::WinRate,
         Self::PickRate,
         Self::BanRate,
-        Self::Presence,
-        Self::Kda,
-        Self::Games,
+        Self::Matches,
+    ];
+
+    const WITH_TREND: [Self; 8] = [
+        Self::Rank,
+        Self::Champion,
+        Self::Tier,
+        Self::WinRate,
+        Self::PickRate,
+        Self::BanRate,
+        Self::Matches,
         Self::Trend,
     ];
 
@@ -169,28 +158,24 @@ impl Column {
             Self::Rank => "#",
             Self::Champion => "Champion",
             Self::Tier => "Tier",
-            Self::WinRate => "Win rate",
-            Self::PickRate => "Pick rate",
-            Self::BanRate => "Ban rate",
-            Self::Presence => "Presence",
-            Self::Kda => "KDA",
-            Self::Games => "Games",
+            Self::WinRate => "Win %",
+            Self::PickRate => "Pick %",
+            Self::BanRate => "Ban %",
+            Self::Matches => "Matches",
             Self::Trend => "Trend",
         }
     }
 
     const fn width(self) -> Option<f32> {
         match self {
-            Self::Rank => Some(44.),
+            Self::Rank => Some(40.),
             Self::Champion => None,
             Self::Tier => Some(48.),
-            Self::WinRate => Some(118.),
-            Self::PickRate => Some(78.),
-            Self::BanRate => Some(78.),
-            Self::Presence => Some(78.),
-            Self::Kda => Some(56.),
-            Self::Games => Some(72.),
-            Self::Trend => Some(164.),
+            Self::WinRate => Some(120.),
+            Self::PickRate => Some(84.),
+            Self::BanRate => Some(84.),
+            Self::Matches => Some(96.),
+            Self::Trend => Some(112.),
         }
     }
 
@@ -202,9 +187,7 @@ impl Column {
             Self::WinRate => Some(TierListSort::WinRate),
             Self::PickRate => Some(TierListSort::PickRate),
             Self::BanRate => Some(TierListSort::BanRate),
-            Self::Presence => Some(TierListSort::Presence),
-            Self::Kda => Some(TierListSort::Kda),
-            Self::Games => Some(TierListSort::Games),
+            Self::Matches => Some(TierListSort::Games),
             Self::Trend => Some(TierListSort::Trend),
         }
     }
@@ -212,12 +195,7 @@ impl Column {
     const fn align_end(self) -> bool {
         matches!(
             self,
-            Self::WinRate
-                | Self::PickRate
-                | Self::BanRate
-                | Self::Presence
-                | Self::Kda
-                | Self::Games
+            Self::WinRate | Self::PickRate | Self::BanRate | Self::Matches | Self::Trend
         )
     }
 }
@@ -236,31 +214,15 @@ impl TierModel {
             .map(|table| table.patch.clone())
             .filter(|patch| !patch.is_empty())
             .unwrap_or_else(|| state.ddragon_patch.clone());
-        let (counts, all_count, spots, rows) = if let Some(table) = &state.tier_list_meta {
-            let mut counted_filter = filter.clone();
-            counted_filter.tier = None;
-            let counted = build_tier_list(table, &state.tier_list_history, &counted_filter);
-            let counts = grade_counts(&counted);
-
-            let mut spot_filter = filter.clone();
-            spot_filter.sort = TierListSort::Tier;
-            spot_filter.sort_asc = false;
-            let spot_entries = build_tier_list(table, &state.tier_list_history, &spot_filter);
-            let spots = spotlight_entries(&spot_entries)
-                .into_iter()
-                .map(|entry| spot_from(entry, &catalog, &state.icons))
-                .collect();
-            let rows = build_tier_list(table, &state.tier_list_history, &filter)
+        let rows: Vec<TierRow> = if let Some(table) = &state.tier_list_meta {
+            build_tier_list(table, &state.tier_list_history, &filter)
                 .iter()
                 .map(|entry| row_from(entry, &catalog, &state.icons))
-                .collect();
-            (counts, counted.len(), spots, rows)
+                .collect()
         } else {
-            ([0; 6], 0, Vec::new(), Vec::new())
+            Vec::new()
         };
-        let summary_games = rows
-            .iter()
-            .fold(0u32, |sum, row| sum.saturating_add(row.games));
+        let has_trend = rows.iter().any(|row| row.trend.len() >= 3);
         let summary_champions = rows.len();
         Self {
             patch,
@@ -268,11 +230,8 @@ impl TierModel {
             error: state.tier_list_error.clone(),
             meta_missing: state.tier_list_meta.is_none(),
             filter,
-            counts,
-            all_count,
             summary_champions,
-            summary_games,
-            spots,
+            has_trend,
             rows,
             banner,
             open_menu: state.builds_open_menu,
@@ -305,22 +264,6 @@ fn capture_banner(state: &AppState, catalog: &ChampionCatalog) -> Option<ChampBa
     })
 }
 
-fn spot_from(entry: &TierListEntry, catalog: &ChampionCatalog, icons: &IconStore) -> SpotCard {
-    let (portrait, loading) =
-        champion_paths_with(catalog, icons, entry.champion_id, &entry.champion_name);
-    SpotCard {
-        champion_id: entry.champion_id,
-        role: entry.role,
-        name: entry.champion_name.clone(),
-        grade: entry.grade,
-        win_rate: entry.win_rate,
-        pick_rate: entry.pick_rate,
-        ban_rate: entry.ban_rate,
-        portrait,
-        loading,
-    }
-}
-
 fn row_from(entry: &TierListEntry, catalog: &ChampionCatalog, icons: &IconStore) -> TierRow {
     let (portrait, _) =
         champion_paths_with(catalog, icons, entry.champion_id, &entry.champion_name);
@@ -347,90 +290,50 @@ fn row_from(entry: &TierListEntry, catalog: &ChampionCatalog, icons: &IconStore)
     }
 }
 
-fn grade_counts(entries: &[TierListEntry]) -> [usize; 6] {
-    let mut counts = [0usize; 6];
-    for entry in entries {
-        let index = entry.grade.rank_order() as usize;
-        if let Some(slot) = counts.get_mut(index) {
-            *slot += 1;
-        }
-    }
-    counts
-}
-
-fn spotlight_entries(entries: &[TierListEntry]) -> Vec<&TierListEntry> {
-    let featured: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.grade == TierGrade::Z)
-        .take(4)
-        .collect();
-    if featured.is_empty() {
-        entries.iter().take(4).collect()
-    } else {
-        featured
-    }
-}
-
 fn champ_select_banner(banner: &ChampBanner, cx: &mut Context<MainWindowView>) -> AnyElement {
     let champion_id = banner.champion_id;
     let role = banner.role;
     let line = format!(
-        "{}, {} versus {}, {}",
+        "Champ select · {} {} vs {} · {}",
         banner.champion,
-        banner.role.short_label(),
+        role_display_label(banner.role),
         banner.opponent,
         banner.queue
     );
     div()
         .w_full()
         .min_w(px(0.))
-        .min_h(px(56.))
+        .min_h(px(48.))
         .px(px(12.))
         .py(px(8.))
         .flex()
         .items_center()
         .gap(px(12.))
         .rounded(px(10.))
-        .bg(theme::card_bg())
-        .border_1()
-        .border_color(theme::border())
+        .bg(theme::with_alpha(theme::palette().primary, 0.10))
         .child(framed_icon(
             banner.portrait.clone(),
             &initials(&banner.champion),
-            36.,
-            8.,
+            32.,
+            7.,
         ))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::foreground())
-                        .child(t("Champ select")),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(theme::muted_fg())
-                        .child(t(line)),
-                ),
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::foreground())
+                .child(t(line)),
         )
         .when(champion_id.is_some(), |row| {
-            row.child(shadcn::button(
+            row.child(shadcn::button_sm(
                 "open-active-build",
                 "Open build",
-                ButtonVariant::Outline,
+                ButtonVariant::Primary,
                 cx.listener(move |this, _, _, cx| {
                     let Some(champion_id) = champion_id else {
                         return;
@@ -445,54 +348,50 @@ fn champ_select_banner(banner: &ChampBanner, cx: &mut Context<MainWindowView>) -
 }
 
 fn page_header(model: &TierModel) -> AnyElement {
-    let subtitle = if model.meta_missing && model.loading {
-        "Fetching champion stats.".to_string()
-    } else if model.summary_champions == 0 {
-        "No champions in this filter.".to_string()
-    } else {
-        format!(
-            "{} champions, {} games",
-            model.summary_champions,
-            format_games(model.summary_games)
-        )
-    };
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if !model.patch.is_empty() && model.patch != "syncing" {
+        parts.push(format!("Patch {}", model.patch));
+    }
+    parts.push(rank_label(model.filter.rank_bucket).to_string());
+    parts.push(queue_long_label(model.filter.queue).to_string());
+    parts.push(model.filter.region.short_label().to_string());
+    if model.summary_champions > 0 {
+        parts.push(format!("{} champions", model.summary_champions));
+    }
+    let subtitle = parts.join(" · ");
+
     div()
         .w_full()
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(2.))
         .child(
             div()
+                .w_full()
                 .flex()
-                .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_xl()
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
-                        .child(t("Champion tier list")),
+                        .child(t("Tier list")),
                 )
-                .when(!model.patch.is_empty(), |row| {
-                    row.child(shadcn::badge(
-                        format!("Patch {}", model.patch),
-                        BadgeVariant::Secondary,
-                    ))
-                })
                 .when(model.loading, |row| {
                     row.child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.))
                             .text_color(theme::muted_fg())
-                            .child(t("Updating")),
+                            .child(t("Updating…")),
                     )
                 }),
         )
         .child(
             div()
-                .text_sm()
+                .text_size(px(12.))
                 .text_color(theme::muted_fg())
                 .child(t(subtitle)),
         )
@@ -514,148 +413,96 @@ fn command_bar(
             div()
                 .id("tier-command")
                 .w_full()
-                .h(px(40.))
+                .min_h(px(36.))
                 .min_w(px(0.))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
-                .overflow_x_scroll()
-                .child(role_switch(model.filter.role, false, cx))
+                .child(role_switch(model.filter.role, cx))
                 .child(
                     div()
-                        .w(px(240.))
-                        .max_w(px(240.))
+                        .w(px(180.))
+                        .h(px(32.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .bg(theme::card_bg())
+                        .flex()
                         .flex_shrink_0()
-                        .child(search),
+                        .items_center()
+                        .child(div().flex_1().min_w(px(0.)).child(search)),
                 )
-                .child(div().flex_1().min_w(px(8.)))
-                .child(filter_menu_chips(&model.filter, model.open_menu, cx))
-                .child(off_meta_chip(model.filter.off_meta, cx))
-                .child(refresh_chip(cx)),
+                .child(div().flex_1().min_w(px(0.)))
+                .child(scope_chip(&model.filter, model.open_menu, cx))
+                .child(tier_filter_segmented(model.filter.tier, cx))
+                .child(overflow_button(model.open_menu, cx)),
         )
-        .when(model.open_menu.is_some(), |column| {
-            column.child(filter_menu_tray(&model.filter, model.open_menu, cx))
+        .when(model.open_menu == Some(BuildsFilterMenu::Scope), |column| {
+            column.child(scope_menu_tray(&model.filter, cx))
         })
+        .when(
+            model.open_menu == Some(BuildsFilterMenu::Overflow),
+            |column| column.child(overflow_menu_tray(model.filter.off_meta, cx)),
+        )
         .into_any_element()
 }
 
-pub(crate) fn role_switch(
-    selected: Role,
-    lanes_only: bool,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    let mut roles = Vec::new();
-    if !lanes_only {
-        roles.push(Role::All);
-    }
+fn role_switch(selected: Role, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let mut roles = Vec::with_capacity(6);
+    roles.push(Role::All);
     roles.extend(Role::LANES);
-    let mut bar = div()
-        .h(px(32.))
-        .px(px(2.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(theme::muted_bg());
+
+    let mut bar = shadcn::segmented(false);
     for role in roles {
-        let active = selected == role;
-        let key = role.ugg_int() as usize + if lanes_only { 32 } else { 0 };
-        bar = bar.child(
-            div()
-                .id(("builds-role", key))
-                .h(px(28.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .cursor(CursorStyle::PointingHand)
-                .text_xs()
-                .whitespace_nowrap()
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .when(active, |tab| tab.bg(theme::card_bg()))
-                .text_color(if active {
-                    theme::foreground()
-                } else {
-                    theme::muted_fg()
-                })
-                .hover(|style| style.bg(theme::accent()).text_color(theme::foreground()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.update(cx, |state, cx| {
-                        if lanes_only {
-                            state.close_builds_menu(cx);
-                            state.set_builds_detail_role(role, cx);
-                        } else {
-                            state.set_tier_list_role(role, cx);
-                        }
-                    });
-                }))
-                .child(t(role.short_label())),
-        );
+        bar = bar.child(shadcn::segment(
+            ("builds-role", role.ugg_int() as usize),
+            role_display_label(role),
+            selected == role,
+            cx.listener(move |this, _, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.set_tier_list_role(role, cx));
+            }),
+        ));
     }
     bar.into_any_element()
 }
 
-pub(crate) fn filter_menu_chips(
+pub(crate) fn role_display_label(role: Role) -> &'static str {
+    match role {
+        Role::Adc => "Bot",
+        other => other.short_label(),
+    }
+}
+
+pub(crate) fn scope_chip(
     filter: &TierListFilter,
     open: Option<BuildsFilterMenu>,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
+    let active = open == Some(BuildsFilterMenu::Scope);
+    let label = if filter.region == TierListRegion::World {
+        format!(
+            "{} · {} ▾",
+            rank_label(filter.rank_bucket),
+            queue_label(filter.queue)
+        )
+    } else {
+        format!(
+            "{} · {} · {} ▾",
+            rank_label(filter.rank_bucket),
+            queue_label(filter.queue),
+            filter.region.short_label()
+        )
+    };
     div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(6.))
-        .child(menu_chip(
-            "builds-menu-rank",
-            format!("{} ▾", rank_label(filter.rank_bucket)),
-            open == Some(BuildsFilterMenu::Rank),
-            BuildsFilterMenu::Rank,
-            cx,
-        ))
-        .child(menu_chip(
-            "builds-menu-region",
-            format!("{} ▾", filter.region.short_label()),
-            open == Some(BuildsFilterMenu::Region),
-            BuildsFilterMenu::Region,
-            cx,
-        ))
-        .child(menu_chip(
-            "builds-menu-queue",
-            format!("{} ▾", queue_label(filter.queue)),
-            open == Some(BuildsFilterMenu::Queue),
-            BuildsFilterMenu::Queue,
-            cx,
-        ))
-        .into_any_element()
-}
-
-fn menu_chip(
-    id: &'static str,
-    label: String,
-    open: bool,
-    menu: BuildsFilterMenu,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    div()
-        .id(id)
+        .id("builds-menu-scope")
         .h(px(32.))
         .px(px(10.))
         .flex()
         .flex_shrink_0()
         .items_center()
         .rounded(px(8.))
-        .border_1()
-        .border_color(if open {
-            theme::foreground()
-        } else {
-            theme::border()
-        })
-        .bg(if open {
+        .bg(if active {
             theme::accent()
         } else {
             theme::card_bg()
@@ -666,70 +513,262 @@ fn menu_chip(
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::foreground())
         .hover(|style| style.bg(theme::accent()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.toggle_builds_menu(menu, cx));
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.state.update(cx, |state, cx| {
+                state.toggle_builds_menu(BuildsFilterMenu::Scope, cx);
+            });
         }))
         .child(t(label))
         .into_any_element()
 }
 
-pub(crate) fn filter_menu_tray(
+pub(crate) fn scope_menu_tray(
     filter: &TierListFilter,
-    open: Option<BuildsFilterMenu>,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let Some(menu) = open else {
-        return div().into_any_element();
-    };
-    let mut tray = div()
+    shadcn::menu_surface()
         .w_full()
         .min_w(px(0.))
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(scope_row(
+            "Rank",
+            RANKS
+                .into_iter()
+                .map(|rank| {
+                    tray_option(
+                        ("tray-rank", rank.to_u8() as usize),
+                        rank_label(rank),
+                        filter.rank_bucket == rank,
+                        Choice::Rank(rank),
+                        cx,
+                    )
+                })
+                .collect(),
+        ))
+        .child(scope_row(
+            "Region",
+            TierListRegion::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(index, region)| {
+                    tray_option(
+                        ("tray-region", index),
+                        region.short_label(),
+                        filter.region == region,
+                        Choice::Region(region),
+                        cx,
+                    )
+                })
+                .collect(),
+        ))
+        .child(scope_row(
+            "Queue",
+            QUEUES
+                .into_iter()
+                .map(|(queue, label)| {
+                    tray_option(
+                        ("tray-queue", queue.queue_id() as usize),
+                        label,
+                        filter.queue == queue,
+                        Choice::Queue(queue),
+                        cx,
+                    )
+                })
+                .collect(),
+        ))
+        .into_any_element()
+}
+
+fn scope_row(label: &'static str, options: Vec<AnyElement>) -> AnyElement {
+    div()
+        .w_full()
         .flex()
         .flex_wrap()
+        .items_center()
         .gap(px(6.))
-        .px(px(8.))
-        .py(px(8.))
-        .rounded(px(8.))
-        .bg(theme::secondary())
-        .border_1()
-        .border_color(theme::border_subtle());
-    match menu {
-        BuildsFilterMenu::Rank => {
-            for rank in RANKS {
-                tray = tray.child(tray_option(
-                    ("tray-rank", rank.to_u8() as usize),
-                    rank_label(rank),
-                    filter.rank_bucket == rank,
-                    Choice::Rank(rank),
-                    cx,
-                ));
-            }
-        }
-        BuildsFilterMenu::Region => {
-            for (index, region) in TierListRegion::ALL.into_iter().enumerate() {
-                tray = tray.child(tray_option(
-                    ("tray-region", index),
-                    region.label(),
-                    filter.region == region,
-                    Choice::Region(region),
-                    cx,
-                ));
-            }
-        }
-        BuildsFilterMenu::Queue => {
-            for (queue, label) in QUEUES {
-                tray = tray.child(tray_option(
-                    ("tray-queue", queue.queue_id() as usize),
-                    label,
-                    filter.queue == queue,
-                    Choice::Queue(queue),
-                    cx,
-                ));
-            }
-        }
+        .child(
+            div()
+                .w(px(52.))
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::muted_fg())
+                .child(t(label)),
+        )
+        .children(options)
+        .into_any_element()
+}
+
+fn tier_filter_segmented(
+    selected: Option<TierGrade>,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let mut track = shadcn::segmented(false);
+    track = track.child(
+        div()
+            .id("tier-pill-all")
+            .w(px(28.))
+            .h(px(24.))
+            .rounded(px(6.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::PointingHand)
+            .text_size(px(11.))
+            .font_weight(if selected.is_none() {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .bg(if selected.is_none() {
+                theme::accent()
+            } else {
+                theme::with_alpha(0x000000, 0.0)
+            })
+            .text_color(if selected.is_none() {
+                theme::foreground()
+            } else {
+                theme::muted_fg()
+            })
+            .hover(|style| style.text_color(theme::foreground()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.set_tier_list_tier(None, cx));
+            }))
+            .child(t("All")),
+    );
+    for grade in TierGrade::ALL {
+        let active = selected == Some(grade);
+        track = track.child(
+            div()
+                .id(("tier-grade", grade.rank_order() as usize))
+                .w(px(28.))
+                .h(px(24.))
+                .rounded(px(6.))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::PointingHand)
+                .bg(if active {
+                    theme::accent()
+                } else {
+                    theme::with_alpha(0x000000, 0.0)
+                })
+                .hover(|style| style.bg(theme::with_alpha(theme::palette().accent, 0.6)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.set_tier_list_tier(Some(grade), cx));
+                }))
+                .child(
+                    div()
+                        .opacity(if active || selected.is_none() {
+                            1.0
+                        } else {
+                            0.55
+                        })
+                        .child(shadcn::tier_badge(grade, 18.)),
+                ),
+        );
     }
-    tray.into_any_element()
+    track.into_any_element()
+}
+
+fn overflow_button(open: Option<BuildsFilterMenu>, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let active = open == Some(BuildsFilterMenu::Overflow);
+    div()
+        .id("tier-overflow")
+        .w(px(32.))
+        .h(px(32.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .cursor(CursorStyle::PointingHand)
+        .bg(if active {
+            theme::accent()
+        } else {
+            theme::with_alpha(0x000000, 0.0)
+        })
+        .text_sm()
+        .text_color(if active {
+            theme::foreground()
+        } else {
+            theme::muted_fg()
+        })
+        .hover(|style| style.bg(theme::accent()).text_color(theme::foreground()))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.state.update(cx, |state, cx| {
+                state.toggle_builds_menu(BuildsFilterMenu::Overflow, cx);
+            });
+        }))
+        .child(t("⋯"))
+        .into_any_element()
+}
+
+fn overflow_menu_tray(off_meta: bool, cx: &mut Context<MainWindowView>) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .justify_end()
+        .child(
+            shadcn::menu_surface()
+                .w(px(196.))
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .id("tier-off-meta")
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor(CursorStyle::PointingHand)
+                        .text_xs()
+                        .text_color(theme::foreground())
+                        .hover(|style| style.bg(theme::accent()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.toggle_tier_list_off_meta(cx);
+                                state.close_builds_menu(cx);
+                            });
+                        }))
+                        .child(t("Show off-meta"))
+                        .when(off_meta, |row| {
+                            row.child(div().text_color(theme::primary()).child(t("✓")))
+                        }),
+                )
+                .child(
+                    div()
+                        .id("tier-refresh")
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .text_xs()
+                        .text_color(theme::foreground())
+                        .hover(|style| style.bg(theme::accent()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.refresh_tier_list(cx);
+                                state.close_builds_menu(cx);
+                            });
+                        }))
+                        .child(t("Refresh")),
+                ),
+        )
+        .into_any_element()
 }
 
 fn tray_option(
@@ -741,19 +780,13 @@ fn tray_option(
 ) -> AnyElement {
     div()
         .id(id)
-        .h(px(30.))
+        .h(px(26.))
         .px(px(10.))
         .flex()
         .items_center()
         .rounded(px(6.))
-        .border_1()
-        .border_color(if active {
-            theme::foreground()
-        } else {
-            theme::border_subtle()
-        })
         .bg(if active {
-            theme::card_bg()
+            theme::accent()
         } else {
             theme::muted_bg()
         })
@@ -765,8 +798,12 @@ fn tray_option(
         } else {
             FontWeight::MEDIUM
         })
-        .text_color(theme::foreground())
-        .hover(|style| style.bg(theme::accent()))
+        .text_color(if active {
+            theme::foreground()
+        } else {
+            theme::muted_fg()
+        })
+        .hover(|style| style.bg(theme::accent()).text_color(theme::foreground()))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.state.update(cx, |state, cx| match choice {
                 Choice::Rank(rank) => state.set_tier_list_rank(rank, cx),
@@ -778,72 +815,21 @@ fn tray_option(
         .into_any_element()
 }
 
-fn off_meta_chip(active: bool, cx: &mut Context<MainWindowView>) -> AnyElement {
-    div()
-        .id("tier-off-meta")
-        .h(px(32.))
-        .px(px(10.))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(if active {
-            theme::foreground()
-        } else {
-            theme::border()
-        })
-        .bg(if active {
-            theme::secondary()
-        } else {
-            theme::card_bg()
-        })
-        .cursor(CursorStyle::PointingHand)
-        .text_xs()
-        .whitespace_nowrap()
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .text_color(theme::foreground())
-        .hover(|style| style.bg(theme::accent()))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.toggle_tier_list_off_meta(cx));
-        }))
-        .child(t(if active { "Off-meta on" } else { "Off-meta" }))
-        .into_any_element()
-}
-
-fn refresh_chip(cx: &mut Context<MainWindowView>) -> AnyElement {
-    div()
-        .id("tier-refresh")
-        .h(px(32.))
-        .px(px(8.))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .rounded(px(8.))
-        .cursor(CursorStyle::PointingHand)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::muted_fg())
-        .hover(|style| style.bg(theme::accent()).text_color(theme::foreground()))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.refresh_tier_list(cx));
-        }))
-        .child(t("Refresh"))
-        .into_any_element()
-}
-
 fn queue_label(queue: QueueType) -> &'static str {
     QUEUES
         .iter()
         .find(|(kind, _)| *kind == queue)
         .map(|(_, label)| *label)
         .unwrap_or("Solo")
+}
+
+fn queue_long_label(queue: QueueType) -> &'static str {
+    match queue {
+        QueueType::RankedSolo => "Solo/Duo",
+        QueueType::RankedFlex => "Flex",
+        QueueType::Aram => "ARAM",
+        _ => "Solo/Duo",
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -853,359 +839,74 @@ enum Choice {
     Region(TierListRegion),
 }
 
-fn podium(model: &TierModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    let title = if model.spots.iter().all(|spot| spot.grade == TierGrade::Z) {
-        "Z tier"
-    } else {
-        "Spotlight"
-    };
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::foreground())
-                .child(t(title)),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.))
-                .flex()
-                .flex_wrap()
-                .gap(px(12.))
-                .children(model.spots.iter().map(|spot| podium_card(spot, cx))),
-        )
-        .into_any_element()
-}
-
-fn podium_card(spot: &SpotCard, cx: &mut Context<MainWindowView>) -> AnyElement {
-    let champion_id = spot.champion_id;
-    let role = spot.role;
-    let win_percent = spot.win_rate * 100.0;
-    div()
-        .id((
-            "tier-spot",
-            champion_id as usize * 8 + role.ugg_int() as usize,
-        ))
-        .relative()
-        .h(px(184.))
-        .min_w(px(168.))
-        .flex_1()
-        .rounded(px(12.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(theme::image_outline())
-        .bg(theme::secondary())
-        .cursor(CursorStyle::PointingHand)
-        .hover(|style| style.border_color(theme::foreground()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.update(cx, |state, cx| {
-                state.open_champion_detail(champion_id, role, cx);
-            });
-        }))
-        .child(splash_fill(
-            spot.loading.clone().or_else(|| spot.portrait.clone()),
-            &spot.name,
-        ))
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(px(116.))
-                .bg(photo_veil()),
-        )
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(px(86.))
-                .bg(photo_scrim()),
-        )
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .px(px(10.))
-                .pb(px(10.))
-                .pt(px(8.))
-                .flex()
-                .flex_col()
-                .justify_end()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(photo_ink())
-                        .child(t(spot.name.clone())),
-                )
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(photo_winrate(win_percent))
-                        .child(t(format_rate(spot.win_rate))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(splash_stat(format!("Pick {}", format_rate(spot.pick_rate))))
-                        .child(splash_stat(format!("Ban {}", format_rate(spot.ban_rate)))),
-                ),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(8.))
-                .left(px(8.))
-                .child(splash_grade(spot.grade)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(8.))
-                .right(px(8.))
-                .child(splash_role(spot.role)),
-        )
-        .into_any_element()
-}
-
-fn splash_stat(text: String) -> AnyElement {
-    div()
-        .text_xs()
-        .text_color(photo_muted())
-        .child(t(text))
-        .into_any_element()
-}
-
-pub(crate) fn splash_fill(path: Option<PathBuf>, name: &str) -> AnyElement {
-    if let Some(path) = path {
-        img(path)
-            .absolute()
-            .inset_0()
-            .size_full()
-            .object_fit(ObjectFit::Cover)
-            .into_any_element()
-    } else {
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_2xl()
-            .font_weight(FontWeight::BOLD)
-            .text_color(theme::muted_fg())
-            .child(t(initials(name)))
-            .into_any_element()
-    }
-}
-
-fn splash_role(role: Role) -> AnyElement {
-    div()
-        .h(px(22.))
-        .px(px(6.))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .bg(theme::with_alpha(0x09090B, 0.78))
-        .border_1()
-        .border_color(theme::with_alpha(0xFFFFFF, 0.16))
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(photo_ink())
-        .child(t(role.short_label()))
-        .into_any_element()
-}
-
 fn rankings_surface(model: &TierModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    div()
+    shadcn::card()
         .w_full()
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .rounded(px(12.))
         .overflow_hidden()
-        .bg(theme::card_bg())
-        .border_1()
-        .border_color(theme::border())
-        .child(tier_filter_bar(model, cx))
         .child(table_body(model, cx))
-        .into_any_element()
-}
-
-fn tier_filter_bar(model: &TierModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    let selected = model.filter.tier;
-    let mut bar = div()
-        .id("tier-grade-bar")
-        .w_full()
-        .h(px(44.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .overflow_x_scroll()
-        .border_b_1()
-        .border_color(theme::border_subtle());
-    bar = bar.child(tier_choice(
-        "tier-pill-all",
-        "All",
-        model.all_count,
-        selected.is_none(),
-        None,
-        cx,
-    ));
-    for grade in TierGrade::ALL {
-        let count = model
-            .counts
-            .get(grade.rank_order() as usize)
-            .copied()
-            .unwrap_or(0);
-        bar = bar.child(tier_choice(
-            ("tier-grade", grade.rank_order() as usize),
-            grade.label(),
-            count,
-            selected == Some(grade),
-            Some(grade),
-            cx,
-        ));
-    }
-    bar.into_any_element()
-}
-
-fn tier_choice(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    count: usize,
-    active: bool,
-    tier: Option<TierGrade>,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    let graded = tier.is_some();
-    let (fill, ink, line) = tier.map(theme::tier_grade_colors).unwrap_or((
-        theme::secondary(),
-        theme::foreground(),
-        theme::border(),
-    ));
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(8.))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(4.))
-        .rounded(px(6.))
-        .cursor(CursorStyle::PointingHand)
-        .bg(if active { fill } else { theme::muted_bg() })
-        .border_1()
-        .border_color(if active { line } else { theme::border_subtle() })
-        .hover(move |style| style.bg(if graded { fill } else { theme::accent() }))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.set_tier_list_tier(tier, cx));
-        }))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if graded { ink } else { theme::foreground() })
-                .child(t(label)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::muted_fg())
-                .child(t(count.to_string())),
-        )
         .into_any_element()
 }
 
 fn table_body(model: &TierModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     if model.meta_missing && model.loading {
-        return div()
-            .w_full()
-            .px(px(12.))
-            .py(px(12.))
-            .child(inline_note(
-                "Loading tier list",
-                "Fetching champion stats for this queue and rank.",
-                false,
-            ))
-            .into_any_element();
+        return skeleton_table();
     }
     if model.meta_missing {
         if let Some(error) = &model.error {
-            return failure_block(
-                "Couldn't refresh the tier list",
-                error,
-                true,
-                "tier-retry",
-                "Retry",
-                cx,
+            return shadcn::error_state(
+                "Couldn't load the tier list",
+                error.clone(),
+                shadcn::button(
+                    "tier-retry",
+                    "Retry",
+                    ButtonVariant::Secondary,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.refresh_tier_list(cx));
+                    }),
+                ),
             );
         }
-        return failure_block(
-            "Tier list is empty",
-            "Stats have not loaded for this queue and rank yet.",
-            false,
-            "tier-refresh-empty",
-            "Refresh",
-            cx,
+        return shadcn::empty_state(
+            "No tier list for this scope yet",
+            "Stats haven't loaded for this rank and queue.",
+            Some(shadcn::button(
+                "tier-refresh-empty",
+                "Refresh",
+                ButtonVariant::Secondary,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.refresh_tier_list(cx));
+                }),
+            )),
         );
     }
     if model.rows.is_empty() {
-        return div()
-            .w_full()
-            .px(px(12.))
-            .py(px(12.))
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(8.))
-            .child(inline_note(
-                "No champions",
-                "Nothing matches these filters.",
-                false,
-            ))
-            .child(shadcn::button(
+        return shadcn::empty_state(
+            "No champions match",
+            "Try a lower rank or another role.",
+            Some(shadcn::button(
                 "tier-reset-filters",
                 "Reset filters",
-                ButtonVariant::Outline,
+                ButtonVariant::Secondary,
                 cx.listener(|this, _, _, cx| {
                     this.state
                         .update(cx, |state, cx| state.reset_tier_list_filters(cx));
                 }),
-            ))
-            .into_any_element();
+            )),
+        );
     }
     if let Some(error) = &model.error {
         return div()
             .w_full()
             .flex()
             .flex_col()
-            .child(div().px(px(12.)).pt(px(12.)).child(inline_note(
-                "Couldn't refresh the tier list",
-                error,
+            .child(div().p(px(12.)).child(shadcn::alert(
+                "Couldn't refresh",
+                error.clone(),
                 true,
             )))
             .child(
@@ -1227,58 +928,116 @@ fn table_body(model: &TierModel, cx: &mut Context<MainWindowView>) -> AnyElement
         .into_any_element()
 }
 
+fn skeleton_table() -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .children((0..10usize).map(|idx| {
+            let last = idx == 9;
+            div()
+                .w_full()
+                .h(px(44.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .when(!last, |row| {
+                    row.border_b_1().border_color(theme::border_subtle())
+                })
+                .child(
+                    div()
+                        .w(px(40.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_center()
+                        .child(shadcn::skeleton(("sk-rank", idx), 18., 10., 4.)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(shadcn::skeleton(("sk-port", idx), 28., 28., 6.))
+                        .child(shadcn::skeleton(("sk-name", idx), 120., 10., 4.)),
+                )
+                .child(
+                    div()
+                        .w(px(48.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_center()
+                        .child(shadcn::skeleton(("sk-tier", idx), 24., 24., 6.)),
+                )
+                .child(
+                    div()
+                        .w(px(120.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(shadcn::skeleton(("sk-wr", idx), 44., 10., 4.)),
+                )
+                .child(
+                    div()
+                        .w(px(84.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(shadcn::skeleton(("sk-pr", idx), 44., 10., 4.)),
+                )
+                .child(
+                    div()
+                        .w(px(84.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(shadcn::skeleton(("sk-br", idx), 44., 10., 4.)),
+                )
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(shadcn::skeleton(("sk-games", idx), 44., 10., 4.)),
+                )
+        }))
+        .into_any_element()
+}
+
 fn table_columns(model: &TierModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let last_idx = model.rows.len().saturating_sub(1);
     div()
         .min_w(px(TABLE_MIN_WIDTH))
         .flex()
         .flex_col()
-        .child(table_header(&model.filter, cx))
-        .children(model.rows.iter().map(|row| tier_row(row, cx)))
+        .child(table_header(&model.filter, model.has_trend, cx))
+        .children(
+            model
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| tier_row(row, model.has_trend, index == last_idx, cx)),
+        )
         .into_any_element()
 }
 
-fn failure_block(
-    title: &str,
-    message: &str,
-    destructive: bool,
-    button_id: &'static str,
-    button_label: &'static str,
+fn table_header(
+    filter: &TierListFilter,
+    has_trend: bool,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    div()
-        .w_full()
-        .px(px(12.))
-        .py(px(12.))
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(px(8.))
-        .child(inline_note(title, message, destructive))
-        .child(shadcn::button(
-            button_id,
-            button_label,
-            ButtonVariant::Outline,
-            cx.listener(|this, _, _, cx| {
-                this.state
-                    .update(cx, |state, cx| state.refresh_tier_list(cx));
-            }),
-        ))
-        .into_any_element()
-}
-
-fn table_header(filter: &TierListFilter, cx: &mut Context<MainWindowView>) -> AnyElement {
     let sort = filter.sort;
     let sort_asc = filter.sort_asc;
-    let mut header = div()
-        .w_full()
-        .h(px(36.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(12.))
-        .border_b_1()
-        .border_color(theme::border_subtle());
-    for (index, column) in Column::ALL.into_iter().enumerate() {
+    let columns: &[Column] = if has_trend {
+        &Column::WITH_TREND
+    } else {
+        &Column::BASE
+    };
+    let mut header = shadcn::table_header();
+    for (index, &column) in columns.iter().enumerate() {
         let mark = column
             .sort_key()
             .map(|key| sort_indicator(sort, key, sort_asc))
@@ -1302,18 +1061,16 @@ fn table_header(filter: &TierListFilter, cx: &mut Context<MainWindowView>) -> An
                         .whitespace_nowrap()
                         .child(t(column.label())),
                 )
-                .child(div().w(px(12.)).flex_shrink_0().child(t(mark))),
+                .when(!mark.is_empty(), |cell| {
+                    cell.child(div().flex_shrink_0().child(t(mark)))
+                }),
             column,
         );
         header = header.child(
             cell.id(("tier-sort", index))
                 .cursor(CursorStyle::PointingHand)
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(if active {
                     theme::foreground()
                 } else {
@@ -1330,77 +1087,76 @@ fn table_header(filter: &TierListFilter, cx: &mut Context<MainWindowView>) -> An
     header.into_any_element()
 }
 
-fn tier_row(row: &TierRow, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn tier_row(
+    row: &TierRow,
+    has_trend: bool,
+    last: bool,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
     let champion_id = row.champion_id;
     let role = row.role;
     let win_percent = row.win_rate * 100.0;
-    div()
-        .id((
+    shadcn::table_row(
+        (
             "tier-row",
             champion_id as usize * 8 + role.ugg_int() as usize,
-        ))
-        .w_full()
-        .h(px(54.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(12.))
-        .border_b_1()
-        .border_color(theme::border_subtle())
-        .cursor(CursorStyle::PointingHand)
-        .hover(|style| style.bg(theme::accent()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.update(cx, |state, cx| {
-                state.open_champion_detail(champion_id, role, cx);
-            });
-        }))
-        .child(sized(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(theme::muted_fg())
-                .child(t(row.rank.to_string())),
-            Column::Rank,
-        ))
-        .child(sized(champion_cell(row), Column::Champion))
-        .child(sized(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(tier_badge(row.grade)),
-            Column::Tier,
-        ))
-        .child(sized(win_cell(row, win_percent), Column::WinRate))
-        .child(sized(rate_cell(row.pick_rate), Column::PickRate))
-        .child(sized(rate_cell(row.ban_rate), Column::BanRate))
-        .child(sized(rate_cell(row.presence), Column::Presence))
-        .child(sized(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::kda_color(row.kda))
-                .child(t(format_kda(row.kda))),
-            Column::Kda,
-        ))
-        .child(sized(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::foreground())
-                .child(t(format_games(row.games))),
-            Column::Games,
-        ))
-        .child(sized(trend_cell(row), Column::Trend))
-        .into_any_element()
+        ),
+        last,
+    )
+    .on_click(cx.listener(move |this, _, _, cx| {
+        this.state.update(cx, |state, cx| {
+            state.open_champion_detail(champion_id, role, cx);
+        });
+    }))
+    .child(sized(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(theme::mono())
+            .text_size(px(12.))
+            .text_color(theme::subtle_fg())
+            .child(t(row.rank.to_string())),
+        Column::Rank,
+    ))
+    .child(sized(champion_cell(row), Column::Champion))
+    .child(sized(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(shadcn::tier_badge(row.grade, 24.)),
+        Column::Tier,
+    ))
+    .child(sized(win_cell(row, win_percent), Column::WinRate))
+    .child(shadcn::td_num(
+        format_rate(row.pick_rate),
+        theme::foreground(),
+        84.,
+        false,
+    ))
+    .child(shadcn::td_num(
+        format_rate(row.ban_rate),
+        theme::foreground(),
+        84.,
+        false,
+    ))
+    .child(
+        div()
+            .w(px(96.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_end()
+            .font_family(theme::mono())
+            .text_size(px(12.))
+            .text_color(theme::muted_fg())
+            .child(t(format_grouped(row.games))),
+    )
+    .when(has_trend, |el| {
+        el.child(sized(trend_cell(row), Column::Trend))
+    })
+    .into_any_element()
 }
 
 fn champion_cell(row: &TierRow) -> gpui::Div {
@@ -1414,81 +1170,66 @@ fn champion_cell(row: &TierRow) -> gpui::Div {
         .child(framed_icon(
             row.portrait.clone(),
             &initials(&row.name),
-            36.,
-            8.,
+            28.,
+            6.,
         ))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .flex()
-                .flex_col()
-                .gap(px(1.))
+                .items_baseline()
+                .gap(px(6.))
                 .overflow_hidden()
                 .child(
                     div()
                         .min_w(px(0.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::foreground())
-                                .child(t(row.name.clone())),
-                        )
-                        .when(row.off_meta, |line| {
-                            line.child(shadcn::badge("Off-meta", BadgeVariant::Outline))
-                        }),
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::foreground())
+                        .child(t(row.name.clone())),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
                         .text_color(theme::muted_fg())
-                        .child(t(row.role.short_label())),
-                ),
+                        .child(t(role_display_label(row.role))),
+                )
+                .when(row.off_meta, |line| {
+                    line.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(theme::subtle_fg())
+                            .child(t("Off-meta")),
+                    )
+                }),
         )
 }
 
 fn win_cell(row: &TierRow, win_percent: f32) -> gpui::Div {
+    let color = theme::meta_winrate_color(win_percent);
+    let frac = ((win_percent - 44.0) / 14.0).clamp(0.0, 1.0);
     div()
         .w_full()
         .flex()
         .flex_col()
+        .items_end()
         .justify_center()
-        .gap(px(4.))
+        .gap(px(3.))
         .child(
             div()
-                .w_full()
-                .flex()
-                .justify_end()
-                .text_sm()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::winrate_color(win_percent))
+                .font_family(theme::mono())
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color)
                 .child(t(format_rate(row.win_rate))),
         )
-        .child(shadcn::progress_bar(
-            win_percent,
-            theme::winrate_color(win_percent),
-        ))
-}
-
-fn rate_cell(fraction: f32) -> gpui::Div {
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_end()
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::foreground())
-        .child(t(format_rate(fraction)))
+        .child(shadcn::micro_bar(frac, color, 64.))
 }
 
 fn trend_cell(row: &TierRow) -> gpui::Div {
@@ -1500,24 +1241,17 @@ fn trend_cell(row: &TierRow) -> gpui::Div {
         .justify_end()
         .gap(px(6.))
         .overflow_hidden()
-        .child(if row.trend.is_empty() {
-            div()
-                .w(px(72.))
-                .text_xs()
-                .text_color(theme::muted_fg())
-                .child(t("—"))
-                .into_any_element()
+        .child(if row.trend.len() >= 3 {
+            charts::patch_trend_sparkline(row.trend.clone(), 56., 20.)
         } else {
-            charts::patch_trend_sparkline(row.trend.clone(), 72., 26.)
+            div().w(px(56.)).into_any_element()
         })
         .child(
             div()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
+                .flex_shrink_0()
+                .font_family(theme::mono())
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(delta_color(row.delta))
                 .child(t(format_trend_delta(row.delta))),
         )
@@ -1526,27 +1260,8 @@ fn trend_cell(row: &TierRow) -> gpui::Div {
 fn sized(cell: gpui::Div, column: Column) -> gpui::Div {
     match column.width() {
         Some(width) => cell.w(px(width)).flex_shrink_0(),
-        None => cell.flex_1().min_w(px(220.)).overflow_hidden(),
+        None => cell.flex_1().min_w(px(200.)).overflow_hidden(),
     }
-}
-
-pub(crate) fn tier_badge(grade: TierGrade) -> AnyElement {
-    let (fill, ink, line) = theme::tier_grade_colors(grade);
-    div()
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(7.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(line)
-        .bg(fill)
-        .text_sm()
-        .font_weight(FontWeight::BOLD)
-        .text_color(ink)
-        .child(t(grade.label().to_string()))
-        .into_any_element()
 }
 
 pub(crate) fn framed_icon(
@@ -1665,116 +1380,13 @@ pub(crate) fn format_percent_value(percent: f32) -> String {
     }
 }
 
-fn format_kda(kda: f32) -> String {
-    if kda.is_finite() {
-        format!("{kda:.2}")
-    } else {
-        "0.00".to_string()
-    }
-}
-
 fn format_trend_delta(delta: Option<f32>) -> String {
     match delta {
         Some(value) if value.is_finite() && value.abs() < 0.05 => "0.0%".to_string(),
         Some(value) if value.is_finite() && value > 0.0 => format!("+{value:.1}%"),
         Some(value) if value.is_finite() => format!("{value:.1}%"),
-        _ => "1p".to_string(),
+        _ => String::new(),
     }
-}
-
-/// Light ink for type on the always-dark champion splash. Theme foreground
-/// flips on Paper and would disappear on this overlay.
-pub(crate) fn photo_ink() -> Rgba {
-    theme::with_alpha(0xFAFAFA, 0.96)
-}
-
-pub(crate) fn photo_muted() -> Rgba {
-    theme::with_alpha(0xE4E4E7, 0.78)
-}
-
-pub(crate) fn photo_scrim() -> Rgba {
-    theme::with_alpha(0x09090B, 0.86)
-}
-
-pub(crate) fn photo_veil() -> Rgba {
-    theme::with_alpha(0x09090B, 0.42)
-}
-
-pub(crate) fn photo_winrate(percent: f32) -> Rgba {
-    if percent >= 53.0 {
-        theme::with_alpha(0x4ADE80, 1.0)
-    } else if percent >= 49.0 {
-        photo_ink()
-    } else {
-        theme::with_alpha(0xFB7185, 1.0)
-    }
-}
-
-pub(crate) fn photo_delta(delta: f32) -> Rgba {
-    if delta > 0.05 {
-        theme::with_alpha(0x4ADE80, 1.0)
-    } else if delta < -0.05 {
-        theme::with_alpha(0xFB7185, 1.0)
-    } else {
-        photo_ink()
-    }
-}
-
-pub(crate) fn splash_grade(grade: TierGrade) -> AnyElement {
-    div()
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(7.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme::with_alpha(0x09090B, 0.78))
-        .border_1()
-        .border_color(theme::with_alpha(0xFFFFFF, 0.18))
-        .text_sm()
-        .font_weight(FontWeight::BOLD)
-        .text_color(splash_grade_ink(grade))
-        .child(t(grade.label().to_string()))
-        .into_any_element()
-}
-
-fn splash_grade_ink(grade: TierGrade) -> Rgba {
-    theme::with_alpha(
-        match grade {
-            TierGrade::Z => 0xC084FC,
-            TierGrade::S => 0xFBBF24,
-            TierGrade::A => 0x34D399,
-            TierGrade::B => 0x60A5FA,
-            TierGrade::C => 0xE7E5E4,
-            TierGrade::D => 0xFB7185,
-        },
-        1.0,
-    )
-}
-
-pub(crate) fn inline_note(title: &str, message: &str, destructive: bool) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if destructive {
-                    theme::destructive()
-                } else {
-                    theme::foreground()
-                })
-                .child(t(title.to_string())),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::muted_fg())
-                .child(t(message.to_string())),
-        )
-        .into_any_element()
 }
 
 fn delta_color(delta: Option<f32>) -> gpui::Rgba {
@@ -1813,7 +1425,7 @@ mod tests {
         assert_eq!(format_trend_delta(Some(1.2)), "+1.2%");
         assert_eq!(format_trend_delta(Some(-0.6)), "-0.6%");
         assert_eq!(format_trend_delta(Some(0.01)), "0.0%");
-        assert_eq!(format_trend_delta(None), "1p");
+        assert_eq!(format_trend_delta(None), "");
         assert_eq!(format_grouped(842), "842");
         assert_eq!(format_grouped(44_726), "44,726");
         assert_eq!(format_grouped(1_000_000), "1,000,000");

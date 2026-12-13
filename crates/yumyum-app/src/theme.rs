@@ -7,6 +7,7 @@
 //! readability bands. Order and Chaos inks darken on Paper so they stay legible
 //! on light surfaces.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{Rgba, rgb};
@@ -15,6 +16,7 @@ use yumyum_core::{ProfileLossColor, ProfileWinColor, ThemeId, TierGrade};
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static PROFILE_WIN_COLOR: AtomicU8 = AtomicU8::new(0);
 static PROFILE_LOSS_COLOR: AtomicU8 = AtomicU8::new(0);
+static MONO_FONT: OnceLock<&'static str> = OnceLock::new();
 
 pub const BLUE_ORDER: u32 = 0x4C9DFF;
 pub const RED_CHAOS: u32 = 0xFF5D6C;
@@ -22,6 +24,9 @@ pub const RED_CHAOS: u32 = 0xFF5D6C;
 const BLUE_ORDER_INK: u32 = 0x29568C;
 /// Same coral as [`RED_CHAOS`], darkened so it clears body text on Paper.
 const RED_CHAOS_INK: u32 = 0x993740;
+/// Fixed gold for high-tier win rates and S+ accents.
+const GOLD_DARK: u32 = 0xF5C542;
+const GOLD_PAPER: u32 = 0x8A5A00;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
@@ -34,9 +39,11 @@ pub struct ThemePalette {
     pub secondary_foreground: u32,
     pub muted: u32,
     pub muted_foreground: u32,
+    pub subtle_foreground: u32,
     pub accent: u32,
     pub accent_foreground: u32,
     pub primary: u32,
+    pub primary_solid: u32,
     pub primary_foreground: u32,
     pub destructive: u32,
     pub destructive_foreground: u32,
@@ -52,25 +59,27 @@ impl ThemePalette {
         match id {
             ThemeId::Graphite => Self {
                 id,
-                background: 0x0C0C0E,
-                foreground: 0xF4F4F5,
-                card: 0x131316,
-                card_foreground: 0xF4F4F5,
-                secondary: 0x1B1B1F,
-                secondary_foreground: 0xE4E4E7,
-                muted: 0x161619,
-                muted_foreground: 0x8E8E98,
-                accent: 0x232329,
-                accent_foreground: 0xF4F4F5,
-                primary: 0xFAFAFA,
-                primary_foreground: 0x09090B,
+                background: 0x0E1014,
+                foreground: 0xF2F4F8,
+                card: 0x15181F,
+                card_foreground: 0xF2F4F8,
+                secondary: 0x1B1F28,
+                secondary_foreground: 0xE1E5EC,
+                muted: 0x11141A,
+                muted_foreground: 0x9AA1B0,
+                subtle_foreground: 0x6B7282,
+                accent: 0x232833,
+                accent_foreground: 0xF2F4F8,
+                primary: 0x3B82F6,
+                primary_solid: 0x2563EB,
+                primary_foreground: 0xFFFFFF,
                 destructive: 0xE5484D,
                 destructive_foreground: 0x09090B,
                 positive: 0x34D399,
                 warning: 0xEAB308,
-                border: 0x26262C,
-                input: 0x26262C,
-                ring: 0xA1A1AA,
+                border: 0x2A2F3A,
+                input: 0x2A2F3A,
+                ring: 0x3B82F6,
             },
             ThemeId::Atelier => Self {
                 id,
@@ -82,9 +91,11 @@ impl ThemePalette {
                 secondary_foreground: 0xE6DDD2,
                 muted: 0x1E1A18,
                 muted_foreground: 0x9C9288,
+                subtle_foreground: 0x6E655D,
                 accent: 0x2D2723,
                 accent_foreground: 0xF5F1EB,
                 primary: 0xD97742,
+                primary_solid: 0xD97742,
                 primary_foreground: 0x140E0A,
                 destructive: 0xDC5A5A,
                 destructive_foreground: 0x140E0A,
@@ -104,9 +115,11 @@ impl ThemePalette {
                 secondary_foreground: 0xD5DEE9,
                 muted: 0x171E27,
                 muted_foreground: 0x8998AB,
+                subtle_foreground: 0x5E6B7B,
                 accent: 0x232E3B,
                 accent_foreground: 0xECF1F7,
                 primary: 0x6CB2EB,
+                primary_solid: 0x6CB2EB,
                 primary_foreground: 0x0A131C,
                 destructive: 0xE06C75,
                 destructive_foreground: 0x0A131C,
@@ -126,9 +139,11 @@ impl ThemePalette {
                 secondary_foreground: 0xD7E3DB,
                 muted: 0x161D19,
                 muted_foreground: 0x8A9B90,
+                subtle_foreground: 0x5F6E64,
                 accent: 0x232D28,
                 accent_foreground: 0xEEF3EF,
                 primary: 0x7FB08C,
+                primary_solid: 0x7FB08C,
                 primary_foreground: 0x0A120D,
                 destructive: 0xDF6368,
                 destructive_foreground: 0x0A120D,
@@ -148,9 +163,11 @@ impl ThemePalette {
                 secondary_foreground: 0x27272A,
                 muted: 0xEFECE6,
                 muted_foreground: 0x68665E,
+                subtle_foreground: 0x8A877E,
                 accent: 0xE2DFD7,
                 accent_foreground: 0x18181B,
                 primary: 0x18181B,
+                primary_solid: 0x18181B,
                 primary_foreground: 0xFAFAFA,
                 destructive: 0xDC2626,
                 destructive_foreground: 0xFFFFFF,
@@ -247,6 +264,10 @@ pub fn muted_fg() -> Rgba {
     rgb(palette().muted_foreground)
 }
 
+pub fn subtle_fg() -> Rgba {
+    rgb(palette().subtle_foreground)
+}
+
 pub fn accent() -> Rgba {
     rgb(palette().accent)
 }
@@ -258,6 +279,18 @@ pub fn accent_fg() -> Rgba {
 
 pub fn primary() -> Rgba {
     rgb(palette().primary)
+}
+
+pub fn primary_solid() -> Rgba {
+    rgb(palette().primary_solid)
+}
+
+pub fn set_mono_font(family: &'static str) {
+    let _ = MONO_FONT.set(family);
+}
+
+pub fn mono() -> &'static str {
+    MONO_FONT.get().copied().unwrap_or("Consolas")
 }
 
 #[allow(dead_code)]
@@ -377,8 +410,20 @@ pub fn red_chaos() -> Rgba {
     rgb(red_chaos_hex())
 }
 
+pub fn gold() -> Rgba {
+    gold_for(active_theme())
+}
+
+fn gold_for(id: ThemeId) -> Rgba {
+    if light_surface(id) {
+        rgb(GOLD_PAPER)
+    } else {
+        rgb(GOLD_DARK)
+    }
+}
+
 pub fn gold_accent() -> Rgba {
-    primary()
+    gold()
 }
 
 pub fn green_win() -> Rgba {
@@ -389,7 +434,7 @@ pub fn amber_warn() -> Rgba {
     rgb(palette().warning)
 }
 
-/// U.GG KDA bands: primary accent ≥ 5, green ≥ 3, blue ≥ 2, red below.
+/// U.GG KDA bands: gold ≥ 5, green ≥ 3, blue ≥ 2, red below.
 pub fn kda_color(ratio: f32) -> Rgba {
     if ratio >= 5.0 {
         gold_accent()
@@ -402,13 +447,27 @@ pub fn kda_color(ratio: f32) -> Rgba {
     }
 }
 
-/// U.GG win-rate bands, in percent: primary accent ≥ 60, green ≥ 53, neutral ≥ 49, red below.
+/// U.GG win-rate bands, in percent: gold ≥ 60, green ≥ 53, neutral ≥ 49, red below.
 pub fn winrate_color(percent: f32) -> Rgba {
     if percent >= 60.0 {
         gold_accent()
     } else if percent >= 53.0 {
         green_win()
     } else if percent >= 49.0 {
+        text_primary()
+    } else {
+        red_chaos()
+    }
+}
+
+/// Meta table win-rate bands (Tier List, KPI strip, item options):
+/// gold ≥ 53.5, green ≥ 51.5, neutral ≥ 48.0, red below.
+pub fn meta_winrate_color(percent: f32) -> Rgba {
+    if percent >= 53.5 {
+        gold()
+    } else if percent >= 51.5 {
+        green_win()
+    } else if percent >= 48.0 {
         text_primary()
     } else {
         red_chaos()
@@ -427,9 +486,9 @@ pub fn signed_delta_color(value: i32) -> Rgba {
 
 /// Badge fill, ink, and hairline for a tier grade.
 ///
-/// `Z` is prestige violet, `S` gold, `A` emerald, `B` azure, `C` slate, and
-/// `D` coral. Paper uses darker inks so each grade stays at least 4.5:1 on
-/// both the alabaster page and the white card.
+/// Retuned to match the Direction B tier icons: `Z` (S+) gold, `S` cobalt sky,
+/// `A` emerald, `B` slate, `C` stone, `D` muted slate. Paper uses darker inks
+/// so each grade clears 4.5:1 on both the alabaster canvas and white cards.
 #[allow(dead_code)]
 pub fn tier_grade_colors(grade: TierGrade) -> (Rgba, Rgba, Rgba) {
     tier_grade_colors_for(active_theme(), grade)
@@ -443,21 +502,21 @@ fn tier_grade_colors_for(id: ThemeId, grade: TierGrade) -> (Rgba, Rgba, Rgba) {
 fn tier_grade_ink_hex_for(id: ThemeId, grade: TierGrade) -> u32 {
     if light_surface(id) {
         match grade {
-            TierGrade::Z => 0x6B21A8,
-            TierGrade::S => 0x92400E,
-            TierGrade::A => 0x065F46,
-            TierGrade::B => 0x1D4ED8,
-            TierGrade::C => 0x44403C,
-            TierGrade::D => 0xBE123C,
+            TierGrade::Z => 0x8A5A00,
+            TierGrade::S => 0x1D4ED8,
+            TierGrade::A => 0x047857,
+            TierGrade::B => 0x475569,
+            TierGrade::C => 0x6B6459,
+            TierGrade::D => 0x57606E,
         }
     } else {
         match grade {
-            TierGrade::Z => 0xC084FC,
-            TierGrade::S => 0xFBBF24,
-            TierGrade::A => 0x34D399,
-            TierGrade::B => 0x60A5FA,
-            TierGrade::C => 0xA8A29E,
-            TierGrade::D => 0xFB7185,
+            TierGrade::Z => 0xF5C542,
+            TierGrade::S => 0x5B9BFF,
+            TierGrade::A => 0x34D3A0,
+            TierGrade::B => 0xA3B1C6,
+            TierGrade::C => 0xB3AC9F,
+            TierGrade::D => 0x8A93A3,
         }
     }
 }
@@ -482,6 +541,12 @@ mod tests {
         assert_eq!(winrate_color(55.0), green_win());
         assert_eq!(winrate_color(50.0), text_primary());
         assert_eq!(winrate_color(44.0), red_chaos());
+
+        assert_eq!(meta_winrate_color(54.0), gold());
+        assert_eq!(meta_winrate_color(53.5), gold());
+        assert_eq!(meta_winrate_color(52.0), green_win());
+        assert_eq!(meta_winrate_color(50.0), text_primary());
+        assert_eq!(meta_winrate_color(47.9), red_chaos());
     }
 
     #[test]
@@ -495,7 +560,8 @@ mod tests {
     fn all_five_themes_have_distinct_palettes() {
         let palettes: Vec<ThemePalette> = ThemeId::ALL.iter().copied().map(palette_for).collect();
         assert_eq!(palettes.len(), 5);
-        assert_eq!(palette_for(ThemeId::Graphite).primary, 0xFAFAFA);
+        assert_eq!(palette_for(ThemeId::Graphite).primary, 0x3B82F6);
+        assert_eq!(palette_for(ThemeId::Graphite).primary_solid, 0x2563EB);
         assert_eq!(palette_for(ThemeId::Atelier).primary, 0xD97742);
         assert_eq!(palette_for(ThemeId::Nordic).primary, 0x6CB2EB);
         assert_eq!(palette_for(ThemeId::Matcha).primary, 0x7FB08C);
@@ -541,7 +607,7 @@ mod tests {
                 );
             }
             assert!(
-                contrast(palette.primary_foreground, palette.primary) >= 4.5,
+                contrast(palette.primary_foreground, palette.primary_solid) >= 4.5,
                 "{id:?} primary label is below 4.5:1"
             );
             assert!(
@@ -590,11 +656,11 @@ mod tests {
         }
         assert_eq!(
             tier_grade_ink_hex_for(ThemeId::Graphite, yumyum_core::TierGrade::Z),
-            0xC084FC
+            0xF5C542
         );
         assert_eq!(
             tier_grade_ink_hex_for(ThemeId::Paper, yumyum_core::TierGrade::Z),
-            0x6B21A8
+            0x8A5A00
         );
         let active = tier_grade_colors(yumyum_core::TierGrade::A);
         assert_eq!(

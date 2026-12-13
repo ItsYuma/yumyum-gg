@@ -749,7 +749,7 @@ fn import_card(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyEl
         .gap(px(8.))
         .child(section_label("LCU AUTO-IMPORT"))
         .child(muted(
-            "When a champ-select build changes, YumBao writes only the pieces you enable: one rune page, the item set, and the current spell selection.",
+            "When a champ-select build changes, Bao.gg writes only the pieces you enable: one rune page, the item set, and the current spell selection.",
         ))
         .child(
             div()
@@ -800,7 +800,7 @@ fn draft_card(
         .gap(px(8.))
         .child(section_label("DRAFT ASSISTANT"))
         .child(muted(
-            "Opens the Draft tab when champ select starts, and shows hovered champions before they lock. Suggestions use OP.GG, your mastery, and a 5v5 matrix when one is loaded.",
+            "Opens the Draft tab when champ select starts, and shows hovered champions before they lock. Suggestions use meta data, your mastery, and a 5v5 matrix when one is loaded.",
         ))
         .child(
             div()

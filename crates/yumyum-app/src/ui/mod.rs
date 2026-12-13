@@ -1,3 +1,7 @@
+use std::sync::{Arc, OnceLock};
+
+use gpui::{Image, ImageFormat, SharedString};
+
 mod builds_view;
 mod champion_detail_view;
 mod charts;
@@ -20,3 +24,18 @@ pub use overlays::{
     BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH, BuildOverlayView, GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH,
     GoldDiffOverlayView,
 };
+
+pub(crate) fn t(text: impl Into<SharedString>) -> SharedString {
+    text.into()
+}
+
+pub(crate) fn brand_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../../assets/yum-bao-icon.png").to_vec(),
+        ))
+    })
+    .clone()
+}

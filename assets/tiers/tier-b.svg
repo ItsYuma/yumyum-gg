@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><title>B tier</title>
+  <defs>
+    <linearGradient id="b1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#C3CDDB"/><stop offset="1" stop-color="#6D7A8C"/></linearGradient>
+  </defs>
+  <path d="M7.2 1.4 H16.8 L22.6 7.2 V16.8 L16.8 22.6 H7.2 L1.4 16.8 V7.2 Z" fill="url(#b1)"/>
+  <path d="M8.2 3.7 H15.8 L20.3 8.2 V15.8 L15.8 20.3 H8.2 L3.7 15.8 V8.2 Z" fill="#1E2632"/>
+  <path d="M8.2 3.7 H15.8 L20.3 8.2 V15.8 L15.8 20.3 H8.2 L3.7 15.8 V8.2 Z" stroke="#E4EBF5" stroke-opacity=".35" stroke-width=".6"/>
+  <path d="M9.7 15.5 V8.5 H13.4 L14.7 9.8 V10.7 L13.4 12 H9.7 M13.4 12 L14.9 13.3 V14.2 L13.6 15.5 H9.7" stroke="#E6EDF7" stroke-width="1.7" stroke-linejoin="miter" stroke-miterlimit="4" stroke-linecap="butt"/>
+</svg>

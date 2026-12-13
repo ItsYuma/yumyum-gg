@@ -205,12 +205,11 @@ impl BuildsMatchupSort {
     }
 }
 
-/// Which compact builds filter popover is open.
+/// Which compact builds filter tray is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BuildsFilterMenu {
-    Rank,
-    Queue,
-    Region,
+    Scope,
+    Overflow,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -479,6 +478,7 @@ pub(crate) struct AppState {
     pub tier_list_error: Option<String>,
     pub builds_selected_champion: Option<(u32, Role)>,
     pub builds_open_menu: Option<BuildsFilterMenu>,
+    pub builds_rune_edit_open: bool,
     pub builds_detail_tab: BuildsDetailTab,
     pub builds_matchup_filter: BuildsMatchupFilter,
     pub builds_matchup_sort: BuildsMatchupSort,
@@ -645,6 +645,7 @@ impl AppState {
             tier_list_error: None,
             builds_selected_champion: None,
             builds_open_menu: None,
+            builds_rune_edit_open: false,
             builds_detail_tab: BuildsDetailTab::Overview,
             builds_matchup_filter: BuildsMatchupFilter::All,
             builds_matchup_sort: BuildsMatchupSort::WinRate,
@@ -948,6 +949,11 @@ impl AppState {
         self.finish(Change::Desktop, cx);
     }
 
+    pub fn toggle_rune_editor(&mut self, cx: &mut Context<Self>) {
+        self.builds_rune_edit_open = !self.builds_rune_edit_open;
+        self.finish(Change::Desktop, cx);
+    }
+
     pub fn set_tier_list_role(&mut self, role: Role, cx: &mut Context<Self>) {
         self.builds_open_menu = None;
         if self.tier_list_filter.role != role {
@@ -1050,6 +1056,7 @@ impl AppState {
         };
         self.builds_selected_champion = Some((champion_id, role));
         self.builds_open_menu = None;
+        self.builds_rune_edit_open = false;
         self.builds_detail_tab = BuildsDetailTab::Overview;
         self.manual_champion_id = Some(champion_id);
         self.manual_role = role;
@@ -1070,6 +1077,7 @@ impl AppState {
     pub fn back_to_tier_list(&mut self, cx: &mut Context<Self>) {
         self.builds_selected_champion = None;
         self.builds_open_menu = None;
+        self.builds_rune_edit_open = false;
         self.finish(Change::Desktop, cx);
     }
 

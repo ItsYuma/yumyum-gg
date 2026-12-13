@@ -24,7 +24,7 @@ use crate::ui::format::{
 use crate::ui::main_window::MainWindowView;
 use crate::ui::names::{rune_name, rune_style_name, summoner_spell_short};
 use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
-use crate::ui::widgets::t;
+use crate::ui::t;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayoutTier {

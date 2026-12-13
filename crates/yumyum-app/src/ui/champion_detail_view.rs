@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use gpui::{AnyElement, Context, CursorStyle, FontWeight, IntoElement, Rgba, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, CursorStyle, FontWeight, IntoElement, Rgba, div, prelude::*, px, relative,
+    rgb,
+};
 use yumyum_core::{
     BuildRowHighlight, ChampionMatchupIntel, DamageType, DraftCounterEntry, DraftSynergyEntry,
     EditableRunePage, GameflowPhase, Role, RuneTreeCatalog, TierGrade, TierListFilter,
@@ -16,16 +19,15 @@ use crate::state::{
 };
 use crate::theme;
 use crate::ui::builds_view::{
-    champion_paths, filter_menu_chips, filter_menu_tray, format_games, format_grouped,
-    format_percent_value, format_rate, framed_icon, initials, inline_note, photo_delta, photo_ink,
-    photo_scrim, photo_veil, role_switch, splash_fill, tier_badge,
+    champion_paths, format_games, format_grouped, format_percent_value, format_rate, framed_icon,
+    initials, role_display_label, scope_chip, scope_menu_tray,
 };
 use crate::ui::charts;
 use crate::ui::main_window::MainWindowView;
 use crate::ui::names::{rune_name, rune_style_name, summoner_spell_name};
 use crate::ui::rune_editor;
 use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
-use crate::ui::widgets::t;
+use crate::ui::t;
 
 pub fn champion_detail(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
     let model = {
@@ -33,28 +35,28 @@ pub fn champion_detail(view: &MainWindowView, cx: &mut Context<MainWindowView>) 
         DetailModel::capture(state)
     };
     let Some(model) = model else {
-        return div()
-            .child(shadcn::button(
+        return shadcn::empty_state(
+            "Champion not found",
+            "This champion isn't in the current catalog.",
+            Some(shadcn::button_sm(
                 "detail-back-missing",
-                "← Tier list",
-                ButtonVariant::Ghost,
+                "‹ Tier list",
+                ButtonVariant::Secondary,
                 cx.listener(|this, _, _, cx| {
                     this.state
                         .update(cx, |state, cx| state.back_to_tier_list(cx));
                 }),
-            ))
-            .into_any_element();
+            )),
+        );
     };
     div()
         .w_full()
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(16.))
-        .child(top_bar(&model, cx))
-        .child(hero(&model, cx))
-        .child(kpi_strip(model.kpis.as_ref(), model.grade))
-        .child(detail_tabs(model.tab, cx))
+        .gap(px(12.))
+        .child(back_row(&model, cx))
+        .child(header_card(&model, cx))
         .child(match model.tab {
             BuildsDetailTab::Overview => overview_tab(&model, cx),
             BuildsDetailTab::Matchups => matchups_tab(&model, view.opponent_input.clone(), cx),
@@ -68,6 +70,7 @@ struct DetailModel {
     name: String,
     portrait: Option<std::path::PathBuf>,
     patch: String,
+    app_patch: String,
     filter: TierListFilter,
     menu: Option<BuildsFilterMenu>,
     tab: BuildsDetailTab,
@@ -79,12 +82,14 @@ struct DetailModel {
     import_status: Option<String>,
     next_buy: Option<NextBuy>,
     styles: Vec<StylePill>,
-    good: Vec<RivalSplash>,
-    tough: Vec<RivalSplash>,
+    active_build_meta: Option<(f32, u32)>,
+    good: Vec<MatchupQuickRow>,
+    tough: Vec<MatchupQuickRow>,
     build_loading: bool,
     build_error: Option<String>,
     build: Option<BuildPanel>,
     rune_page: Option<(EditableRunePage, bool)>,
+    rune_edit_open: bool,
     rune_catalog: Arc<RuneTreeCatalog>,
     matchups: MatchupPanel,
     stats: Option<StatsPanel>,
@@ -118,17 +123,16 @@ struct StylePill {
     index: usize,
     label: String,
     win_rate: f32,
-    matches: u32,
     active: bool,
     keystone: Option<std::path::PathBuf>,
-    core_item: Option<std::path::PathBuf>,
 }
 
-struct RivalSplash {
+struct MatchupQuickRow {
     champion_id: u32,
     name: String,
     delta: f32,
-    art: Option<std::path::PathBuf>,
+    games: u32,
+    portrait: Option<std::path::PathBuf>,
 }
 
 struct BuildPanel {
@@ -141,8 +145,6 @@ struct BuildPanel {
     secondary_minors: Vec<RuneSlot>,
     shards: Vec<RuneSlot>,
     spells: [SpellSlot; 2],
-    flash_on_f: bool,
-    swap_spells: bool,
     starting: Vec<ItemSlot>,
     core: Vec<ItemSlot>,
     fourth: Vec<ItemChoice>,
@@ -284,8 +286,8 @@ impl DetailModel {
             .as_ref()
             .map(|intel| {
                 (
-                    rival_splashes(state, &intel.strong_counters, false),
-                    rival_splashes(state, &intel.weak_counters, true),
+                    matchup_quick_rows(state, &intel.strong_counters, false),
+                    matchup_quick_rows(state, &intel.weak_counters, true),
                 )
             })
             .unwrap_or_default();
@@ -338,7 +340,7 @@ impl DetailModel {
             })
             .filter(|patch| !patch.is_empty())
             .unwrap_or_else(|| state.ddragon_patch.clone());
-        let styles = state
+        let styles: Vec<StylePill> = state
             .available_builds
             .iter()
             .enumerate()
@@ -346,7 +348,6 @@ impl DetailModel {
                 index,
                 label: build.style.label().to_string(),
                 win_rate: build.win_rate(),
-                matches: build.matches,
                 active: index == state.selected_build_idx,
                 keystone: build
                     .perk_ids
@@ -354,14 +355,13 @@ impl DetailModel {
                     .copied()
                     .filter(|id| *id > 0)
                     .and_then(|id| state.icons.path(&IconKey::Rune(id))),
-                core_item: build
-                    .core_items
-                    .first()
-                    .copied()
-                    .filter(|id| *id > 0)
-                    .and_then(|id| state.icons.path(&IconKey::Item(id))),
             })
             .collect();
+        let active_build_meta = state
+            .available_builds
+            .get(state.selected_build_idx)
+            .filter(|b| b.matches > 0)
+            .map(|b| (b.win_rate(), b.matches));
         let build = state
             .effective_selected_build()
             .map(|build| build_panel(state, &build, highlight));
@@ -382,6 +382,7 @@ impl DetailModel {
             name,
             portrait,
             patch,
+            app_patch: state.ddragon_patch.clone(),
             filter: state.tier_list_filter.clone(),
             menu: state.builds_open_menu,
             tab: state.builds_detail_tab,
@@ -395,12 +396,14 @@ impl DetailModel {
             import_status: state.import_status.clone(),
             next_buy,
             styles,
+            active_build_meta,
             good,
             tough,
             build_loading: state.build_loading,
             build_error: state.build_error.clone(),
             build,
             rune_page: state.current_rune_page(),
+            rune_edit_open: state.builds_rune_edit_open,
             rune_catalog: Arc::clone(&state.rune_catalog),
             matchups: MatchupPanel {
                 loading: state.builds_matchup_loading,
@@ -552,8 +555,6 @@ fn build_panel(
             spell_slot(state, spell_d, "D"),
             spell_slot(state, spell_f, "F"),
         ],
-        flash_on_f: state.config.flash_on_f,
-        swap_spells: state.config.swap_other_spells,
         starting: build
             .starting_items
             .iter()
@@ -643,7 +644,11 @@ fn lane_population(state: &AppState, role: Role) -> usize {
         .count()
 }
 
-fn rival_splashes(state: &AppState, rows: &[DraftCounterEntry], tough: bool) -> Vec<RivalSplash> {
+fn matchup_quick_rows(
+    state: &AppState,
+    rows: &[DraftCounterEntry],
+    tough: bool,
+) -> Vec<MatchupQuickRow> {
     let mut rows = rows.to_vec();
     if tough {
         rows.sort_by(|left, right| left.my_win_rate.total_cmp(&right.my_win_rate));
@@ -651,14 +656,15 @@ fn rival_splashes(state: &AppState, rows: &[DraftCounterEntry], tough: bool) -> 
         rows.sort_by(|left, right| right.my_win_rate.total_cmp(&left.my_win_rate));
     }
     rows.into_iter()
-        .take(4)
+        .take(5)
         .map(|entry| {
-            let (_, art) = champion_paths(state, entry.champion_id, &entry.champion_name);
-            RivalSplash {
+            let (portrait, _) = champion_paths(state, entry.champion_id, &entry.champion_name);
+            MatchupQuickRow {
                 champion_id: entry.champion_id,
                 name: entry.champion_name,
                 delta: unit_percent(entry.my_win_rate) - 50.0,
-                art,
+                games: entry.play,
+                portrait,
             }
         })
         .collect()
@@ -815,7 +821,11 @@ fn priority_letters(priority: &str, order: &str) -> Vec<char> {
     letters
 }
 
-fn top_bar(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+// ---------------------------------------------------------------------------
+// Header Block (Back Row + Single Hero/KPI/Tabs Card)
+// ---------------------------------------------------------------------------
+
+fn back_row(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
         .w_full()
         .min_w(px(0.))
@@ -824,85 +834,65 @@ fn top_bar(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement 
         .gap(px(8.))
         .child(
             div()
-                .id("detail-command")
                 .w_full()
-                .h(px(40.))
-                .min_w(px(0.))
+                .h(px(28.))
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(8.))
-                .overflow_x_scroll()
-                .child(shadcn::button(
+                .child(shadcn::button_sm(
                     "detail-back",
-                    "← Tier list",
+                    "‹ Tier list",
                     ButtonVariant::Ghost,
                     cx.listener(|this, _, _, cx| {
                         this.state
                             .update(cx, |state, cx| state.back_to_tier_list(cx));
                     }),
                 ))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .overflow_hidden()
-                        .child(crumb("Tier list"))
-                        .child(crumb("/"))
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::foreground())
-                                .child(t(model.name.clone())),
-                        ),
-                )
-                .child(role_switch(model.role, true, cx))
-                .child(filter_menu_chips(&model.filter, model.menu, cx)),
+                .child(scope_chip(&model.filter, model.menu, cx)),
         )
-        .when(model.menu.is_some(), |column| {
-            column.child(filter_menu_tray(&model.filter, model.menu, cx))
+        .when(model.menu == Some(BuildsFilterMenu::Scope), |column| {
+            column.child(scope_menu_tray(&model.filter, cx))
         })
         .into_any_element()
 }
 
-fn crumb(text: &str) -> AnyElement {
-    div()
-        .text_sm()
-        .text_color(theme::muted_fg())
-        .flex_shrink_0()
-        .child(t(text.to_string()))
+fn header_card(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    shadcn::card()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(hero_row(model, cx))
+        .child(shadcn::separator())
+        .child(detail_tabs_bar(model, cx))
         .into_any_element()
 }
 
-fn hero(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn hero_row(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let show_patch =
+        !model.patch.is_empty() && model.patch != "syncing" && model.patch != model.app_patch;
     div()
         .w_full()
         .min_w(px(0.))
-        .px(px(16.))
-        .py(px(14.))
+        .p(px(16.))
         .flex()
         .flex_wrap()
         .items_center()
         .gap(px(16.))
-        .rounded(px(12.))
-        .bg(theme::card_bg())
-        .border_1()
-        .border_color(theme::border())
-        .child(portrait_mark(model))
+        .child(framed_icon(
+            model.portrait.clone(),
+            &initials(&model.name),
+            64.,
+            10.,
+        ))
         .child(
             div()
-                .flex_1()
-                .min_w(px(220.))
+                .min_w(px(160.))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(6.))
                 .overflow_hidden()
                 .child(
                     div()
@@ -910,68 +900,42 @@ fn hero(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
                         .child(t(model.name.clone())),
                 )
-                .child(identity_chips(model, cx))
-                .child(role_share_chips(&model.roles, model.role, cx)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(role_share_chips(&model.roles, model.role, cx))
+                        .when_some(model.damage, |row, damage| row.child(damage_badge(damage)))
+                        .when(show_patch, |row| {
+                            row.child(shadcn::badge(
+                                format!("Patch {}", model.patch),
+                                BadgeVariant::Secondary,
+                            ))
+                        })
+                        .when_some(model.opponent.as_ref(), |row, opponent| {
+                            row.child(shadcn::button_sm(
+                                "detail-clear-opponent",
+                                format!("vs. {} ×", opponent.name),
+                                ButtonVariant::Secondary,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |state, cx| {
+                                        state.select_builds_opponent(None, cx);
+                                    });
+                                }),
+                            ))
+                        }),
+                ),
         )
+        .child(kpi_cluster(model.kpis.as_ref(), model.grade))
+        .child(div().flex_1().min_w(px(8.)))
         .child(action_cluster(model, cx))
-        .into_any_element()
-}
-
-fn portrait_mark(model: &DetailModel) -> AnyElement {
-    let mut frame = div()
-        .relative()
-        .w(px(76.))
-        .h(px(76.))
-        .flex_shrink_0()
-        .child(framed_icon(
-            model.portrait.clone(),
-            &initials(&model.name),
-            76.,
-            12.,
-        ));
-    if let Some(grade) = model.grade {
-        frame = frame.child(
-            div()
-                .absolute()
-                .top(px(-6.))
-                .left(px(-6.))
-                .child(tier_badge(grade)),
-        );
-    }
-    frame.into_any_element()
-}
-
-fn identity_chips(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.))
-        .when(!model.patch.is_empty(), |row| {
-            row.child(shadcn::badge(
-                format!("Patch {}", model.patch),
-                BadgeVariant::Secondary,
-            ))
-        })
-        .when_some(model.damage, |row, damage| row.child(damage_badge(damage)))
-        .when_some(model.opponent.as_ref(), |row, opponent| {
-            let label = format!("vs. {} ×", opponent.name);
-            row.child(shadcn::button(
-                "detail-clear-opponent",
-                label,
-                ButtonVariant::Outline,
-                cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |state, cx| {
-                        state.select_builds_opponent(None, cx);
-                    });
-                }),
-            ))
-        })
         .into_any_element()
 }
 
@@ -980,50 +944,102 @@ fn role_share_chips(
     selected: Role,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
+    let mut track = shadcn::segmented(true);
     for share in roles {
         let role = share.role;
-        let active = role == selected;
         let label = match share.rate {
-            Some(rate) if rate > 0.0 => format!("{} {:.0}%", role.short_label(), rate),
-            _ => role.short_label().to_string(),
+            Some(rate) if rate > 0.0 => format!("{} {:.0}%", role_display_label(role), rate),
+            _ => role_display_label(role).to_string(),
         };
-        row = row.child(
-            div()
-                .id(("detail-share", role.ugg_int() as usize))
-                .h(px(24.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(if active {
-                    theme::foreground()
-                } else {
-                    theme::border_subtle()
-                })
-                .bg(if active {
-                    theme::secondary()
-                } else {
-                    theme::muted_bg()
-                })
-                .cursor(CursorStyle::PointingHand)
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(theme::foreground())
-                .hover(|style| style.bg(theme::accent()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state
-                        .update(cx, |state, cx| state.set_builds_detail_role(role, cx));
-                }))
-                .child(t(label)),
-        );
+        track = track.child(shadcn::segment(
+            ("detail-share", role.ugg_int() as usize),
+            label,
+            role == selected,
+            cx.listener(move |this, _, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.set_builds_detail_role(role, cx));
+            }),
+        ));
     }
-    row.into_any_element()
+    track.into_any_element()
+}
+
+fn kpi_cluster(kpis: Option<&Kpis>, grade: Option<TierGrade>) -> AnyElement {
+    let Some(kpis) = kpis else {
+        return div()
+            .text_size(px(12.))
+            .text_color(theme::muted_fg())
+            .child(t("No lane stats for this role yet"))
+            .into_any_element();
+    };
+    let win_percent = kpis.win_rate * 100.0;
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(20.))
+        .child(kpi_item(
+            match grade {
+                Some(grade) => shadcn::tier_badge(grade, 32.),
+                None => kpi_mono("—".to_string(), theme::muted_fg()),
+            },
+            "Tier",
+        ))
+        .child(kpi_item(
+            kpi_mono(
+                rank_text(kpis.lane_rank, kpis.lane_count),
+                theme::foreground(),
+            ),
+            "Rank",
+        ))
+        .child(kpi_item(
+            kpi_mono(
+                format_rate(kpis.win_rate),
+                theme::meta_winrate_color(win_percent),
+            ),
+            "Win %",
+        ))
+        .child(kpi_item(
+            kpi_mono(format_rate(kpis.pick_rate), theme::foreground()),
+            "Pick %",
+        ))
+        .child(kpi_item(
+            kpi_mono(format_rate(kpis.ban_rate), theme::foreground()),
+            "Ban %",
+        ))
+        .child(kpi_item(
+            kpi_mono(format_grouped(kpis.games), theme::foreground()),
+            "Matches",
+        ))
+        .into_any_element()
+}
+
+fn kpi_mono(text: String, color: Rgba) -> AnyElement {
+    div()
+        .font_family(theme::mono())
+        .text_size(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .text_color(color)
+        .child(t(text))
+        .into_any_element()
+}
+
+fn kpi_item(value: AnyElement, label: &'static str) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .justify_center()
+        .gap(px(2.))
+        .child(value)
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(theme::muted_fg())
+                .child(t(label)),
+        )
+        .into_any_element()
 }
 
 fn action_cluster(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
@@ -1032,48 +1048,58 @@ fn action_cluster(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyE
         .flex()
         .flex_col()
         .items_end()
-        .gap(px(8.))
+        .gap(px(6.))
         .flex_shrink_0()
         .child(
             div()
                 .flex()
                 .flex_wrap()
+                .items_center()
                 .justify_end()
                 .gap(px(6.))
-                .child(import_button(
+                .child(shadcn::button_sm(
                     "detail-import-runes",
                     "Runes",
-                    ImportRequest::runes(),
-                    ButtonVariant::Outline,
-                    cx,
+                    ButtonVariant::Ghost,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.import_now(ImportRequest::runes(), cx));
+                    }),
                 ))
-                .child(import_button(
+                .child(shadcn::button_sm(
                     "detail-import-items",
                     "Items",
-                    ImportRequest::items(),
-                    ButtonVariant::Outline,
-                    cx,
+                    ButtonVariant::Ghost,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.import_now(ImportRequest::items(), cx));
+                    }),
                 ))
-                .child(import_button(
+                .child(shadcn::button_sm(
                     "detail-import-spells",
                     "Spells",
-                    ImportRequest::spells(),
-                    ButtonVariant::Outline,
-                    cx,
+                    ButtonVariant::Ghost,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |state, cx| {
+                            state.import_now(ImportRequest::spells(), cx);
+                        });
+                    }),
                 ))
-                .child(import_button(
+                .child(shadcn::button(
                     "detail-import-all",
-                    "Import All",
-                    ImportRequest::all(),
+                    "Import all",
                     ButtonVariant::Primary,
-                    cx,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.import_now(ImportRequest::all(), cx));
+                    }),
                 )),
         )
         .when_some(model.import_status.clone(), |column, status| {
             column.child(
                 div()
                     .max_w(px(280.))
-                    .text_xs()
+                    .text_size(px(11.))
                     .text_color(if failed {
                         theme::destructive()
                     } else {
@@ -1093,22 +1119,17 @@ fn next_buy_line(buy: &NextBuy) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(6.))
+        .text_size(px(11.))
+        .child(div().text_color(theme::muted_fg()).child(t("Next buy")))
         .child(
             div()
-                .text_xs()
-                .text_color(theme::muted_fg())
-                .child(t("Next buy")),
-        )
-        .child(
-            div()
-                .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::foreground())
                 .child(t(buy.name.clone())),
         )
         .child(
             div()
-                .text_xs()
+                .font_family(theme::mono())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if buy.affordable {
                     theme::green_win()
@@ -1124,144 +1145,25 @@ fn next_buy_line(buy: &NextBuy) -> AnyElement {
         .into_any_element()
 }
 
-fn kpi_strip(kpis: Option<&Kpis>, grade: Option<TierGrade>) -> AnyElement {
-    let Some(kpis) = kpis else {
-        return inline_note(
-            "No lane stats",
-            "This champion has no row for the selected role in the current tier list.",
-            false,
-        );
-    };
-    let win_percent = kpis.win_rate * 100.0;
-    div()
-        .id("detail-kpis")
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .overflow_x_scroll()
-        .rounded(px(10.))
-        .bg(theme::card_bg())
-        .border_1()
-        .border_color(theme::border())
-        .child(kpi_cell(tier_value(grade), "Tier", false))
-        .child(kpi_cell(
-            kpi_value(
-                rank_text(kpis.lane_rank, kpis.lane_count),
-                theme::foreground(),
-            ),
-            "Rank",
-            false,
-        ))
-        .child(kpi_cell(
-            kpi_value(
-                format_rate(kpis.win_rate),
-                theme::winrate_color(win_percent),
-            ),
-            "Win rate",
-            false,
-        ))
-        .child(kpi_cell(
-            kpi_value(format_rate(kpis.pick_rate), theme::foreground()),
-            "Pick rate",
-            false,
-        ))
-        .child(kpi_cell(
-            kpi_value(format_rate(kpis.ban_rate), theme::foreground()),
-            "Ban rate",
-            false,
-        ))
-        .child(kpi_cell(
-            kpi_value(format_grouped(kpis.games), theme::foreground()),
-            "Matches",
-            true,
-        ))
-        .into_any_element()
-}
-
-fn tier_value(grade: Option<TierGrade>) -> AnyElement {
-    match grade {
-        Some(grade) => {
-            let (_, ink, _) = theme::tier_grade_colors(grade);
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(ink)
-                .child(t(grade.label().to_string()))
-                .into_any_element()
-        }
-        None => kpi_value("—".to_string(), theme::muted_fg()),
-    }
-}
-
-fn kpi_value(text: String, color: Rgba) -> AnyElement {
-    div()
-        .text_lg()
-        .font_weight(FontWeight::BOLD)
-        .whitespace_nowrap()
-        .text_color(color)
-        .child(t(text))
-        .into_any_element()
-}
-
-fn kpi_cell(value: AnyElement, label: &str, last: bool) -> AnyElement {
-    div()
-        .flex_1()
-        .min_w(px(108.))
-        .px(px(8.))
-        .py(px(12.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(2.))
-        .when(!last, |cell| {
-            cell.border_r_1().border_color(theme::border_subtle())
-        })
-        .child(value)
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::muted_fg())
-                .child(t(label.to_string())),
-        )
-        .into_any_element()
-}
-
-fn rank_text(rank: usize, total: usize) -> String {
-    if rank == 0 {
-        "—".to_string()
-    } else if total == 0 {
-        format!("#{rank}")
-    } else {
-        format!("#{rank} / {total}")
-    }
-}
-
-fn detail_tabs(selected: BuildsDetailTab, cx: &mut Context<MainWindowView>) -> AnyElement {
-    let mut tabs = div()
-        .w_full()
-        .flex()
-        .items_end()
-        .border_b_1()
-        .border_color(theme::border());
+fn detail_tabs_bar(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let mut tabs = div().flex().items_end().gap(px(4.));
     for (index, tab) in BuildsDetailTab::ALL.iter().copied().enumerate() {
-        let active = tab == selected;
+        let active = tab == model.tab;
         tabs = tabs.child(
             div()
                 .id(("detail-tab", index))
                 .h(px(40.))
-                .px(px(14.))
-                .mb(px(-1.))
+                .px(px(12.))
                 .flex()
                 .items_center()
-                .border_b_1()
+                .border_b_2()
                 .border_color(if active {
-                    theme::foreground()
+                    theme::primary()
                 } else {
                     theme::with_alpha(0x000000, 0.0)
                 })
                 .cursor(CursorStyle::PointingHand)
-                .text_sm()
+                .text_size(px(13.))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -1280,8 +1182,86 @@ fn detail_tabs(selected: BuildsDetailTab, cx: &mut Context<MainWindowView>) -> A
                 .child(t(tab.label())),
         );
     }
-    tabs.into_any_element()
+
+    div()
+        .w_full()
+        .px(px(16.))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(tabs)
+        .when(model.styles.len() > 1, |bar| {
+            bar.child(style_variants_segmented(&model.styles, cx))
+        })
+        .into_any_element()
 }
+
+fn style_variants_segmented(styles: &[StylePill], cx: &mut Context<MainWindowView>) -> AnyElement {
+    let mut track = shadcn::segmented(true);
+    for style in styles {
+        let index = style.index;
+        let active = style.active;
+        track = track.child(
+            div()
+                .id(("detail-style", index))
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.))
+                .cursor(CursorStyle::PointingHand)
+                .bg(if active {
+                    theme::accent()
+                } else {
+                    theme::with_alpha(0x000000, 0.0)
+                })
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    theme::foreground()
+                } else {
+                    theme::muted_fg()
+                })
+                .hover(|el| el.text_color(theme::foreground()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.select_build(index, cx));
+                }))
+                .child(framed_icon(style.keystone.clone(), "R", 18., 999.))
+                .child(t(style.label.clone()))
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(11.))
+                        .text_color(theme::meta_winrate_color(style.win_rate))
+                        .child(t(format_percent_value(style.win_rate))),
+                ),
+        );
+    }
+    track.into_any_element()
+}
+
+fn rank_text(rank: usize, total: usize) -> String {
+    if rank == 0 {
+        "—".to_string()
+    } else if total == 0 {
+        format!("#{rank}")
+    } else {
+        format!("#{rank} / {total}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overview / Build Tab
+// ---------------------------------------------------------------------------
 
 fn overview_tab(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
@@ -1289,35 +1269,31 @@ fn overview_tab(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyEle
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(16.))
-        .when(!model.styles.is_empty(), |page| {
-            page.child(style_row(&model.styles, cx))
-        })
-        .when(model.build_loading, |page| {
-            page.child(inline_note(
-                "Loading build",
-                "Fetching runes, items, and skill order.",
-                false,
-            ))
-        })
-        .when(model.build_error.is_some(), |page| {
-            page.child(retry_block(
-                "Couldn't load the build",
-                model.build_error.as_deref().unwrap_or("Unknown error"),
-                true,
-                "detail-build-retry",
-                cx,
-            ))
-        })
+        .gap(px(12.))
         .child(match &model.build {
             Some(build) => workbench(model, build, cx),
-            None if model.build_loading || model.build_error.is_some() => div().into_any_element(),
-            None => retry_block(
+            None if model.build_loading => build_loading_skeleton(),
+            None if model.build_error.is_some() => shadcn::error_state(
+                "Couldn't load the build",
+                model
+                    .build_error
+                    .as_deref()
+                    .unwrap_or("Unknown error")
+                    .to_string(),
+                shadcn::button(
+                    "detail-build-retry",
+                    "Retry",
+                    ButtonVariant::Secondary,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.retry_builds_champion(cx));
+                    }),
+                ),
+            ),
+            None => shadcn::empty_state(
                 "No build yet",
-                "No published build for this champion and role.",
-                false,
-                "detail-build-empty",
-                cx,
+                "There isn't a published build for this champion and role.",
+                None,
             ),
         })
         .when(
@@ -1330,83 +1306,102 @@ fn overview_tab(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyEle
         .into_any_element()
 }
 
-fn style_row(styles: &[StylePill], cx: &mut Context<MainWindowView>) -> AnyElement {
+fn build_loading_skeleton() -> AnyElement {
     div()
-        .id("build-styles")
         .w_full()
         .min_w(px(0.))
-        .overflow_x_scroll()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .children(styles.iter().map(|style| style_card(style, cx))),
-        )
-        .into_any_element()
-}
-
-fn style_card(style: &StylePill, cx: &mut Context<MainWindowView>) -> AnyElement {
-    let index = style.index;
-    div()
-        .id(("detail-style", index))
-        .h(px(64.))
-        .px(px(10.))
-        .flex_shrink_0()
         .flex()
-        .items_center()
-        .gap(px(8.))
-        .rounded(px(10.))
-        .border_1()
-        .border_color(if style.active {
-            theme::foreground()
-        } else {
-            theme::border()
-        })
-        .bg(if style.active {
-            theme::secondary()
-        } else {
-            theme::card_bg()
-        })
-        .cursor(CursorStyle::PointingHand)
-        .hover(|style| style.bg(theme::accent()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.select_build(index, cx));
-        }))
-        .child(framed_icon(style.keystone.clone(), "R", 28., 6.))
-        .child(framed_icon(style.core_item.clone(), "I", 28., 6.))
+        .flex_wrap()
+        .items_stretch()
+        .gap(px(12.))
         .child(
-            div()
+            shadcn::card()
+                .w(relative(0.38))
+                .min_w(px(300.))
+                .flex_shrink_0()
+                .p(px(16.))
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(14.))
+                .child(shadcn::skeleton("sk-runes-title", 72., 12., 4.))
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .whitespace_nowrap()
-                        .text_color(theme::foreground())
-                        .child(t(style.label.clone())),
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(16.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(shadcn::skeleton("sk-rk-0", 40., 40., 999.))
+                                .child(shadcn::skeleton("sk-rm-0", 30., 30., 999.))
+                                .child(shadcn::skeleton("sk-rm-1", 30., 30., 999.))
+                                .child(shadcn::skeleton("sk-rm-2", 30., 30., 999.)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(shadcn::skeleton("sk-rs-0", 30., 30., 999.))
+                                .child(shadcn::skeleton("sk-rs-1", 30., 30., 999.)),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
+                        .justify_center()
                         .gap(px(8.))
-                        .child(
+                        .child(shadcn::skeleton("sk-sh-0", 26., 26., 6.))
+                        .child(shadcn::skeleton("sk-sh-1", 26., 26., 6.))
+                        .child(shadcn::skeleton("sk-sh-2", 26., 26., 6.)),
+                ),
+        )
+        .child(
+            shadcn::card()
+                .flex_1()
+                .min_w(px(360.))
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(shadcn::skeleton("sk-sp-0", 32., 32., 6.))
+                        .child(shadcn::skeleton("sk-sp-1", 32., 32., 6.)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children((0..4usize).map(|idx| {
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::winrate_color(style.win_rate))
-                                .child(t(format_percent_value(style.win_rate))),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::muted_fg())
-                                .child(t(format!("{} games", format_games(style.matches)))),
-                        ),
+                                .w_full()
+                                .h(px(24.))
+                                .rounded(px(5.))
+                                .bg(theme::accent())
+                                .child(shadcn::skeleton(("sk-skill", idx), 240., 24., 5.))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .children((0..6usize).map(|idx| {
+                            shadcn::skeleton(("sk-item", idx), 36., 36., 6.)
+                        })),
                 ),
         )
         .into_any_element()
@@ -1421,6 +1416,185 @@ fn workbench(
         .w_full()
         .min_w(px(0.))
         .flex()
+        .flex_wrap()
+        .items_stretch()
+        .gap(px(12.))
+        .child(runes_column(model, build, cx))
+        .child(kit_column(build))
+        .into_any_element()
+}
+
+fn runes_column(
+    model: &DetailModel,
+    build: &BuildPanel,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let sublabel = model.active_build_meta.map(|(wr, matches)| {
+        format!(
+            "{} WR · {} games",
+            format_percent_value(wr),
+            format_games(matches)
+        )
+    });
+
+    shadcn::card()
+        .w(relative(0.38))
+        .min_w(px(300.))
+        .flex_shrink_0()
+        .p(px(16.))
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(section_title("Runes"))
+                        .when_some(sublabel, |col, text| {
+                            col.child(
+                                div()
+                                    .font_family(theme::mono())
+                                    .text_size(px(11.))
+                                    .text_color(theme::muted_fg())
+                                    .child(t(text)),
+                            )
+                        }),
+                )
+                .when(model.rune_page.is_some(), |row| {
+                    row.child(shadcn::button_sm(
+                        "detail-rune-edit",
+                        if model.rune_edit_open { "Done" } else { "Edit" },
+                        ButtonVariant::Ghost,
+                        cx.listener(|this, _, _, cx| {
+                            this.state
+                                .update(cx, |state, cx| state.toggle_rune_editor(cx));
+                        }),
+                    ))
+                }),
+        )
+        .child(if model.rune_edit_open {
+            match model.rune_page.as_ref() {
+                Some(page) => rune_editor::render(
+                    "builds",
+                    &page.0,
+                    page.1,
+                    &model.rune_catalog,
+                    cx,
+                ),
+                None => rune_board(build),
+            }
+        } else {
+            rune_board(build)
+        })
+        .into_any_element()
+}
+
+fn rune_board(build: &BuildPanel) -> AnyElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_stretch()
+                .gap(px(16.))
+                .child(rune_tree_vertical(
+                    &build.primary_style_name,
+                    build.primary_icon.clone(),
+                    build.keystone.as_ref(),
+                    &build.primary_minors,
+                ))
+                .child(div().w(px(1.)).self_stretch().bg(theme::border_subtle()))
+                .child(rune_tree_vertical(
+                    &build.sub_style_name,
+                    build.sub_icon.clone(),
+                    None,
+                    &build.secondary_minors,
+                )),
+        )
+        .when(!build.shards.is_empty(), |col| {
+            col.child(shadcn::separator()).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(field_label("Shards"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .children(build.shards.iter().map(|shard| {
+                                framed_icon(shard.icon.clone(), &initials(&shard.name), 26., 999.)
+                            })),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn rune_tree_vertical(
+    name: &str,
+    icon: Option<std::path::PathBuf>,
+    keystone: Option<&RuneSlot>,
+    minors: &[RuneSlot],
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(framed_icon(icon, &initials(name), 20., 999.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::muted_fg())
+                        .child(t(name.to_string())),
+                ),
+        )
+        .when_some(keystone, |col, rune| {
+            col.child(framed_icon(
+                rune.icon.clone(),
+                &initials(&rune.name),
+                40.,
+                999.,
+            ))
+        })
+        .children(minors.iter().map(|rune| {
+            framed_icon(rune.icon.clone(), &initials(&rune.name), 30., 999.)
+        }))
+        .into_any_element()
+}
+
+fn kit_column(build: &BuildPanel) -> AnyElement {
+    shadcn::card()
+        .flex_1()
+        .min_w(px(360.))
+        .p(px(16.))
+        .flex()
         .flex_col()
         .gap(px(16.))
         .child(
@@ -1430,165 +1604,18 @@ fn workbench(
                 .flex()
                 .flex_wrap()
                 .items_start()
-                .gap(px(16.))
-                .child(runes_column(model, build, cx))
-                .child(kit_column(build)),
-        )
-        .child(skill_surface(build))
-        .into_any_element()
-}
-
-fn runes_column(
-    model: &DetailModel,
-    build: &BuildPanel,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    surface()
-        .flex_1()
-        .min_w(px(300.))
-        .p(px(16.))
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .child(section_title("Runes"))
-        .child(rune_board(build))
-        .when_some(model.rune_page.as_ref(), |column, page| {
-            column.child(rune_editor::render(
-                "builds",
-                &page.0,
-                page.1,
-                &model.rune_catalog,
-                cx,
-            ))
-        })
-        .into_any_element()
-}
-
-fn rune_board(build: &BuildPanel) -> AnyElement {
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .child(rune_tree(
-            &build.primary_style_name,
-            build.primary_icon.clone(),
-            build.keystone.as_ref(),
-            &build.primary_minors,
-        ))
-        .child(rune_tree(
-            &build.sub_style_name,
-            build.sub_icon.clone(),
-            None,
-            &build.secondary_minors,
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(field_label("Stat shards"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .children(build.shards.iter().map(|shard| {
-                            framed_icon(shard.icon.clone(), &initials(&shard.name), 28., 6.)
-                        })),
-                ),
-        )
-        .into_any_element()
-}
-
-fn rune_tree(
-    name: &str,
-    icon: Option<std::path::PathBuf>,
-    keystone: Option<&RuneSlot>,
-    minors: &[RuneSlot],
-) -> AnyElement {
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .min_w(px(0.))
-                .child(framed_icon(icon, &initials(name), 22., 5.))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::foreground())
-                        .child(t(name.to_string())),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_end()
-                .gap(px(8.))
-                .flex_wrap()
-                .when_some(keystone, |row, rune| {
-                    row.child(framed_icon(
-                        rune.icon.clone(),
-                        &initials(&rune.name),
-                        38.,
-                        8.,
-                    ))
-                })
-                .children(
-                    minors
-                        .iter()
-                        .map(|rune| framed_icon(rune.icon.clone(), &initials(&rune.name), 28., 6.)),
-                ),
-        )
-        .into_any_element()
-}
-
-fn kit_column(build: &BuildPanel) -> AnyElement {
-    surface()
-        .flex_1()
-        .min_w(px(320.))
-        .max_w(px(560.))
-        .p(px(16.))
-        .flex()
-        .flex_col()
-        .gap(px(16.))
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.))
-                .flex()
-                .flex_wrap()
-                .gap(px(16.))
+                .gap(px(28.))
                 .child(spells_block(build))
                 .child(priority_block(&build.priority)),
         )
-        .child(div().w_full().h(px(1.)).bg(theme::border_subtle()))
+        .child(skill_path_section(&build.skill_order))
+        .child(shadcn::separator())
         .child(item_path(build))
         .into_any_element()
 }
 
 fn spells_block(build: &BuildPanel) -> AnyElement {
-    let flash = if build.flash_on_f {
-        "Flash on F"
-    } else {
-        "Flash on D"
-    };
     div()
-        .flex_1()
-        .min_w(px(180.))
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -1596,74 +1623,31 @@ fn spells_block(build: &BuildPanel) -> AnyElement {
         .child(
             div()
                 .flex()
-                .flex_wrap()
+                .items_center()
                 .gap(px(12.))
                 .children(build.spells.iter().map(spell_tile)),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::muted_fg())
-                .child(t(flash)),
-        )
-        .when(build.swap_spells, |column| {
-            column.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::muted_fg())
-                    .child(t("Other spells swap")),
-            )
-        })
         .into_any_element()
 }
 
 fn spell_tile(spell: &SpellSlot) -> AnyElement {
     div()
-        .min_w(px(0.))
         .flex()
+        .flex_col()
         .items_center()
-        .gap(px(8.))
+        .gap(px(3.))
+        .child(framed_icon(
+            spell.icon.clone(),
+            &initials(&spell.name),
+            32.,
+            6.,
+        ))
         .child(
             div()
-                .relative()
-                .w(px(38.))
-                .h(px(38.))
-                .flex_shrink_0()
-                .child(framed_icon(
-                    spell.icon.clone(),
-                    &initials(&spell.name),
-                    38.,
-                    8.,
-                ))
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(px(-2.))
-                        .right(px(-2.))
-                        .min_w(px(14.))
-                        .h(px(14.))
-                        .px(px(3.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .bg(photo_scrim())
-                        .text_size(px(9.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(photo_ink())
-                        .child(t(spell.key)),
-                ),
-        )
-        .child(
-            div()
-                .max_w(px(120.))
-                .min_w(px(0.))
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .text_sm()
-                .text_color(theme::foreground())
-                .child(t(spell.name.clone())),
+                .font_family(theme::mono())
+                .text_size(px(10.))
+                .text_color(theme::muted_fg())
+                .child(t(spell.key)),
         )
         .into_any_element()
 }
@@ -1681,33 +1665,20 @@ fn priority_block(letters: &[char]) -> AnyElement {
                 .child(t("Not available"))
                 .into_any_element()
         } else {
-            let mut row = div().flex().items_center().gap(px(4.));
+            let mut row = div().h(px(32.)).flex().items_center().gap(px(6.));
             for (index, letter) in letters.iter().enumerate() {
                 if index > 0 {
-                    row = row.child(div().text_sm().text_color(theme::muted_fg()).child(t("→")));
+                    row = row.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::subtle_fg())
+                            .child(t("›")),
+                    );
                 }
-                let first = index == 0;
                 row = row.child(
                     div()
-                        .w(px(28.))
-                        .h(px(28.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .border_1()
-                        .border_color(if first {
-                            theme::foreground()
-                        } else {
-                            theme::border_subtle()
-                        })
-                        .bg(if first {
-                            theme::secondary()
-                        } else {
-                            theme::muted_bg()
-                        })
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
                         .child(t(letter.to_string())),
                 );
@@ -1717,202 +1688,59 @@ fn priority_block(letters: &[char]) -> AnyElement {
         .into_any_element()
 }
 
-fn item_path(build: &BuildPanel) -> AnyElement {
+fn skill_path_section(order: &str) -> AnyElement {
     div()
         .w_full()
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(14.))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_start()
-                .gap(px(16.))
-                .child(path_group(
-                    "Starting",
-                    build.live.starting,
-                    item_flow(&build.starting, 36., false),
-                ))
-                .child(path_group(
-                    "Core items",
-                    build.live.core,
-                    item_flow(&build.core, 38., true),
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_start()
-                .gap(px(16.))
-                .child(option_column("4th item", &build.fourth, build.live.fourth))
-                .child(option_column("5th item", &build.fifth, build.live.fifth))
-                .child(option_column("6th item", &build.sixth, build.live.sixth)),
-        )
-        .into_any_element()
-}
-
-fn path_group(title: &str, live: bool, body: AnyElement) -> AnyElement {
-    div()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .when(live, |group| {
-            group
-                .px(px(8.))
-                .py(px(8.))
-                .rounded(px(8.))
-                .bg(theme::accent())
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::foreground())
-                        .child(t(title.to_string())),
-                )
-                .when(live, |row| {
-                    row.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::green_win())
-                            .child(t("Live")),
-                    )
-                }),
-        )
-        .child(body)
-        .into_any_element()
-}
-
-fn item_flow(items: &[ItemSlot], size: f32, arrows: bool) -> AnyElement {
-    if items.is_empty() {
-        return div()
-            .text_xs()
-            .text_color(theme::muted_fg())
-            .child(t("—"))
-            .into_any_element();
-    }
-    let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
-    for (index, item) in items.iter().enumerate() {
-        if arrows && index > 0 {
-            row = row.child(div().text_sm().text_color(theme::muted_fg()).child(t("→")));
-        }
-        row = row.child(framed_icon(
-            item.icon.clone(),
-            &initials(&item.name),
-            size,
-            8.,
-        ));
-    }
-    row.into_any_element()
-}
-
-fn option_column(title: &str, options: &[ItemChoice], live: bool) -> AnyElement {
-    path_group(
-        title,
-        live,
-        if options.is_empty() {
-            div()
-                .text_xs()
-                .text_color(theme::muted_fg())
-                .child(t("—"))
-                .into_any_element()
-        } else {
-            let mut column = div().flex().flex_col().gap(px(8.));
-            for option in options.iter().take(3) {
-                column =
-                    column.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(framed_icon(
-                                option.item.icon.clone(),
-                                &initials(&option.item.name),
-                                32.,
-                                6.,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::winrate_color(option.win_rate))
-                                            .child(t(format_percent_value(option.win_rate))),
-                                    )
-                                    .child(div().text_xs().text_color(theme::muted_fg()).child(t(
-                                        format!("{} games", format_games(option.matches)),
-                                    ))),
-                            ),
-                    );
-            }
-            column.into_any_element()
-        },
-    )
-}
-
-fn skill_surface(build: &BuildPanel) -> AnyElement {
-    surface()
-        .w_full()
-        .p(px(16.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(section_title("Skill path"))
-        .child(skill_matrix(&build.skill_order))
+        .gap(px(8.))
+        .child(field_label("Skill path"))
+        .child(skill_matrix(order))
         .into_any_element()
 }
 
 fn skill_matrix(order: &str) -> AnyElement {
     if order.trim().is_empty() {
-        return inline_note(
-            "Skill path",
-            "The level-by-level order is not available for this build.",
-            false,
-        );
+        return div()
+            .text_xs()
+            .text_color(theme::muted_fg())
+            .child(t("Level-by-level order is not available for this build."))
+            .into_any_element();
     }
     let mut body = div().flex().flex_col().gap(px(3.));
     for skill in ['Q', 'W', 'E', 'R'] {
         let mut skill_row = div().flex().items_center().gap(px(3.));
         skill_row = skill_row.child(
             div()
-                .w(px(22.))
-                .h(px(26.))
+                .w(px(20.))
+                .h(px(24.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::foreground())
                 .child(t(skill.to_string())),
         );
         for level in 1..=18 {
             let taken = skill_at(order, level) == Some(skill);
-            skill_row = skill_row.child(skill_cell(taken, level));
+            skill_row = skill_row.child(skill_cell(taken, skill == 'R', level));
         }
         body = body.child(skill_row);
     }
-    div()
-        .id("skill-matrix-scroll")
+    shadcn::card_inset()
         .w_full()
-        .min_w(px(0.))
-        .overflow_x_scroll()
-        .child(body)
+        .p(px(8.))
+        .child(
+            div()
+                .id("skill-matrix-scroll")
+                .w_full()
+                .min_w(px(0.))
+                .overflow_x_scroll()
+                .child(body),
+        )
         .into_any_element()
 }
 
@@ -1924,183 +1752,333 @@ fn skill_at(order: &str, level: u32) -> Option<char> {
         .filter(|ch| matches!(ch, 'Q' | 'W' | 'E' | 'R'))
 }
 
-fn skill_cell(active: bool, level: u32) -> AnyElement {
+fn skill_cell(active: bool, is_ult: bool, level: u32) -> AnyElement {
     let mut cell = div()
-        .w(px(26.))
-        .h(px(26.))
+        .w(px(24.))
+        .h(px(24.))
         .flex_shrink_0()
         .rounded(px(5.))
         .flex()
         .items_center()
         .justify_center();
     if active {
+        let (bg, fg) = if is_ult {
+            (theme::gold(), rgb(0x0E1014))
+        } else {
+            (theme::primary_solid(), theme::primary_fg())
+        };
         cell = cell
-            .bg(theme::primary())
-            .text_color(theme::primary_fg())
+            .bg(bg)
+            .text_color(fg)
+            .font_family(theme::mono())
             .text_size(px(10.))
             .font_weight(FontWeight::BOLD)
             .child(t(level.to_string()));
     } else {
-        cell = cell.bg(theme::muted_bg());
+        cell = cell.bg(theme::with_alpha(theme::palette().secondary, 0.75));
     }
     cell.into_any_element()
 }
 
-fn matchup_spotlight(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    if model.good.is_empty() && model.tough.is_empty() {
-        return if model.matchups.loading {
-            inline_note(
-                "Loading matchups",
-                "Fetching who this champion beats and who beats them.",
-                false,
-            )
-        } else {
-            div().into_any_element()
-        };
-    }
-    div()
+fn item_path(build: &BuildPanel) -> AnyElement {
+    let mut band = div()
         .w_full()
         .min_w(px(0.))
         .flex()
         .flex_wrap()
-        .items_end()
-        .gap(px(16.))
-        .when(!model.good.is_empty(), |row| {
-            row.child(splash_group("Good against", &model.good, cx))
-        })
-        .child(all_matchups_card(cx))
-        .when(!model.tough.is_empty(), |row| {
-            row.child(splash_group("Tough matchups", &model.tough, cx))
-        })
-        .into_any_element()
+        .items_start()
+        .gap(px(20.));
+
+    if !build.starting.is_empty() {
+        band = band.child(path_group(
+            "Starting",
+            build.live.starting,
+            item_flow(&build.starting, 36., false),
+        ));
+    }
+    if !build.core.is_empty() {
+        band = band.child(path_group(
+            "Core",
+            build.live.core,
+            item_flow(&build.core, 40., true),
+        ));
+    }
+    if !build.fourth.is_empty() {
+        band = band.child(option_column("4th", &build.fourth, build.live.fourth));
+    }
+    if !build.fifth.is_empty() {
+        band = band.child(option_column("5th", &build.fifth, build.live.fifth));
+    }
+    if !build.sixth.is_empty() {
+        band = band.child(option_column("6th", &build.sixth, build.live.sixth));
+    }
+
+    band.into_any_element()
 }
 
-fn splash_group(title: &str, rows: &[RivalSplash], cx: &mut Context<MainWindowView>) -> AnyElement {
+fn path_group(title: &str, live: bool, body: AnyElement) -> AnyElement {
     div()
-        .flex_1()
-        .min_w(px(200.))
+        .min_w(px(0.))
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(field_label(title))
+        .when(live, |group| {
+            group
+                .px(px(8.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(theme::with_alpha(theme::palette().accent, 0.60))
+        })
         .child(
             div()
                 .flex()
-                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(field_label(title))
+                .when(live, |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(theme::green_win()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::green_win())
+                                    .child(t("Live")),
+                            ),
+                    )
+                }),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+fn item_flow(items: &[ItemSlot], size: f32, arrows: bool) -> AnyElement {
+    let mut row = div().flex().flex_wrap().items_center().gap(px(6.));
+    for (index, item) in items.iter().enumerate() {
+        if arrows && index > 0 {
+            row = row.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::subtle_fg())
+                    .child(t("›")),
+            );
+        }
+        row = row.child(framed_icon(
+            item.icon.clone(),
+            &initials(&item.name),
+            size,
+            6.,
+        ));
+    }
+    row.into_any_element()
+}
+
+fn option_column(title: &str, options: &[ItemChoice], live: bool) -> AnyElement {
+    let mut column = div().flex().flex_col().gap(px(8.));
+    for option in options.iter().take(3) {
+        column = column.child(
+            div()
+                .flex()
+                .items_center()
                 .gap(px(8.))
-                .children(rows.iter().map(|row| rival_card(row, cx))),
+                .child(framed_icon(
+                    option.item.icon.clone(),
+                    &initials(&option.item.name),
+                    32.,
+                    6.,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .font_family(theme::mono())
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::meta_winrate_color(option.win_rate))
+                                .child(t(format_percent_value(option.win_rate))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::muted_fg())
+                                .child(t(format!("{} games", format_games(option.matches)))),
+                        ),
+                ),
+        );
+    }
+    path_group(title, live, column.into_any_element())
+}
+
+// ---------------------------------------------------------------------------
+// Matchups Card (Compact 2-Column List, No Splash Art)
+// ---------------------------------------------------------------------------
+
+fn matchup_spotlight(model: &DetailModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    if model.good.is_empty() && model.tough.is_empty() {
+        if model.matchups.loading {
+            return matchups_loading_skeleton();
+        }
+        return div().into_any_element();
+    }
+
+    shadcn::card()
+        .w_full()
+        .min_w(px(0.))
+        .p(px(16.))
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap(px(20.))
+                .when(!model.good.is_empty(), |row| {
+                    row.child(matchup_quick_column("Strong against", &model.good, cx))
+                })
+                .when(!model.tough.is_empty(), |row| {
+                    row.child(matchup_quick_column("Weak against", &model.tough, cx))
+                }),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .child(shadcn::button_sm(
+                    "detail-all-matchups",
+                    "All matchups ›",
+                    ButtonVariant::Ghost,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |state, cx| {
+                            state.set_builds_detail_tab(BuildsDetailTab::Matchups, cx);
+                        });
+                    }),
+                )),
         )
         .into_any_element()
 }
 
-fn rival_card(row: &RivalSplash, cx: &mut Context<MainWindowView>) -> AnyElement {
-    let champion_id = row.champion_id;
+fn matchups_loading_skeleton() -> AnyElement {
+    let col = |prefix: &'static str| {
+        div()
+            .flex_1()
+            .min_w(px(220.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .children((0..5usize).map(|idx| {
+                div()
+                    .h(px(36.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(shadcn::skeleton((prefix, idx * 3), 28., 28., 6.))
+                    .child(shadcn::skeleton((prefix, idx * 3 + 1), 100., 10., 4.))
+                    .child(div().flex_1())
+                    .child(shadcn::skeleton((prefix, idx * 3 + 2), 44., 10., 4.))
+            }))
+    };
+    shadcn::card()
+        .w_full()
+        .p(px(16.))
+        .flex()
+        .flex_wrap()
+        .gap(px(20.))
+        .child(col("sk-mg"))
+        .child(col("sk-mt"))
+        .into_any_element()
+}
+
+fn matchup_quick_column(
+    title: &'static str,
+    rows: &[MatchupQuickRow],
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let hover_bg = theme::with_alpha(theme::palette().accent, 0.55);
     div()
-        .id(("spotlight-rival", champion_id as usize))
-        .relative()
-        .w(px(86.))
-        .h(px(148.))
-        .flex_shrink_0()
-        .rounded(px(8.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(theme::image_outline())
-        .bg(theme::secondary())
-        .cursor(CursorStyle::PointingHand)
-        .hover(|style| style.border_color(theme::foreground()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.update(cx, |state, cx| {
-                state.select_builds_opponent(Some(champion_id), cx);
-            });
-        }))
-        .child(splash_fill(row.art.clone(), &row.name))
-        .child(
+        .flex_1()
+        .min_w(px(240.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(div().pb(px(4.)).child(field_label(title)))
+        .children(rows.iter().map(|row| {
+            let champion_id = row.champion_id;
+            let delta_color = if row.delta > 0.05 {
+                theme::green_win()
+            } else if row.delta < -0.05 {
+                theme::red_chaos()
+            } else {
+                theme::muted_fg()
+            };
             div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(px(78.))
-                .bg(photo_veil()),
-        )
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(px(52.))
-                .bg(photo_scrim()),
-        )
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
+                .id(("spotlight-rival", champion_id as usize))
+                .w_full()
+                .h(px(36.))
                 .px(px(6.))
-                .pb(px(6.))
+                .rounded(px(7.))
                 .flex()
-                .flex_col()
-                .gap(px(1.))
+                .items_center()
+                .gap(px(10.))
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |style| style.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.update(cx, |state, cx| {
+                        state.select_builds_opponent(Some(champion_id), cx);
+                    });
+                }))
+                .child(framed_icon(
+                    row.portrait.clone(),
+                    &initials(&row.name),
+                    28.,
+                    6.,
+                ))
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(photo_delta(row.delta))
-                        .child(t(format_delta(row.delta))),
-                )
-                .child(
-                    div()
+                        .flex_1()
                         .min_w(px(0.))
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(photo_ink())
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::foreground())
                         .child(t(row.name.clone())),
-                ),
-        )
-        .into_any_element()
-}
-
-fn all_matchups_card(cx: &mut Context<MainWindowView>) -> AnyElement {
-    div()
-        .id("detail-all-matchups")
-        .w(px(86.))
-        .h(px(148.))
-        .flex_shrink_0()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::secondary())
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(4.))
-        .px(px(6.))
-        .cursor(CursorStyle::PointingHand)
-        .hover(|style| style.bg(theme::accent()))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.state.update(cx, |state, cx| {
-                state.set_builds_detail_tab(BuildsDetailTab::Matchups, cx);
-            });
+                )
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(delta_color)
+                        .child(t(format_delta(row.delta))),
+                )
+                .child(
+                    div()
+                        .w(px(48.))
+                        .flex()
+                        .justify_end()
+                        .font_family(theme::mono())
+                        .text_size(px(11.))
+                        .text_color(theme::subtle_fg())
+                        .child(t(format_games(row.games))),
+                )
         }))
-        .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::foreground())
-                .child(t("+")),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_center()
-                .text_color(theme::muted_fg())
-                .child(t("All matchups")),
-        )
         .into_any_element()
 }
 
@@ -2143,10 +2121,10 @@ fn trend_pane(
     line: Rgba,
     fill: Rgba,
 ) -> AnyElement {
-    surface()
+    shadcn::card()
         .flex_1()
         .min_w(px(220.))
-        .p(px(12.))
+        .p(px(14.))
         .child(if points.is_empty() {
             div()
                 .flex()
@@ -2174,6 +2152,10 @@ fn trend_pane(
         .into_any_element()
 }
 
+// ---------------------------------------------------------------------------
+// Matchups Tab
+// ---------------------------------------------------------------------------
+
 fn matchups_tab(
     model: &DetailModel,
     opponent_input: impl IntoElement,
@@ -2188,7 +2170,7 @@ fn matchups_tab(
         .gap(px(12.))
         .child(matchup_filters(panel, opponent_input, cx))
         .child(
-            surface()
+            shadcn::card()
                 .w_full()
                 .px(px(12.))
                 .py(px(4.))
@@ -2205,12 +2187,12 @@ fn matchup_filters(
     div()
         .id("matchup-command")
         .w_full()
-        .h(px(40.))
+        .min_h(px(36.))
         .min_w(px(0.))
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(8.))
-        .overflow_x_scroll()
         .child(
             div()
                 .w(px(220.))
@@ -2228,9 +2210,9 @@ fn matchup_filter_segments(
     selected: BuildsMatchupFilter,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let mut bar = segment_bar();
+    let mut bar = shadcn::segmented(false);
     for (index, filter) in BuildsMatchupFilter::ALL.iter().copied().enumerate() {
-        bar = bar.child(segment(
+        bar = bar.child(shadcn::segment(
             ("matchup-filter", index),
             filter.label(),
             filter == selected,
@@ -2247,9 +2229,9 @@ fn matchup_sort_segments(
     selected: BuildsMatchupSort,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let mut bar = segment_bar();
+    let mut bar = shadcn::segmented(false);
     for (index, sort) in BuildsMatchupSort::ALL.iter().copied().enumerate() {
-        bar = bar.child(segment(
+        bar = bar.child(shadcn::segment(
             ("matchup-sort", index),
             sort.label(),
             sort == selected,
@@ -2262,99 +2244,58 @@ fn matchup_sort_segments(
     bar.into_any_element()
 }
 
-fn segment_bar() -> gpui::Div {
-    div()
-        .h(px(32.))
-        .px(px(2.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(theme::muted_bg())
-}
-
-fn segment(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    active: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .rounded(px(6.))
-        .cursor(CursorStyle::PointingHand)
-        .text_xs()
-        .whitespace_nowrap()
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .when(active, |tab| tab.bg(theme::card_bg()))
-        .text_color(if active {
-            theme::foreground()
-        } else {
-            theme::muted_fg()
-        })
-        .hover(|style| style.bg(theme::accent()).text_color(theme::foreground()))
-        .on_click(on_click)
-        .child(t(label))
-        .into_any_element()
-}
-
 fn matchup_body(panel: &MatchupPanel, cx: &mut Context<MainWindowView>) -> AnyElement {
     if panel.loading {
-        return inline_note(
+        return shadcn::empty_state(
             "Loading matchups",
             "Fetching counters and duo synergies for this champion.",
-            false,
+            None,
         );
     }
     if let Some(error) = &panel.error {
-        return retry_block(
+        return shadcn::error_state(
             "Couldn't load matchups",
-            error,
-            true,
-            "detail-matchup-retry",
-            cx,
+            error.clone(),
+            shadcn::button(
+                "detail-matchup-retry",
+                "Retry",
+                ButtonVariant::Secondary,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.retry_builds_champion(cx));
+                }),
+            ),
         );
     }
     if !panel.has_intel {
-        return retry_block(
+        return shadcn::empty_state(
             "No matchup data",
             "Counters are not available for this champion yet.",
-            false,
-            "detail-matchup-empty",
-            cx,
+            Some(shadcn::button(
+                "detail-matchup-empty",
+                "Retry",
+                ButtonVariant::Secondary,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.retry_builds_champion(cx));
+                }),
+            )),
         );
     }
     if panel.counters.is_empty() && panel.synergies.is_empty() {
-        return div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(8.))
-            .py(px(8.))
-            .child(inline_note(
-                "No matchups",
-                "Nothing matches this search or filter.",
-                false,
-            ))
-            .child(shadcn::button(
+        return shadcn::empty_state(
+            "No matchups",
+            "Nothing matches this search or filter.",
+            Some(shadcn::button(
                 "detail-matchup-reset",
                 "Reset filters",
-                ButtonVariant::Outline,
+                ButtonVariant::Secondary,
                 cx.listener(|this, _, _, cx| {
                     this.state
                         .update(cx, |state, cx| state.reset_builds_matchup_filters(cx));
                 }),
-            ))
-            .into_any_element();
+            )),
+        );
     }
     div()
         .w_full()
@@ -2384,7 +2325,7 @@ fn counter_line(row: &CounterRow, cx: &mut Context<MainWindowView>) -> AnyElemen
     div()
         .w_full()
         .min_w(px(0.))
-        .h(px(54.))
+        .h(px(48.))
         .flex()
         .items_center()
         .gap(px(10.))
@@ -2393,8 +2334,8 @@ fn counter_line(row: &CounterRow, cx: &mut Context<MainWindowView>) -> AnyElemen
         .child(framed_icon(
             row.portrait.clone(),
             &initials(&row.name),
-            36.,
-            8.,
+            32.,
+            6.,
         ))
         .child(
             div()
@@ -2409,14 +2350,14 @@ fn counter_line(row: &CounterRow, cx: &mut Context<MainWindowView>) -> AnyElemen
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_sm()
+                        .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
                         .child(t(row.name.clone())),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(11.))
                         .text_color(theme::muted_fg())
                         .child(t(if row.hard { "Hard" } else { "Easy" })),
                 ),
@@ -2432,15 +2373,17 @@ fn counter_line(row: &CounterRow, cx: &mut Context<MainWindowView>) -> AnyElemen
             div()
                 .w(px(64.))
                 .flex_shrink_0()
-                .text_sm()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::winrate_color(row.win_rate))
+                .font_family(theme::mono())
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::meta_winrate_color(row.win_rate))
                 .child(t(format_percent_value(row.win_rate))),
         )
         .child(
             div()
                 .w(px(52.))
                 .flex_shrink_0()
+                .font_family(theme::mono())
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if delta > 0.05 {
@@ -2456,14 +2399,15 @@ fn counter_line(row: &CounterRow, cx: &mut Context<MainWindowView>) -> AnyElemen
             div()
                 .w(px(72.))
                 .flex_shrink_0()
+                .font_family(theme::mono())
                 .text_xs()
                 .text_color(theme::muted_fg())
                 .child(t(format!("{} games", format_games(row.games)))),
         )
-        .child(shadcn::button(
+        .child(shadcn::button_sm(
             ("view-vs", champion_id as usize),
             "View vs build",
-            ButtonVariant::Outline,
+            ButtonVariant::Secondary,
             cx.listener(move |this, _, _, cx| {
                 this.state.update(cx, |state, cx| {
                     state.select_builds_opponent(Some(champion_id), cx);
@@ -2477,7 +2421,7 @@ fn synergy_line(row: &SynergyRow) -> AnyElement {
     div()
         .w_full()
         .min_w(px(0.))
-        .h(px(54.))
+        .h(px(48.))
         .flex()
         .items_center()
         .gap(px(10.))
@@ -2486,8 +2430,8 @@ fn synergy_line(row: &SynergyRow) -> AnyElement {
         .child(framed_icon(
             row.portrait.clone(),
             &initials(&row.name),
-            36.,
-            8.,
+            32.,
+            6.,
         ))
         .child(
             div()
@@ -2502,27 +2446,29 @@ fn synergy_line(row: &SynergyRow) -> AnyElement {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_sm()
+                        .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
                         .child(t(row.name.clone())),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(11.))
                         .text_color(theme::muted_fg())
-                        .child(t(row.role.short_label())),
+                        .child(t(role_display_label(row.role))),
                 ),
         )
         .child(
             div()
-                .text_sm()
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::winrate_color(row.win_rate))
+                .font_family(theme::mono())
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::meta_winrate_color(row.win_rate))
                 .child(t(format_percent_value(row.win_rate))),
         )
         .child(
             div()
+                .font_family(theme::mono())
                 .text_xs()
                 .text_color(theme::muted_fg())
                 .child(t(format!("{} games", format_games(row.games)))),
@@ -2530,12 +2476,16 @@ fn synergy_line(row: &SynergyRow) -> AnyElement {
         .into_any_element()
 }
 
+// ---------------------------------------------------------------------------
+// Stats & Trends Tab
+// ---------------------------------------------------------------------------
+
 fn stats_tab(model: &DetailModel) -> AnyElement {
     let Some(stats) = &model.stats else {
-        return inline_note(
+        return shadcn::empty_state(
             "No lane stats",
             "This champion is not in the tier list for the selected role.",
-            false,
+            None,
         );
     };
     div()
@@ -2543,14 +2493,14 @@ fn stats_tab(model: &DetailModel) -> AnyElement {
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(px(12.))
         .child(
             div()
                 .w_full()
                 .flex()
                 .flex_wrap()
                 .items_start()
-                .gap(px(16.))
+                .gap(px(12.))
                 .child(win_pane(stats))
                 .child(lane_pane(&stats.lane)),
         )
@@ -2560,7 +2510,7 @@ fn stats_tab(model: &DetailModel) -> AnyElement {
                 .flex()
                 .flex_wrap()
                 .items_start()
-                .gap(px(16.))
+                .gap(px(12.))
                 .child(trend_pane(
                     "Win rate trend",
                     &stats.win_trend,
@@ -2582,7 +2532,7 @@ fn stats_tab(model: &DetailModel) -> AnyElement {
                 .flex()
                 .flex_wrap()
                 .items_start()
-                .gap(px(16.))
+                .gap(px(12.))
                 .child(role_pane(&model.roles))
                 .child(power_pane(stats.power, model.grade, model.damage)),
         )
@@ -2590,7 +2540,7 @@ fn stats_tab(model: &DetailModel) -> AnyElement {
 }
 
 fn win_pane(stats: &StatsPanel) -> AnyElement {
-    surface()
+    shadcn::card()
         .flex_1()
         .min_w(px(240.))
         .p(px(16.))
@@ -2607,6 +2557,7 @@ fn win_pane(stats: &StatsPanel) -> AnyElement {
                 .gap(px(12.))
                 .child(
                     div()
+                        .font_family(theme::mono())
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::green_win())
@@ -2614,6 +2565,7 @@ fn win_pane(stats: &StatsPanel) -> AnyElement {
                 )
                 .child(
                     div()
+                        .font_family(theme::mono())
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::red_chaos())
@@ -2624,7 +2576,7 @@ fn win_pane(stats: &StatsPanel) -> AnyElement {
 }
 
 fn lane_pane(lane: &LaneCompare) -> AnyElement {
-    surface()
+    shadcn::card()
         .flex_1()
         .min_w(px(280.))
         .p(px(16.))
@@ -2636,7 +2588,7 @@ fn lane_pane(lane: &LaneCompare) -> AnyElement {
             label: "Win rate",
             value: format_percent_value(lane.win),
             ratio: (lane.win / 100.0).clamp(0.0, 1.0),
-            fill: theme::winrate_color(lane.win),
+            fill: theme::meta_winrate_color(lane.win),
             delta: lane.win - lane.win_lane,
             suffix: " pp",
         }))
@@ -2692,7 +2644,7 @@ fn compare_row(spec: CompareSpec) -> AnyElement {
 }
 
 fn role_pane(roles: &[RoleShare]) -> AnyElement {
-    surface()
+    shadcn::card()
         .flex_1()
         .min_w(px(240.))
         .p(px(16.))
@@ -2722,10 +2674,11 @@ fn role_pane(roles: &[RoleShare]) -> AnyElement {
                             div()
                                 .text_xs()
                                 .text_color(theme::foreground())
-                                .child(t(share.role.short_label().to_string())),
+                                .child(t(role_display_label(share.role))),
                         )
                         .child(
                             div()
+                                .font_family(theme::mono())
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::foreground())
@@ -2739,7 +2692,7 @@ fn role_pane(roles: &[RoleShare]) -> AnyElement {
 }
 
 fn power_pane(power: f32, grade: Option<TierGrade>, damage: Option<DamageType>) -> AnyElement {
-    surface()
+    shadcn::card()
         .flex_1()
         .min_w(px(240.))
         .p(px(16.))
@@ -2749,6 +2702,7 @@ fn power_pane(power: f32, grade: Option<TierGrade>, damage: Option<DamageType>) 
         .child(section_title("Damage profile"))
         .child(
             div()
+                .font_family(theme::mono())
                 .text_2xl()
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme::foreground())
@@ -2760,7 +2714,7 @@ fn power_pane(power: f32, grade: Option<TierGrade>, damage: Option<DamageType>) 
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.))
-                .when_some(grade, |row, grade| row.child(tier_badge(grade)))
+                .when_some(grade, |row, grade| row.child(shadcn::tier_badge(grade, 20.)))
                 .child(damage_badge(damage.unwrap_or(DamageType::Unknown))),
         )
         .child(
@@ -2773,26 +2727,13 @@ fn power_pane(power: f32, grade: Option<TierGrade>, damage: Option<DamageType>) 
 }
 
 fn damage_badge(kind: DamageType) -> AnyElement {
-    let (label, color) = match kind {
-        DamageType::Ad => ("AD", theme::amber_warn()),
-        DamageType::Ap => ("AP", theme::blue_order()),
-        DamageType::Mixed => ("Mixed", theme::primary()),
-        DamageType::Unknown => ("Unknown", theme::muted_fg()),
+    let label = match kind {
+        DamageType::Ad => "AD",
+        DamageType::Ap => "AP",
+        DamageType::Mixed => "Mixed",
+        DamageType::Unknown => "Unknown",
     };
-    div()
-        .h(px(22.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::secondary())
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(color)
-        .child(t(label))
-        .into_any_element()
+    shadcn::badge(label, BadgeVariant::Secondary)
 }
 
 fn damage_sentence(kind: Option<DamageType>) -> String {
@@ -2842,18 +2783,9 @@ fn format_delta(delta: f32) -> String {
     }
 }
 
-fn surface() -> gpui::Div {
-    div()
-        .min_w(px(0.))
-        .rounded(px(12.))
-        .bg(theme::card_bg())
-        .border_1()
-        .border_color(theme::border())
-}
-
 fn section_title(text: &str) -> AnyElement {
     div()
-        .text_sm()
+        .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::foreground())
         .child(t(text.to_string()))
@@ -2862,7 +2794,8 @@ fn section_title(text: &str) -> AnyElement {
 
 fn field_label(text: &str) -> AnyElement {
     div()
-        .text_xs()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(theme::muted_fg())
         .child(t(text.to_string()))
         .into_any_element()
@@ -2871,49 +2804,6 @@ fn field_label(text: &str) -> AnyElement {
 fn import_failed(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("fail") || lower.contains("error") || lower.contains("not connected")
-}
-
-fn import_button(
-    id: &'static str,
-    label: &'static str,
-    request: ImportRequest,
-    variant: ButtonVariant,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    shadcn::button(
-        id,
-        label,
-        variant,
-        cx.listener(move |this, _, _, cx| {
-            this.state
-                .update(cx, |state, cx| state.import_now(request, cx));
-        }),
-    )
-}
-
-fn retry_block(
-    title: &str,
-    message: &str,
-    destructive: bool,
-    id: &'static str,
-    cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(px(8.))
-        .child(inline_note(title, message, destructive))
-        .child(shadcn::button(
-            id,
-            "Retry",
-            ButtonVariant::Outline,
-            cx.listener(|this, _, _, cx| {
-                this.state
-                    .update(cx, |state, cx| state.retry_builds_champion(cx));
-            }),
-        ))
-        .into_any_element()
 }
 
 fn format_kda(kda: f32) -> String {
