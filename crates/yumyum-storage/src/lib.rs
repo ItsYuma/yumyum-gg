@@ -17,7 +17,8 @@ use yumyum_core::{
     compute_lp_delta,
 };
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+const MAX_CACHED_MATCHES: i64 = 2_500;
 const MAX_RECENT_SEARCHES_PER_GAME: i64 = 8;
 
 /// Shared, cloneable handle to the YumYum.gg database.
@@ -642,6 +643,79 @@ impl Storage {
         }
         Ok(out)
     }
+
+    /// Raw Match-V5 JSON cached by match id. Match payloads are immutable.
+    pub fn get_cached_match(&self, match_id: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT json FROM cached_matches WHERE match_id = ?1",
+            params![match_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read cached match")
+    }
+
+    /// Looks up many match ids in one query. Missing ids are omitted.
+    pub fn get_cached_matches_batch(
+        &self,
+        match_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut found = std::collections::HashMap::new();
+        if match_ids.is_empty() {
+            return Ok(found);
+        }
+        let conn = self.lock()?;
+        for id in match_ids {
+            if let Some(json) = conn
+                .query_row(
+                    "SELECT json FROM cached_matches WHERE match_id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .context("read cached match batch")?
+            {
+                found.insert(id.clone(), json);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Inserts a match payload and drops the oldest rows past [`MAX_CACHED_MATCHES`].
+    pub fn upsert_cached_match(
+        &self,
+        match_id: &str,
+        region: Region,
+        raw_json: &str,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO cached_matches (match_id, region, json, fetched_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(match_id) DO UPDATE SET
+                region = excluded.region,
+                json = excluded.json,
+                fetched_at = excluded.fetched_at",
+            params![match_id, region.platform_id(), raw_json, unix_secs()],
+        )
+        .context("upsert cached match")?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cached_matches", [], |row| row.get(0))
+            .context("count cached matches")?;
+        let extra = count - MAX_CACHED_MATCHES;
+        if extra > 0 {
+            conn.execute(
+                "DELETE FROM cached_matches WHERE match_id IN (
+                    SELECT match_id FROM cached_matches
+                    ORDER BY fetched_at ASC, match_id ASC
+                    LIMIT ?1
+                )",
+                params![extra],
+            )
+            .context("prune cached matches")?;
+        }
+        Ok(())
+    }
 }
 
 struct LatestLp {
@@ -769,6 +843,9 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
     if version < 4 {
         tx.execute_batch(SCHEMA_V4).context("apply schema v4")?;
     }
+    if version < 5 {
+        tx.execute_batch(SCHEMA_V5).context("apply schema v5")?;
+    }
     tx.execute(
         "INSERT INTO schema_meta (id, version) VALUES (1, ?1)
          ON CONFLICT(id) DO UPDATE SET version = excluded.version",
@@ -880,6 +957,16 @@ CREATE TABLE IF NOT EXISTS draft_matrix_cache (
 );
 ";
 
+const SCHEMA_V5: &str = "
+CREATE TABLE IF NOT EXISTS cached_matches (
+    match_id TEXT PRIMARY KEY,
+    region TEXT NOT NULL,
+    json TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cached_matches_fetched_at ON cached_matches (fetched_at ASC);
+";
+
 /// One cached pairwise draft matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDraftMatrix {
@@ -901,7 +988,7 @@ mod tests {
         TagSentiment,
     };
 
-    use super::{SCHEMA_V1, Storage, cache_is_stale};
+    use super::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, Storage, cache_is_stale};
 
     struct TestDir(PathBuf);
 
@@ -1425,7 +1512,7 @@ mod tests {
     #[test]
     fn schema_is_versioned_and_file_pragmas_survive_reopen() {
         let storage = memory();
-        assert_eq!(schema_version(&storage), 4);
+        assert_eq!(schema_version(&storage), 5);
         for table in [
             "schema_meta",
             "app_config",
@@ -1479,12 +1566,12 @@ mod tests {
             assert_eq!(pragma_string(&file_db, "journal_mode"), "wal");
             assert_low_ram_pragmas(&file_db);
             assert_eq!(mmap_size(&file_db), Some(0));
-            assert_eq!(schema_version(&file_db), 4);
+            assert_eq!(schema_version(&file_db), 5);
             file_db.save_config(&cfg).unwrap();
         }
         let reopened = Storage::open_path(&path).unwrap();
         assert_eq!(reopened.load_config().unwrap(), cfg);
-        assert_eq!(schema_version(&reopened), 4);
+        assert_eq!(schema_version(&reopened), 5);
         assert_eq!(pragma_string(&reopened, "journal_mode"), "wal");
     }
 
@@ -1518,7 +1605,7 @@ mod tests {
         }
 
         let storage = Storage::open_path(&path).unwrap();
-        assert_eq!(schema_version(&storage), 4);
+        assert_eq!(schema_version(&storage), 5);
         assert!(table_exists(&storage, "cached_builds"));
         assert!(table_exists(&storage, "draft_meta_cache"));
         assert!(table_exists(&storage, "draft_matrix_cache"));
@@ -1531,7 +1618,8 @@ mod tests {
         assert_eq!(json, "{}");
 
         let again = Storage::open_path(&path).unwrap();
-        assert_eq!(schema_version(&again), 4);
+        assert_eq!(schema_version(&again), 5);
+        assert!(table_exists(&again, "cached_matches"));
         assert!(table_exists(&again, "cached_builds"));
         assert!(table_exists(&again, "draft_meta_cache"));
         assert!(table_exists(&again, "draft_matrix_cache"));
@@ -1816,5 +1904,82 @@ mod tests {
         let all_patches: Vec<&str> = all.iter().map(|table| table.patch.as_str()).collect();
         assert_eq!(all_patches, vec!["15.1", "15.2", "15.3", "15.4"]);
         assert!(storage.list_recent_draft_meta(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cached_matches_round_trip_and_prune_to_the_cap() {
+        let storage = memory();
+        assert!(storage.get_cached_match("EUW1_1").unwrap().is_none());
+        storage
+            .upsert_cached_match("EUW1_1", Region::Euw1, "{\"id\":1}")
+            .unwrap();
+        storage
+            .upsert_cached_match("EUW1_2", Region::Euw1, "{\"id\":2}")
+            .unwrap();
+        let batch = storage
+            .get_cached_matches_batch(&[
+                "EUW1_1".to_string(),
+                "EUW1_2".to_string(),
+                "missing".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(batch.get("EUW1_1").map(String::as_str), Some("{\"id\":1}"));
+        assert_eq!(batch.get("EUW1_2").map(String::as_str), Some("{\"id\":2}"));
+        assert!(!batch.contains_key("missing"));
+        assert!(storage.get_cached_matches_batch(&[]).unwrap().is_empty());
+
+        for index in 0..=2_500 {
+            storage
+                .upsert_cached_match(&format!("M{index:04}"), Region::Na1, "{}")
+                .unwrap();
+        }
+        assert!(storage.get_cached_match("M0000").unwrap().is_none());
+        assert_eq!(
+            storage.get_cached_match("M0001").unwrap().as_deref(),
+            Some("{}")
+        );
+        assert_eq!(
+            storage.get_cached_match("M2500").unwrap().as_deref(),
+            Some("{}")
+        );
+    }
+
+    #[test]
+    fn schema_v4_migrates_to_cached_matches() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("v4.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    version INTEGER NOT NULL
+                );
+                INSERT INTO schema_meta (id, version) VALUES (1, 4);",
+            )
+            .unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            conn.execute_batch(SCHEMA_V4).unwrap();
+            conn.execute(
+                "INSERT INTO app_config (id, json, updated_at) VALUES (1, '{}', 10)",
+                [],
+            )
+            .unwrap();
+        }
+        let storage = Storage::open_path(&path).unwrap();
+        assert_eq!(schema_version(&storage), 5);
+        assert!(table_exists(&storage, "cached_matches"));
+        assert!(table_exists(&storage, "draft_matrix_cache"));
+        assert_eq!(storage.load_config().unwrap(), AppConfig::default());
+        storage
+            .upsert_cached_match("KR_1", Region::Kr, "{\"migrated\":true}")
+            .unwrap();
+        assert_eq!(
+            storage.get_cached_match("KR_1").unwrap().as_deref(),
+            Some("{\"migrated\":true}")
+        );
     }
 }
