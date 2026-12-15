@@ -592,21 +592,11 @@ impl Default for RatePolicy {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct RateState {
     last_start: Option<Instant>,
     starts: VecDeque<Instant>,
     cooldown_until: Option<Instant>,
-}
-
-impl Default for RateState {
-    fn default() -> Self {
-        Self {
-            last_start: None,
-            starts: VecDeque::new(),
-            cooldown_until: None,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1713,7 +1703,7 @@ fn map_summoner_profile(
     let mut recent_matches = matches
         .map(|matches| map_matches(matches, &riot_id, puuid, catalog))
         .unwrap_or_default();
-    recent_matches.sort_by(|left, right| right.creation_epoch_ms.cmp(&left.creation_epoch_ms));
+    recent_matches.sort_by_key(|summary| std::cmp::Reverse(summary.creation_epoch_ms));
     recent_matches.truncate(20);
     let mut champion_pool =
         pool_from_stats(summoner.pointer("/most_champions/champion_stats"), catalog);
@@ -2123,42 +2113,52 @@ fn pool_from_stats(value: Option<&Value>, catalog: &ChampionCatalog) -> Vec<Cham
     pool
 }
 
+#[derive(Default)]
+struct PoolTotals {
+    games: u32,
+    wins: u32,
+    kills: f64,
+    deaths: f64,
+    assists: f64,
+    cs: f64,
+    gold: f64,
+    damage: f64,
+}
+
 fn pool_from_matches(
     matches: &[MatchSummary],
     catalog: &ChampionCatalog,
 ) -> Vec<ChampionPoolEntry> {
-    let mut totals: FxHashMap<u32, (u32, u32, f64, f64, f64, f64, f64, f64)> = FxHashMap::default();
+    let mut totals: FxHashMap<u32, PoolTotals> = FxHashMap::default();
     for summary in matches.iter().filter(|summary| !summary.is_remake) {
         let entry = totals.entry(summary.champion_id).or_default();
-        entry.0 += 1;
-        entry.1 += u32::from(summary.win);
-        entry.2 += f64::from(summary.kills);
-        entry.3 += f64::from(summary.deaths);
-        entry.4 += f64::from(summary.assists);
-        entry.5 += f64::from(summary.cs + summary.jungle_cs);
-        entry.6 += f64::from(summary.gold);
-        entry.7 += f64::from(summary.damage);
+        entry.games += 1;
+        entry.wins += u32::from(summary.win);
+        entry.kills += f64::from(summary.kills);
+        entry.deaths += f64::from(summary.deaths);
+        entry.assists += f64::from(summary.assists);
+        entry.cs += f64::from(summary.cs + summary.jungle_cs);
+        entry.gold += f64::from(summary.gold);
+        entry.damage += f64::from(summary.damage);
     }
     let mut pool: Vec<_> = totals
         .into_iter()
-        .filter(|(_, totals)| totals.0 > 0)
-        .map(
-            |(champion_id, (games, wins, kills, deaths, assists, cs, gold, damage))| {
-                let divisor = games as f32;
-                ChampionPoolEntry {
-                    champion_id,
-                    champion_name: catalog.name(champion_id).to_string(),
-                    games,
-                    wins,
-                    avg_kills: (kills as f32) / divisor,
-                    avg_deaths: (deaths as f32) / divisor,
-                    avg_assists: (assists as f32) / divisor,
-                    avg_cs: (cs as f32) / divisor,
-                    avg_gold: (gold as f32) / divisor,
-                    avg_damage: (damage as f32) / divisor,
-                }
-            },
-        )
+        .filter(|(_, totals)| totals.games > 0)
+        .map(|(champion_id, totals)| {
+            let divisor = totals.games as f32;
+            ChampionPoolEntry {
+                champion_id,
+                champion_name: catalog.name(champion_id).to_string(),
+                games: totals.games,
+                wins: totals.wins,
+                avg_kills: (totals.kills as f32) / divisor,
+                avg_deaths: (totals.deaths as f32) / divisor,
+                avg_assists: (totals.assists as f32) / divisor,
+                avg_cs: (totals.cs as f32) / divisor,
+                avg_gold: (totals.gold as f32) / divisor,
+                avg_damage: (totals.damage as f32) / divisor,
+            }
+        })
         .collect();
     pool.sort_by(|left, right| {
         right

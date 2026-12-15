@@ -61,7 +61,7 @@ struct AccentPolicy {
 pub fn apply_click_through_overlay_styles(hwnd: isize) -> bool {
     #[cfg(windows)]
     {
-        return apply_click_through_overlay_styles_win32(hwnd);
+        apply_click_through_overlay_styles_win32(hwnd)
     }
     #[cfg(not(windows))]
     {
@@ -196,11 +196,11 @@ fn disable_accent_veil(window: HWND) {
     const ACCENT_DISABLED: u32 = 0;
 
     unsafe {
-        let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        let user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast());
         if user32.is_null() {
             return;
         }
-        let proc = GetProcAddress(user32, b"SetWindowCompositionAttribute\0".as_ptr());
+        let proc = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast());
         if proc.is_null() {
             return;
         }

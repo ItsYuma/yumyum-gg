@@ -497,7 +497,7 @@ impl Checkpoint {
             let Some(index) = index_of.get(&match_id) else {
                 continue;
             };
-            games[*index].1.participants.push(read_participant(&row)?);
+            games[*index].1.participants.push(read_participant(row)?);
         }
         Ok(games.into_iter().map(|(_, game)| game).collect())
     }
@@ -710,7 +710,7 @@ fn decode_completed(raw: String) -> Result<Vec<(u32, u32)>> {
 }
 
 fn tier_score(tier: &str) -> Option<u8> {
-    let token = tier.trim().split_whitespace().next()?.to_ascii_uppercase();
+    let token = tier.split_whitespace().next()?.to_ascii_uppercase();
     Some(match token.as_str() {
         "IRON" => 0,
         "BRONZE" => 1,

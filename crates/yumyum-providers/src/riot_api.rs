@@ -259,7 +259,7 @@ impl ProfileProvider for RiotApiProvider {
                 recent_matches.push(summary);
             }
         }
-        recent_matches.sort_by(|left, right| right.creation_epoch_ms.cmp(&left.creation_epoch_ms));
+        recent_matches.sort_by_key(|summary| std::cmp::Reverse(summary.creation_epoch_ms));
         let champion_pool = if game == GameId::Tft {
             Vec::new()
         } else {
@@ -447,7 +447,7 @@ pub(crate) fn parse_lol_match(
     .to_string();
     let items = (0..6)
         .filter_map(|slot| {
-            let id = json_u32(player.get(&format!("item{slot}")));
+            let id = json_u32(player.get(format!("item{slot}")));
             if id == 0 { None } else { Some(id) }
         })
         .collect();
@@ -856,42 +856,52 @@ fn spectator_riot_id(participant: &Value, region: Region) -> RiotId {
     RiotId::new(name, tag, region)
 }
 
+#[derive(Default)]
+struct PoolTotals {
+    games: u32,
+    wins: u32,
+    kills: f64,
+    deaths: f64,
+    assists: f64,
+    cs: f64,
+    gold: f64,
+    damage: f64,
+}
+
 fn pool_from_matches(
     matches: &[MatchSummary],
     catalog: &ChampionCatalog,
 ) -> Vec<ChampionPoolEntry> {
-    let mut totals: FxHashMap<u32, (u32, u32, f64, f64, f64, f64, f64, f64)> = FxHashMap::default();
+    let mut totals: FxHashMap<u32, PoolTotals> = FxHashMap::default();
     for summary in matches.iter().filter(|summary| !summary.is_remake) {
         let entry = totals.entry(summary.champion_id).or_default();
-        entry.0 += 1;
-        entry.1 += u32::from(summary.win);
-        entry.2 += f64::from(summary.kills);
-        entry.3 += f64::from(summary.deaths);
-        entry.4 += f64::from(summary.assists);
-        entry.5 += f64::from(summary.cs + summary.jungle_cs);
-        entry.6 += f64::from(summary.gold);
-        entry.7 += f64::from(summary.damage);
+        entry.games += 1;
+        entry.wins += u32::from(summary.win);
+        entry.kills += f64::from(summary.kills);
+        entry.deaths += f64::from(summary.deaths);
+        entry.assists += f64::from(summary.assists);
+        entry.cs += f64::from(summary.cs + summary.jungle_cs);
+        entry.gold += f64::from(summary.gold);
+        entry.damage += f64::from(summary.damage);
     }
     let mut pool: Vec<ChampionPoolEntry> = totals
         .into_iter()
-        .filter(|(_, totals)| totals.0 > 0)
-        .map(
-            |(champion_id, (games, wins, kills, deaths, assists, cs, gold, damage))| {
-                let divisor = games as f32;
-                ChampionPoolEntry {
-                    champion_id,
-                    champion_name: catalog.name(champion_id).to_string(),
-                    games,
-                    wins,
-                    avg_kills: (kills as f32) / divisor,
-                    avg_deaths: (deaths as f32) / divisor,
-                    avg_assists: (assists as f32) / divisor,
-                    avg_cs: (cs as f32) / divisor,
-                    avg_gold: (gold as f32) / divisor,
-                    avg_damage: (damage as f32) / divisor,
-                }
-            },
-        )
+        .filter(|(_, totals)| totals.games > 0)
+        .map(|(champion_id, totals)| {
+            let divisor = totals.games as f32;
+            ChampionPoolEntry {
+                champion_id,
+                champion_name: catalog.name(champion_id).to_string(),
+                games: totals.games,
+                wins: totals.wins,
+                avg_kills: (totals.kills as f32) / divisor,
+                avg_deaths: (totals.deaths as f32) / divisor,
+                avg_assists: (totals.assists as f32) / divisor,
+                avg_cs: (totals.cs as f32) / divisor,
+                avg_gold: (totals.gold as f32) / divisor,
+                avg_damage: (totals.damage as f32) / divisor,
+            }
+        })
         .collect();
     pool.sort_by(|left, right| {
         right

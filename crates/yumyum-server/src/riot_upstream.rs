@@ -170,7 +170,7 @@ impl RiotUpstream {
                 recent.push(summary);
             }
         }
-        recent.sort_by(|left, right| right.creation_epoch_ms.cmp(&left.creation_epoch_ms));
+        recent.sort_by_key(|summary| std::cmp::Reverse(summary.creation_epoch_ms));
         let catalog = self.champions.load();
         let champion_pool = if game == GameId::Tft {
             Vec::new()
@@ -273,16 +273,11 @@ impl RiotUpstream {
         for raw in &participants {
             let puuid = json_str(raw.get("puuid")).to_string();
             let identity = spectator_riot_id(raw, riot_id.region);
-            if !puuid.is_empty() {
-                if let Ok(ranks) = store.get_ranks(&puuid).await
-                    && let Some(rank) = best_rank(&ranks)
-                {
-                    rank_updates.push((
-                        identity.game_name.clone(),
-                        identity.tag_line.clone(),
-                        rank,
-                    ));
-                }
+            if !puuid.is_empty()
+                && let Ok(ranks) = store.get_ranks(&puuid).await
+                && let Some(rank) = best_rank(&ranks)
+            {
+                rank_updates.push((identity.game_name.clone(), identity.tag_line.clone(), rank));
             }
             if !puuid.is_empty() && !identity.game_name.is_empty() {
                 directory.push(DirectoryPlayer {
@@ -779,10 +774,13 @@ fn assemble_lol_match(
     } else {
         seeds.first().map(|seed| seed.participant_id).unwrap_or(1)
     };
-    let timeline_bits =
-        timeline.and_then(|timeline| apply_timeline(timeline, &mut seeds, focus, !queue.is_aram()));
-    let (gold_diff_frames, skill_path, op_score_timeline) =
-        timeline_bits.unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new()));
+    let TimelineBits {
+        gold_diff_frames,
+        skill_path,
+        op_score_timeline,
+    } = timeline
+        .and_then(|timeline| apply_timeline(timeline, &mut seeds, focus, !queue.is_aram()))
+        .unwrap_or_default();
     let inputs: Vec<YumyumPlayerScoreInput> = seeds.iter().map(|seed| seed.input).collect();
     let scores = score_match_players(&inputs);
     for (player, score) in players.iter_mut().zip(scores) {
@@ -842,12 +840,31 @@ fn assemble_lol_match(
     })
 }
 
+#[derive(Clone, Copy)]
+struct ParticipantSample {
+    gold: i32,
+    cs: i32,
+    xp: i32,
+}
+
+struct TimelineFrame {
+    timestamp: u64,
+    stats: HashMap<u8, ParticipantSample>,
+}
+
+#[derive(Default)]
+struct TimelineBits {
+    gold_diff_frames: Vec<GoldDiffPoint>,
+    skill_path: Vec<String>,
+    op_score_timeline: Vec<(f32, f32)>,
+}
+
 fn apply_timeline(
     timeline: &Value,
     seeds: &mut [Seed],
     focus: u8,
     lanes: bool,
-) -> Option<(Vec<GoldDiffPoint>, Vec<String>, Vec<(f32, f32)>)> {
+) -> Option<TimelineBits> {
     let frames = timeline.pointer("/info/frames")?.as_array()?;
     let mut events = Vec::new();
     for frame in frames {
@@ -858,8 +875,8 @@ fn apply_timeline(
     events.sort_by_key(|event| json_u64(event.get("timestamp")));
 
     let mut skill_path = Vec::new();
-    let mut solo_kills = vec![0u32; 16];
-    let mut solo_deaths = vec![0u32; 16];
+    let mut solo_kills = [0u32; 16];
+    let mut solo_deaths = [0u32; 16];
     #[derive(Clone)]
     struct Kill {
         timestamp: u64,
@@ -890,23 +907,26 @@ fn apply_timeline(
                     .and_then(Value::as_array)
                     .map(|ids| ids.iter().map(|id| json_u32(Some(id)) as u8).collect())
                     .unwrap_or_default();
-                if timestamp < 900_000 && assists.is_empty() && killer != victim && killer > 0 {
-                    if let (Some(killer_seed), Some(victim_seed)) = (
+                if timestamp < 900_000
+                    && assists.is_empty()
+                    && killer != victim
+                    && killer > 0
+                    && let (Some(killer_seed), Some(victim_seed)) = (
                         seeds.iter().find(|seed| seed.participant_id == killer),
                         seeds.iter().find(|seed| seed.participant_id == victim),
-                    ) && killer_seed.team_id != victim_seed.team_id
-                        && killer_seed.role == victim_seed.role
-                        && matches!(
-                            killer_seed.role,
-                            Role::Top | Role::Jungle | Role::Mid | Role::Adc | Role::Support
-                        )
-                    {
-                        if (killer as usize) < solo_kills.len() {
-                            solo_kills[killer as usize] += 1;
-                        }
-                        if (victim as usize) < solo_deaths.len() {
-                            solo_deaths[victim as usize] += 1;
-                        }
+                    )
+                    && killer_seed.team_id != victim_seed.team_id
+                    && killer_seed.role == victim_seed.role
+                    && matches!(
+                        killer_seed.role,
+                        Role::Top | Role::Jungle | Role::Mid | Role::Adc | Role::Support
+                    )
+                {
+                    if (killer as usize) < solo_kills.len() {
+                        solo_kills[killer as usize] += 1;
+                    }
+                    if (victim as usize) < solo_deaths.len() {
+                        solo_deaths[victim as usize] += 1;
                     }
                 }
                 kills.push(Kill {
@@ -927,7 +947,7 @@ fn apply_timeline(
     }
 
     let mut gold_by_minute: BTreeMap<u32, i32> = BTreeMap::new();
-    let mut frame_rows: Vec<(u64, HashMap<u8, (i32, i32, i32)>)> = Vec::new();
+    let mut frame_rows: Vec<TimelineFrame> = Vec::new();
     for frame in frames {
         let timestamp = json_u64(frame.get("timestamp"));
         let Some(rows) = frame.get("participantFrames").and_then(Value::as_object) else {
@@ -942,7 +962,7 @@ fn apply_timeline(
             let cs = json_i32(value.get("minionsKilled"))
                 .saturating_add(json_i32(value.get("jungleMinionsKilled")));
             let xp = json_i32(value.get("xp"));
-            stats.insert(participant_id, (gold, cs, xp));
+            stats.insert(participant_id, ParticipantSample { gold, cs, xp });
             let team = seeds
                 .iter()
                 .find(|seed| seed.participant_id == participant_id)
@@ -954,7 +974,7 @@ fn apply_timeline(
             }
         }
         gold_by_minute.insert((timestamp / 60_000) as u32, blue - red);
-        frame_rows.push((timestamp, stats));
+        frame_rows.push(TimelineFrame { timestamp, stats });
     }
     let gold_diff_frames = gold_by_minute
         .into_iter()
@@ -964,40 +984,39 @@ fn apply_timeline(
         })
         .collect();
 
-    if lanes {
-        if let Some((_, stats)) = select_lane_frame(&frame_rows) {
-            let pairs: Vec<(u8, Option<u8>)> = seeds
-                .iter()
-                .map(|seed| {
-                    let opponent = seeds.iter().find(|other| {
-                        other.participant_id != seed.participant_id
-                            && other.team_id != seed.team_id
-                            && other.role == seed.role
-                            && matches!(
-                                seed.role,
-                                Role::Top | Role::Jungle | Role::Mid | Role::Adc | Role::Support
-                            )
-                    });
-                    (
-                        seed.participant_id,
-                        opponent.map(|other| other.participant_id),
-                    )
-                })
-                .collect();
-            for (seed, (_, opponent)) in seeds.iter_mut().zip(pairs) {
-                let Some(opponent) = opponent else {
-                    continue;
-                };
-                let Some(mine) = stats.get(&seed.participant_id) else {
-                    continue;
-                };
-                let Some(theirs) = stats.get(&opponent) else {
-                    continue;
-                };
-                seed.input.gd15 = Some(mine.0 - theirs.0);
-                seed.input.csd15 = Some(mine.1 - theirs.1);
-                seed.input.xpd15 = Some(mine.2 - theirs.2);
-            }
+    if lanes && let Some(frame) = select_lane_frame(&frame_rows) {
+        let stats = &frame.stats;
+        let pairs: Vec<(u8, Option<u8>)> = seeds
+            .iter()
+            .map(|seed| {
+                let opponent = seeds.iter().find(|other| {
+                    other.participant_id != seed.participant_id
+                        && other.team_id != seed.team_id
+                        && other.role == seed.role
+                        && matches!(
+                            seed.role,
+                            Role::Top | Role::Jungle | Role::Mid | Role::Adc | Role::Support
+                        )
+                });
+                (
+                    seed.participant_id,
+                    opponent.map(|other| other.participant_id),
+                )
+            })
+            .collect();
+        for (seed, (_, opponent)) in seeds.iter_mut().zip(pairs) {
+            let Some(opponent) = opponent else {
+                continue;
+            };
+            let Some(mine) = stats.get(&seed.participant_id) else {
+                continue;
+            };
+            let Some(theirs) = stats.get(&opponent) else {
+                continue;
+            };
+            seed.input.gd15 = Some(mine.gold - theirs.gold);
+            seed.input.csd15 = Some(mine.cs - theirs.cs);
+            seed.input.xpd15 = Some(mine.xp - theirs.xp);
         }
     }
 
@@ -1014,19 +1033,27 @@ fn apply_timeline(
             .map(|other| other.participant_id)
     });
     let mut timeline_frames = Vec::new();
-    for (timestamp, stats) in &frame_rows {
+    for frame in &frame_rows {
+        let timestamp = frame.timestamp;
+        let stats = &frame.stats;
         let Some(mine) = stats.get(&focus) else {
             continue;
         };
         let (gold_diff, cs_diff, xp_diff) = opponent_id
             .and_then(|opponent| stats.get(&opponent))
-            .map(|theirs| (mine.0 - theirs.0, mine.1 - theirs.1, mine.2 - theirs.2))
+            .map(|theirs| {
+                (
+                    mine.gold - theirs.gold,
+                    mine.cs - theirs.cs,
+                    mine.xp - theirs.xp,
+                )
+            })
             .unwrap_or((0, 0, 0));
         let mut kills_so_far = 0u32;
         let mut deaths_so_far = 0u32;
         let mut assists_so_far = 0u32;
         for kill in &kills {
-            if kill.timestamp > *timestamp {
+            if kill.timestamp > timestamp {
                 break;
             }
             if kill.killer == focus {
@@ -1040,7 +1067,7 @@ fn apply_timeline(
             }
         }
         timeline_frames.push(TimelinePlayerFrame {
-            second: (*timestamp / 1000) as u32,
+            second: (timestamp / 1000) as u32,
             gold_diff_vs_lane: gold_diff,
             cs_diff_vs_lane: cs_diff,
             xp_diff_vs_lane: xp_diff,
@@ -1053,26 +1080,28 @@ fn apply_timeline(
         .into_iter()
         .map(|(second, score)| (second as f32, score))
         .collect();
-    Some((gold_diff_frames, skill_path, op_score_timeline))
+    Some(TimelineBits {
+        gold_diff_frames,
+        skill_path,
+        op_score_timeline,
+    })
 }
 
-fn select_lane_frame(
-    frames: &[(u64, HashMap<u8, (i32, i32, i32)>)],
-) -> Option<&(u64, HashMap<u8, (i32, i32, i32)>)> {
-    let mut nearest: Option<&(u64, HashMap<u8, (i32, i32, i32)>)> = None;
+fn select_lane_frame(frames: &[TimelineFrame]) -> Option<&TimelineFrame> {
+    let mut nearest: Option<&TimelineFrame> = None;
     let mut nearest_distance = u64::MAX;
     let mut last_after_ten = None;
     for frame in frames {
-        if frame.0 >= 600_000 {
+        if frame.timestamp >= 600_000 {
             last_after_ten = Some(frame);
         }
-        if frame.0 >= 870_000 {
-            let distance = frame.0.abs_diff(900_000);
+        if frame.timestamp >= 870_000 {
+            let distance = frame.timestamp.abs_diff(900_000);
             let replace = match nearest {
                 None => true,
                 Some(current) => {
                     distance < nearest_distance
-                        || (distance == nearest_distance && frame.0 < current.0)
+                        || (distance == nearest_distance && frame.timestamp < current.timestamp)
                 }
             };
             if replace {
@@ -1309,42 +1338,52 @@ fn parse_tft_match(body: &Value, puuid: &str, fallback_id: &str) -> Option<Match
     })
 }
 
+#[derive(Default)]
+struct PoolTotals {
+    games: u32,
+    wins: u32,
+    kills: f64,
+    deaths: f64,
+    assists: f64,
+    cs: f64,
+    gold: f64,
+    damage: f64,
+}
+
 fn pool_from_matches(
     matches: &[MatchSummary],
     catalog: &ChampionCatalog,
 ) -> Vec<ChampionPoolEntry> {
-    let mut totals: FxHashMap<u32, (u32, u32, f64, f64, f64, f64, f64, f64)> = FxHashMap::default();
+    let mut totals: FxHashMap<u32, PoolTotals> = FxHashMap::default();
     for summary in matches.iter().filter(|summary| !summary.is_remake) {
         let entry = totals.entry(summary.champion_id).or_default();
-        entry.0 += 1;
-        entry.1 += u32::from(summary.win);
-        entry.2 += f64::from(summary.kills);
-        entry.3 += f64::from(summary.deaths);
-        entry.4 += f64::from(summary.assists);
-        entry.5 += f64::from(summary.cs + summary.jungle_cs);
-        entry.6 += f64::from(summary.gold);
-        entry.7 += f64::from(summary.damage);
+        entry.games += 1;
+        entry.wins += u32::from(summary.win);
+        entry.kills += f64::from(summary.kills);
+        entry.deaths += f64::from(summary.deaths);
+        entry.assists += f64::from(summary.assists);
+        entry.cs += f64::from(summary.cs + summary.jungle_cs);
+        entry.gold += f64::from(summary.gold);
+        entry.damage += f64::from(summary.damage);
     }
     let mut pool: Vec<_> = totals
         .into_iter()
-        .filter(|(_, totals)| totals.0 > 0)
-        .map(
-            |(champion_id, (games, wins, kills, deaths, assists, cs, gold, damage))| {
-                let games_f = f64::from(games);
-                ChampionPoolEntry {
-                    champion_id,
-                    champion_name: catalog.name(champion_id).to_string(),
-                    games,
-                    wins,
-                    avg_kills: (kills / games_f) as f32,
-                    avg_deaths: (deaths / games_f) as f32,
-                    avg_assists: (assists / games_f) as f32,
-                    avg_cs: (cs / games_f) as f32,
-                    avg_gold: (gold / games_f) as f32,
-                    avg_damage: (damage / games_f) as f32,
-                }
-            },
-        )
+        .filter(|(_, totals)| totals.games > 0)
+        .map(|(champion_id, totals)| {
+            let games_f = f64::from(totals.games);
+            ChampionPoolEntry {
+                champion_id,
+                champion_name: catalog.name(champion_id).to_string(),
+                games: totals.games,
+                wins: totals.wins,
+                avg_kills: (totals.kills / games_f) as f32,
+                avg_deaths: (totals.deaths / games_f) as f32,
+                avg_assists: (totals.assists / games_f) as f32,
+                avg_cs: (totals.cs / games_f) as f32,
+                avg_gold: (totals.gold / games_f) as f32,
+                avg_damage: (totals.damage / games_f) as f32,
+            }
+        })
         .collect();
     pool.sort_by(|left, right| {
         right

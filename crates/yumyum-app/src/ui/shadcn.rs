@@ -435,7 +435,7 @@ pub fn switch(
                         .w(px(14.))
                         .h(px(14.))
                         .rounded(px(999.))
-                        .bg(rgb(0xFFFFFF)),
+                        .bg(theme::switch_thumb()),
                 ),
         )
         .into_any_element()

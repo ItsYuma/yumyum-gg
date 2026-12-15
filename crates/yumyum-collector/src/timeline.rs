@@ -194,7 +194,7 @@ pub fn skill_priority(order: &str) -> String {
             .map(|slot| slot.letter)
             .collect();
     }
-    slots.sort_by(|left, right| slot_rank_order(left, right));
+    slots.sort_by(slot_rank_order);
     slots.iter().map(|slot| slot.letter).collect()
 }
 

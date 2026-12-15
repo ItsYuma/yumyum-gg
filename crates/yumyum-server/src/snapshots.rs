@@ -188,6 +188,17 @@ struct BuildHit<'a> {
     matchup_specific: bool,
 }
 
+#[derive(Clone, Copy)]
+struct BuildProbe<'a> {
+    champion_id: u32,
+    role: Role,
+    queue: QueueType,
+    chain: &'a [RankBucket],
+    opponent: u32,
+    requested: RankBucket,
+    matchup_specific: bool,
+}
+
 fn lookup_build(
     map: &FxHashMap<BuildKey, BuildSlot>,
     champion_id: u32,
@@ -201,73 +212,61 @@ fn lookup_build(
     }
     let chain = bucket.fallback_chain();
     let opponent = opponent.filter(|id| *id != 0);
+    let probe = BuildProbe {
+        champion_id,
+        role,
+        queue,
+        chain,
+        opponent: 0,
+        requested: bucket,
+        matchup_specific: false,
+    };
     if let Some(opponent_id) = opponent
         && let Some(hit) = find_build(
             map,
-            champion_id,
-            role,
-            queue,
-            chain,
-            opponent_id,
-            bucket,
-            true,
+            BuildProbe {
+                opponent: opponent_id,
+                matchup_specific: true,
+                ..probe
+            },
             |slot| slot.sample_matches >= MATCHUP_BUILD_MIN_GAMES,
         )
     {
         return Some(hit);
     }
-    if let Some(hit) = find_build(
-        map,
-        champion_id,
-        role,
-        queue,
-        chain,
-        0,
-        bucket,
-        false,
-        |slot| slot.sample_matches > 0,
-    ) {
+    if let Some(hit) = find_build(map, probe, |slot| slot.sample_matches > 0) {
         return Some(hit);
     }
     if let Some(opponent_id) = opponent
         && let Some(hit) = find_build(
             map,
-            champion_id,
-            role,
-            queue,
-            chain,
-            opponent_id,
-            bucket,
-            true,
+            BuildProbe {
+                opponent: opponent_id,
+                matchup_specific: true,
+                ..probe
+            },
             |_| true,
         )
     {
         return Some(hit);
     }
-    find_build(
-        map,
-        champion_id,
-        role,
-        queue,
-        chain,
-        0,
-        bucket,
-        false,
-        |_| true,
-    )
+    find_build(map, probe, |_| true)
 }
 
 fn find_build<'a>(
     map: &'a FxHashMap<BuildKey, BuildSlot>,
-    champion_id: u32,
-    role: Role,
-    queue: QueueType,
-    chain: &[RankBucket],
-    opponent: u32,
-    requested: RankBucket,
-    matchup_specific: bool,
+    probe: BuildProbe<'_>,
     accept: impl Fn(&BuildSlot) -> bool,
 ) -> Option<BuildHit<'a>> {
+    let BuildProbe {
+        champion_id,
+        role,
+        queue,
+        chain,
+        opponent,
+        requested,
+        matchup_specific,
+    } = probe;
     for candidate in chain {
         let Some(slot) = map.get(&BuildKey {
             champion_id,
@@ -368,11 +367,11 @@ fn index_meta(loaded: &mut LoadedSnapshots, meta: &MetaSnapshot) -> Result<()> {
     Ok(())
 }
 
-fn select_meta_slice<'a>(
-    meta: &'a MetaSnapshot,
+fn select_meta_slice(
+    meta: &MetaSnapshot,
     queue: QueueType,
     bucket: RankBucket,
-) -> Option<&'a MetaBucketSlice> {
+) -> Option<&MetaBucketSlice> {
     let chain = bucket.fallback_chain();
     let adequate = chain.iter().find_map(|candidate| {
         best_slice(meta, queue, *candidate).filter(|slice| {
@@ -386,11 +385,11 @@ fn select_meta_slice<'a>(
     })
 }
 
-fn best_slice<'a>(
-    meta: &'a MetaSnapshot,
+fn best_slice(
+    meta: &MetaSnapshot,
     queue: QueueType,
     bucket: RankBucket,
-) -> Option<&'a MetaBucketSlice> {
+) -> Option<&MetaBucketSlice> {
     meta.buckets
         .iter()
         .filter(|slice| slice.queue == queue && slice.rank_bucket == bucket)

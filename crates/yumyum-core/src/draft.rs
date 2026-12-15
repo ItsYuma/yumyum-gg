@@ -972,11 +972,11 @@ fn damage_type_for(matchups: &[ChampionMatchupIntel], champion_id: u32, role: Ro
         .unwrap_or(DamageType::Unknown)
 }
 
-fn meta_row<'a>(
-    table: Option<&'a DraftMetaTable>,
+fn meta_row(
+    table: Option<&DraftMetaTable>,
     champion_id: u32,
     role: Role,
-) -> Option<&'a LaneMetaChampion> {
+) -> Option<&LaneMetaChampion> {
     let table = table?;
     if is_lane(role) {
         table.lookup(champion_id, role)
@@ -1118,12 +1118,12 @@ fn lane_vs_win_rate(
     None
 }
 
-fn counter_entry<'a>(
-    matchups: &'a [ChampionMatchupIntel],
+fn counter_entry(
+    matchups: &[ChampionMatchupIntel],
     subject_id: u32,
     role: Role,
     other_id: u32,
-) -> Option<&'a DraftCounterEntry> {
+) -> Option<&DraftCounterEntry> {
     let intel = matchups.iter().find(|intel| {
         intel.champion_id == subject_id
             && (intel.role == role || intel.role == Role::All || role == Role::All)
@@ -1502,14 +1502,19 @@ fn rank_suggestions(
         {
             continue;
         }
+        let candidate = ScoreCandidate {
+            id,
+            name: &name,
+            role,
+            row,
+            off_meta,
+            mastery,
+            in_list,
+        };
         let suggestion = if ban_mode {
-            score_ban(
-                input, id, &name, role, allies, enemies, row, off_meta, mastery, in_list,
-            )
+            score_ban(input, candidate, allies, enemies)
         } else {
-            score_pick(
-                input, id, &name, role, allies, enemies, spotlight, row, off_meta, mastery, in_list,
-            )
+            score_pick(input, candidate, allies, enemies, spotlight)
         };
         ranked.push(suggestion);
     }
@@ -1593,19 +1598,32 @@ fn is_off_meta(
         .is_none_or(|(_, games)| games < 200)
 }
 
+struct ScoreCandidate<'a> {
+    id: u32,
+    name: &'a str,
+    role: Role,
+    row: Option<&'a LaneMetaChampion>,
+    off_meta: bool,
+    mastery: u32,
+    in_list: bool,
+}
+
 fn score_pick(
     input: &DraftInput<'_>,
-    id: u32,
-    name: &str,
-    role: Role,
+    candidate: ScoreCandidate<'_>,
     allies: &TeamDraftModel,
     enemies: &TeamDraftModel,
     _spotlight: &LaneSpotlight,
-    row: Option<&LaneMetaChampion>,
-    off_meta: bool,
-    mastery: u32,
-    in_pool: bool,
 ) -> DraftSuggestion {
+    let ScoreCandidate {
+        id,
+        name,
+        role,
+        row,
+        off_meta,
+        mastery,
+        in_list: in_pool,
+    } = candidate;
     let current = comp_win_probability(input, allies, enemies, role);
     let seated = seat_with_candidate(allies, input, role, id, name);
     let next = comp_win_probability(input, &seated, enemies, role);
@@ -1955,16 +1973,19 @@ fn enemy_threat_delta(
 
 fn score_ban(
     input: &DraftInput<'_>,
-    id: u32,
-    name: &str,
-    role: Role,
+    candidate: ScoreCandidate<'_>,
     allies: &TeamDraftModel,
     enemies: &TeamDraftModel,
-    row: Option<&LaneMetaChampion>,
-    off_meta: bool,
-    mastery: u32,
-    in_ban_list: bool,
 ) -> DraftSuggestion {
+    let ScoreCandidate {
+        id,
+        name,
+        role,
+        row,
+        off_meta,
+        mastery,
+        in_list: in_ban_list,
+    } = candidate;
     let has_meta = row.is_some();
     let meta = row
         .map(|row| shrunk_win_rate(normalize_rate(row.win_rate), row.play as f32))
@@ -2340,6 +2361,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn input<'a>(
         state: &'a ChampSelectState,
         catalog: &'a ChampionCatalog,
@@ -2438,16 +2460,18 @@ mod tests {
                 row(61, "Orianna", Role::Mid, 0.51, 2000, 2),
             ],
         };
-        let mut state = ChampSelectState::default();
-        state.local_role = Role::Mid;
-        state.local_cell = Some(0);
-        state.local_action = Some(ChampSelectAction {
-            id: 1,
-            kind: ChampSelectActionKind::Pick,
-            champion_id: 0,
-            in_progress: true,
-            completed: false,
-        });
+        let state = ChampSelectState {
+            local_role: Role::Mid,
+            local_cell: Some(0),
+            local_action: Some(ChampSelectAction {
+                id: 1,
+                kind: ChampSelectActionKind::Pick,
+                champion_id: 0,
+                in_progress: true,
+                completed: false,
+            }),
+            ..ChampSelectState::default()
+        };
         let mastery = [LocalMasteryEntry {
             champion_id: 103,
             level: 7,
@@ -2523,29 +2547,31 @@ mod tests {
                 row(103, "Ahri", Role::Mid, 0.51, 2000, 2),
             ],
         };
-        let mut state = ChampSelectState::default();
-        state.local_role = Role::Mid;
-        state.local_cell = Some(1);
-        state.allies = vec![
-            locked_seat(0, 103, Role::Mid, false),
-            ChampSelectSeat {
-                cell_id: 1,
+        let state = ChampSelectState {
+            local_role: Role::Mid,
+            local_cell: Some(1),
+            allies: vec![
+                locked_seat(0, 103, Role::Mid, false),
+                ChampSelectSeat {
+                    cell_id: 1,
+                    champion_id: 0,
+                    pick_intent: 0,
+                    locked: false,
+                    is_local: true,
+                    role: Role::Jungle,
+                },
+            ],
+            ally_champions: vec![103],
+            ally_bans: vec![51],
+            local_action: Some(ChampSelectAction {
+                id: 7,
+                kind: ChampSelectActionKind::Ban,
                 champion_id: 0,
-                pick_intent: 0,
-                locked: false,
-                is_local: true,
-                role: Role::Jungle,
-            },
-        ];
-        state.ally_champions = vec![103];
-        state.ally_bans = vec![51];
-        state.local_action = Some(ChampSelectAction {
-            id: 7,
-            kind: ChampSelectActionKind::Ban,
-            champion_id: 0,
-            in_progress: true,
-            completed: false,
-        });
+                in_progress: true,
+                completed: false,
+            }),
+            ..ChampSelectState::default()
+        };
         let matchups = [ChampionMatchupIntel {
             champion_id: 103,
             role: Role::Mid,
@@ -2594,18 +2620,20 @@ mod tests {
                 row(134, "Syndra", Role::Mid, 0.50, 4000, 3),
             ],
         };
-        let mut mirror = ChampSelectState::default();
-        mirror.allies = vec![locked_seat(0, 103, Role::Mid, true)];
-        mirror.enemies = vec![locked_seat(5, 103, Role::Mid, false)];
-        mirror.local_role = Role::Mid;
-        mirror.local_champion_id = Some(103);
-        mirror.local_action = Some(ChampSelectAction {
-            id: 1,
-            kind: ChampSelectActionKind::Pick,
-            champion_id: 103,
-            in_progress: false,
-            completed: true,
-        });
+        let mut mirror = ChampSelectState {
+            allies: vec![locked_seat(0, 103, Role::Mid, true)],
+            enemies: vec![locked_seat(5, 103, Role::Mid, false)],
+            local_role: Role::Mid,
+            local_champion_id: Some(103),
+            local_action: Some(ChampSelectAction {
+                id: 1,
+                kind: ChampSelectActionKind::Pick,
+                champion_id: 103,
+                in_progress: false,
+                completed: true,
+            }),
+            ..ChampSelectState::default()
+        };
         let even = analyze_draft(&input(
             &mirror,
             &catalog,
@@ -2779,24 +2807,26 @@ mod tests {
     #[test]
     fn damage_split_follows_marksman_and_mage_kits() {
         let catalog = catalog();
-        let mut state = ChampSelectState::default();
-        state.allies = vec![
-            locked_seat(0, 222, Role::Adc, true),
-            locked_seat(1, 51, Role::Top, false),
-        ];
-        state.enemies = vec![
-            locked_seat(5, 103, Role::Mid, false),
-            locked_seat(6, 134, Role::Top, false),
-        ];
-        state.local_champion_id = Some(222);
-        state.local_role = Role::Adc;
-        state.local_action = Some(ChampSelectAction {
-            id: 1,
-            kind: ChampSelectActionKind::Pick,
-            champion_id: 222,
-            in_progress: false,
-            completed: true,
-        });
+        let state = ChampSelectState {
+            allies: vec![
+                locked_seat(0, 222, Role::Adc, true),
+                locked_seat(1, 51, Role::Top, false),
+            ],
+            enemies: vec![
+                locked_seat(5, 103, Role::Mid, false),
+                locked_seat(6, 134, Role::Top, false),
+            ],
+            local_champion_id: Some(222),
+            local_role: Role::Adc,
+            local_action: Some(ChampSelectAction {
+                id: 1,
+                kind: ChampSelectActionKind::Pick,
+                champion_id: 222,
+                in_progress: false,
+                completed: true,
+            }),
+            ..ChampSelectState::default()
+        };
         let analysis = analyze_draft(&input(
             &state,
             &catalog,
@@ -2839,13 +2869,15 @@ mod tests {
 
     #[test]
     fn planning_phase_and_timer_defaults_deserialize() {
-        let mut state = ChampSelectState::default();
-        state.timer = Some(ChampSelectTimer {
-            phase: "PLANNING".into(),
-            adjusted_time_left_ms: 10,
-            total_time_ms: 10,
-            epoch_ms: 1,
-        });
+        let state = ChampSelectState {
+            timer: Some(ChampSelectTimer {
+                phase: "PLANNING".into(),
+                adjusted_time_left_ms: 10,
+                total_time_ms: 10,
+                epoch_ms: 1,
+            }),
+            ..ChampSelectState::default()
+        };
         assert_eq!(draft_stage(&state), DraftStage::Planning);
         let legacy: ChampSelectState = serde_json::from_str(
             r#"{"queue":"RankedSolo","local_champion_id":null,"local_role":"mid","opponent_champion_id":null,"ally_champions":[],"enemy_champions":[],"ally_names":[]}"#,
@@ -2876,7 +2908,7 @@ mod tests {
         analyze_draft(&draft)
     }
 
-    fn lane<'a>(seats: &'a [DraftSeatView], role: Role) -> &'a DraftSeatView {
+    fn lane(seats: &[DraftSeatView], role: Role) -> &DraftSeatView {
         seats.iter().find(|seat| seat.role == role).expect("lane")
     }
 

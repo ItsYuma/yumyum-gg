@@ -880,8 +880,10 @@ mod tests {
         let hidden = build_tier_list(&current, &[], &TierListFilter::default());
         assert_eq!(names(&hidden), vec!["Edge", "Idle"]);
 
-        let mut showing = TierListFilter::default();
-        showing.off_meta = true;
+        let showing = TierListFilter {
+            off_meta: true,
+            ..TierListFilter::default()
+        };
         let shown = build_tier_list(&current, &[], &showing);
         let by_name = |name: &str| {
             shown
@@ -902,9 +904,11 @@ mod tests {
         only_d.tier = Some(TierGrade::D);
         assert_eq!(names(&build_tier_list(&current, &[], &only_d)), vec!["Rip"]);
 
-        let mut tops = TierListFilter::default();
-        tops.role = Role::Top;
-        tops.off_meta = true;
+        let tops = TierListFilter {
+            role: Role::Top,
+            off_meta: true,
+            ..TierListFilter::default()
+        };
         let top_rows = build_tier_list(&current, &[], &tops);
         let top_names = names(&top_rows);
         assert!(top_names.contains(&"Rip") && top_names.contains(&"Flex"));
@@ -914,15 +918,19 @@ mod tests {
     #[test]
     fn search_filters_and_sorts_cover_each_column() {
         let current = roster();
-        let mut search = TierListFilter::default();
-        search.search = "yUu".into();
+        let search = TierListFilter {
+            search: "yUu".into(),
+            ..TierListFilter::default()
+        };
         assert_eq!(
             names(&build_tier_list(&current, &[], &search)),
             vec!["Yuumi"]
         );
 
-        let mut champs = TierListFilter::default();
-        champs.sort = TierListSort::Champion;
+        let mut champs = TierListFilter {
+            sort: TierListSort::Champion,
+            ..TierListFilter::default()
+        };
         assert_eq!(
             names(&build_tier_list(&current, &[], &champs)),
             vec!["Ahri", "Annie", "Bard", "Brand", "Camille", "Yuumi", "Zed"]
@@ -933,8 +941,10 @@ mod tests {
             vec!["Zed", "Yuumi", "Camille", "Brand", "Bard", "Annie", "Ahri"]
         );
 
-        let mut win_rate = TierListFilter::default();
-        win_rate.sort = TierListSort::WinRate;
+        let mut win_rate = TierListFilter {
+            sort: TierListSort::WinRate,
+            ..TierListFilter::default()
+        };
         assert_eq!(names(&build_tier_list(&current, &[], &win_rate))[0], "Bard");
         win_rate.sort_asc = true;
         assert_eq!(
@@ -942,26 +952,34 @@ mod tests {
             "Yuumi"
         );
 
-        let mut games = TierListFilter::default();
-        games.sort = TierListSort::Games;
+        let games = TierListFilter {
+            sort: TierListSort::Games,
+            ..TierListFilter::default()
+        };
         let game_rows = build_tier_list(&current, &[], &games);
         let game_order = names(&game_rows);
         assert_eq!(game_order[0], "Ahri");
         assert_eq!(&game_order[1..4], ["Annie", "Brand", "Camille"]);
 
-        let mut kda = TierListFilter::default();
-        kda.sort = TierListSort::Kda;
+        let kda = TierListFilter {
+            sort: TierListSort::Kda,
+            ..TierListFilter::default()
+        };
         assert_eq!(names(&build_tier_list(&current, &[], &kda))[0], "Yuumi");
 
-        let mut tier_asc = TierListFilter::default();
-        tier_asc.sort_asc = true;
+        let tier_asc = TierListFilter {
+            sort_asc: true,
+            ..TierListFilter::default()
+        };
         assert_eq!(
             names(&build_tier_list(&current, &[], &tier_asc))[0],
             "Yuumi"
         );
 
-        let mut only_c = TierListFilter::default();
-        only_c.tier = Some(TierGrade::C);
+        let only_c = TierListFilter {
+            tier: Some(TierGrade::C),
+            ..TierListFilter::default()
+        };
         assert_eq!(
             names(&build_tier_list(&current, &[], &only_c)),
             vec!["Bard"]

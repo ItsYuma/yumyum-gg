@@ -13,3 +13,6 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
 ] }
+
+[lints]
+workspace = true

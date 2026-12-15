@@ -182,14 +182,16 @@ fn serve_snapshot(state: &AppState, hit: Option<SnapshotHit>, headers: &HeaderMa
     };
     respond(
         state,
-        StatusCode::OK,
-        hit.bytes,
-        &hit.etag,
-        CACHE_CONTROL_ANALYTICS,
-        "HIT",
-        headers,
-        hit.fallback,
-        Some(hit.matchup_specific),
+        CachedBody {
+            status: StatusCode::OK,
+            body: hit.bytes,
+            etag: &hit.etag,
+            cache_control: CACHE_CONTROL_ANALYTICS,
+            x_cache: "HIT",
+            headers,
+            fallback: hit.fallback,
+            matchup: Some(hit.matchup_specific),
+        },
     )
 }
 
@@ -548,28 +550,41 @@ fn respond_entry(
 ) -> Response {
     respond(
         state,
-        StatusCode::from_u16(entry.status).unwrap_or(StatusCode::OK),
-        entry.body.clone(),
-        &entry.etag,
-        entry.cache_control,
-        x_cache,
-        headers,
-        None,
-        None,
+        CachedBody {
+            status: StatusCode::from_u16(entry.status).unwrap_or(StatusCode::OK),
+            body: entry.body.clone(),
+            etag: &entry.etag,
+            cache_control: entry.cache_control,
+            x_cache,
+            headers,
+            fallback: None,
+            matchup: None,
+        },
     )
 }
 
-fn respond(
-    state: &AppState,
+struct CachedBody<'a> {
     status: StatusCode,
     body: Bytes,
-    etag: &str,
+    etag: &'a str,
     cache_control: &'static str,
-    x_cache: &str,
-    headers: &HeaderMap,
+    x_cache: &'a str,
+    headers: &'a HeaderMap,
     fallback: Option<RankBucket>,
     matchup: Option<bool>,
-) -> Response {
+}
+
+fn respond(state: &AppState, cached: CachedBody<'_>) -> Response {
+    let CachedBody {
+        status,
+        body,
+        etag,
+        cache_control,
+        x_cache,
+        headers,
+        fallback,
+        matchup,
+    } = cached;
     state.metrics.record_cache(x_cache);
     if headers
         .get(header::IF_NONE_MATCH)

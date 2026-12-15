@@ -27,6 +27,13 @@ const RED_CHAOS_INK: u32 = 0x993740;
 /// Fixed gold for high-tier win rates and S+ accents.
 const GOLD_DARK: u32 = 0xF5C542;
 const GOLD_PAPER: u32 = 0x8A5A00;
+/// Near-black ink on [`GOLD_DARK`]. White on that gold misses 4.5:1.
+const GOLD_FG_DARK: u32 = 0x0E1014;
+/// White ink on [`GOLD_PAPER`]. The dark ink misses 4.5:1 on that gold.
+const GOLD_FG_PAPER: u32 = 0xFFFFFF;
+/// Shared caption-button hover. Not a theme palette field.
+const WINDOW_CLOSE_HOVER_BG: u32 = 0xC42B1C;
+const WINDOW_CLOSE_HOVER_FG: u32 = 0xFFFFFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
@@ -308,6 +315,41 @@ pub fn destructive_fg() -> Rgba {
     rgb(palette().destructive_foreground)
 }
 
+/// Label ink on a destructive fill.
+///
+/// Each theme's `destructive_foreground` clears 4.5:1. White misses the bright
+/// reds, and a single dark ink (`0x09090B`) misses Paper.
+pub fn on_destructive() -> Rgba {
+    rgb(on_destructive_hex_for(active_theme()))
+}
+
+fn on_destructive_hex_for(id: ThemeId) -> u32 {
+    ThemePalette::for_theme(id).destructive_foreground
+}
+
+/// Black dimmer. `opacity` is clamped to `0.0..=1.0`.
+pub fn scrim_bg(opacity: f32) -> Rgba {
+    with_alpha(0x000000, opacity)
+}
+
+/// Ink and glyphs drawn on [`scrim_bg`].
+pub fn on_scrim() -> Rgba {
+    rgb(0xFFFFFF)
+}
+
+pub fn window_close_hover_bg() -> Rgba {
+    rgb(WINDOW_CLOSE_HOVER_BG)
+}
+
+pub fn window_close_hover_fg() -> Rgba {
+    rgb(WINDOW_CLOSE_HOVER_FG)
+}
+
+/// Thumb on a switch track.
+pub fn switch_thumb() -> Rgba {
+    rgb(0xFFFFFF)
+}
+
 #[allow(dead_code)]
 pub fn input_border() -> Rgba {
     rgb(palette().input)
@@ -424,6 +466,22 @@ fn gold_hex_for(id: ThemeId) -> u32 {
         GOLD_PAPER
     } else {
         GOLD_DARK
+    }
+}
+
+/// Ink for labels and icons placed on [`gold`].
+///
+/// Dark themes use near-black. Paper uses white. Either ink fails 4.5:1 on the
+/// other gold.
+pub fn gold_fg() -> Rgba {
+    rgb(gold_fg_hex_for(active_theme()))
+}
+
+fn gold_fg_hex_for(id: ThemeId) -> u32 {
+    if light_surface(id) {
+        GOLD_FG_PAPER
+    } else {
+        GOLD_FG_DARK
     }
 }
 
@@ -779,6 +837,198 @@ mod tests {
         );
     }
 
+    #[test]
+    fn semantic_tokens_meet_wcag_contrast_on_every_theme() {
+        // Tightest measured floors, same formula as `contrast` (f32):
+        // Paper positive on background 4.517, Paper warning on background 4.523.
+        // Both clear 4.5:1, as does every pair asserted here.
+        for id in ThemeId::ALL {
+            let palette = palette_for(*id);
+            let gold = gold_hex_for(*id);
+            let pairs = [
+                (
+                    "foreground on background",
+                    palette.foreground,
+                    palette.background,
+                ),
+                ("foreground on card", palette.foreground, palette.card),
+                (
+                    "card_foreground on card",
+                    palette.card_foreground,
+                    palette.card,
+                ),
+                (
+                    "secondary_foreground on secondary",
+                    palette.secondary_foreground,
+                    palette.secondary,
+                ),
+                (
+                    "accent_foreground on accent",
+                    palette.accent_foreground,
+                    palette.accent,
+                ),
+                (
+                    "muted_foreground on background",
+                    palette.muted_foreground,
+                    palette.background,
+                ),
+                (
+                    "muted_foreground on card",
+                    palette.muted_foreground,
+                    palette.card,
+                ),
+                (
+                    "primary_foreground on primary_solid",
+                    palette.primary_foreground,
+                    palette.primary_solid,
+                ),
+                (
+                    "on_destructive on destructive",
+                    on_destructive_hex_for(*id),
+                    palette.destructive,
+                ),
+                ("gold_fg on gold", gold_fg_hex_for(*id), gold),
+                (
+                    "window_close_hover_fg on window_close_hover_bg",
+                    WINDOW_CLOSE_HOVER_FG,
+                    WINDOW_CLOSE_HOVER_BG,
+                ),
+                (
+                    "positive on background",
+                    palette.positive,
+                    palette.background,
+                ),
+                ("positive on card", palette.positive, palette.card),
+                ("warning on background", palette.warning, palette.background),
+                ("warning on card", palette.warning, palette.card),
+                ("gold on background", gold, palette.background),
+                ("gold on card", gold, palette.card),
+            ];
+            for (label, fg, bg) in pairs {
+                let ratio = contrast(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{id:?} {label} {fg:#08X} on {bg:#08X} is {ratio:.3}:1, below 4.5:1"
+                );
+            }
+            assert_eq!(
+                on_destructive_hex_for(*id),
+                palette.destructive_foreground,
+                "{id:?} on_destructive must use destructive_foreground"
+            );
+            let gold_ink = if light_surface(*id) {
+                GOLD_FG_PAPER
+            } else {
+                GOLD_FG_DARK
+            };
+            assert_eq!(gold_fg_hex_for(*id), gold_ink, "{id:?} gold ink");
+        }
+
+        assert!(
+            contrast(GOLD_FG_DARK, gold_hex_for(ThemeId::Paper)) < 4.5,
+            "Paper gold cannot reuse the dark-theme ink"
+        );
+        assert!(
+            contrast(0xFFFFFF, gold_hex_for(ThemeId::Graphite)) < 4.5,
+            "dark gold cannot use white ink"
+        );
+        assert!(
+            contrast(0xFFFFFF, palette_for(ThemeId::Graphite).destructive) < 4.5,
+            "Graphite destructive cannot use white ink"
+        );
+        assert!(
+            contrast(0x09090B, palette_for(ThemeId::Paper).destructive) < 4.5,
+            "Paper destructive cannot use a single dark ink"
+        );
+    }
+
+    #[test]
+    fn fixed_role_tokens_follow_the_active_theme() {
+        let scrim = scrim_bg(0.55);
+        assert_eq!((scrim.r, scrim.g, scrim.b), (0.0, 0.0, 0.0));
+        assert!((scrim.a - 0.55).abs() < f32::EPSILON);
+        assert!(scrim_bg(2.0).a <= 1.0);
+        assert_eq!(on_scrim(), rgb(0xFFFFFF));
+        assert_eq!(switch_thumb(), rgb(0xFFFFFF));
+        assert_eq!(window_close_hover_bg(), rgb(WINDOW_CLOSE_HOVER_BG));
+        assert_eq!(window_close_hover_fg(), rgb(WINDOW_CLOSE_HOVER_FG));
+        assert_eq!(gold_fg(), rgb(gold_fg_hex_for(active_theme())));
+        assert_eq!(
+            on_destructive(),
+            rgb(on_destructive_hex_for(active_theme()))
+        );
+    }
+
+    #[test]
+    fn ui_modules_use_theme_tokens_not_raw_hex_literals() {
+        let sample = r#"
+fn keep() {
+    // rgb(0xFFFFFF)
+    let _ = rgb(0x111111);
+    let _ = 1; // rgb(0xEEEEEE)
+    let _ = "http://example";
+}
+#[cfg(test)]
+mod tests {
+    fn ignored() {
+        let _ = rgb(0xABCDEF);
+    }
+}
+fn after() {
+    let _ = rgb(0x222222);
+}
+"#;
+        let sample_hits: Vec<_> = raw_hex_rgb_lines(sample)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        assert_eq!(
+            sample_hits,
+            vec![
+                "let _ = rgb(0x111111);".to_string(),
+                "let _ = rgb(0x222222);".to_string(),
+            ]
+        );
+
+        let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(&ui_dir)
+            .unwrap_or_else(|err| panic!("read {}: {err}", ui_dir.display()))
+        {
+            let path = entry
+                .unwrap_or_else(|err| panic!("read {}: {err}", ui_dir.display()))
+                .path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+
+        let mut offenders = Vec::new();
+        for path in paths {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_else(|| {
+                    panic!("non-utf8 path {}", path.display());
+                });
+            // cleaned at integration
+            if file_name == "overlays.rs" || file_name == "settings_view.rs" {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            for (line_no, line) in raw_hex_rgb_lines(&source) {
+                offenders.push(format!("{file_name}:{line_no}: {line}"));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "ui modules must use theme tokens, found rgb(0x literals:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     fn contrast(a: u32, b: u32) -> f32 {
         fn channel(c: f32) -> f32 {
             if c <= 0.04045 {
@@ -797,5 +1047,137 @@ mod tests {
         let l2 = luminance(b);
         let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Lines outside `#[cfg(test)]` blocks whose code (not a `//` comment) contains `rgb(0x`.
+    fn raw_hex_rgb_lines(source: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        let mut skipping = false;
+        let mut depth = 0i32;
+        let mut arm_skip = false;
+
+        for (index, line) in source.lines().enumerate() {
+            let structural = structural_line(line);
+            if skipping {
+                depth += brace_delta(&structural);
+                if depth <= 0 {
+                    skipping = false;
+                    arm_skip = false;
+                    depth = 0;
+                }
+                continue;
+            }
+            if structural.contains("#[cfg(test)]") {
+                arm_skip = true;
+            }
+            if arm_skip {
+                if structural.contains('{') {
+                    depth = brace_delta(&structural);
+                    skipping = depth > 0;
+                    if !skipping {
+                        arm_skip = false;
+                        depth = 0;
+                    }
+                }
+                continue;
+            }
+            let visible = code_without_line_comment(line);
+            if visible.contains("rgb(0x") {
+                found.push((index + 1, visible.trim().to_string()));
+            }
+        }
+        found
+    }
+
+    fn brace_delta(line: &str) -> i32 {
+        let mut delta = 0i32;
+        for c in line.chars() {
+            match c {
+                '{' => delta += 1,
+                '}' => delta -= 1,
+                _ => {}
+            }
+        }
+        delta
+    }
+
+    /// Code with string and char contents removed, and a trailing `//` comment cut.
+    fn structural_line(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
+            if c == '"' {
+                while let Some(inner) = chars.next() {
+                    if inner == '\\' {
+                        let _ = chars.next();
+                        continue;
+                    }
+                    if inner == '"' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c == '\'' {
+                if chars.peek() == Some(&'\\') {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                } else {
+                    let _ = chars.next();
+                }
+                if chars.peek() == Some(&'\'') {
+                    let _ = chars.next();
+                }
+                continue;
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    /// Code with a trailing `//` comment removed. String and char literals stay intact.
+    fn code_without_line_comment(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
+            out.push(c);
+            if c == '"' {
+                while let Some(inner) = chars.next() {
+                    out.push(inner);
+                    if inner == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            out.push(escaped);
+                        }
+                        continue;
+                    }
+                    if inner == '"' {
+                        break;
+                    }
+                }
+            } else if c == '\'' {
+                if chars.peek() == Some(&'\\') {
+                    if let Some(slash) = chars.next() {
+                        out.push(slash);
+                    }
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                } else if let Some(ch) = chars.next() {
+                    out.push(ch);
+                }
+                if chars.peek() == Some(&'\'')
+                    && let Some(end) = chars.next()
+                {
+                    out.push(end);
+                }
+            }
+        }
+        out
     }
 }

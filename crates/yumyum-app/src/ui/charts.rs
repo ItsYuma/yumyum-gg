@@ -313,10 +313,12 @@ pub fn patch_trend_sparkline(win_rates: Vec<f32>, width: f32, height: f32) -> An
                     }
                     paint_rate_series(
                         window,
-                        f32::from(bounds.origin.x),
-                        f32::from(bounds.origin.y),
-                        w,
-                        h,
+                        PlotBounds {
+                            origin_x: f32::from(bounds.origin.x),
+                            origin_y: f32::from(bounds.origin.y),
+                            width: w,
+                            height: h,
+                        },
                         &win_rates,
                         Some(50.0),
                         SeriesStyle {
@@ -382,10 +384,12 @@ pub fn patch_trend_detail_chart(
                         }
                         paint_rate_series(
                             window,
-                            f32::from(bounds.origin.x),
-                            f32::from(bounds.origin.y),
-                            w,
-                            h,
+                            PlotBounds {
+                                origin_x: f32::from(bounds.origin.x),
+                                origin_y: f32::from(bounds.origin.y),
+                                width: w,
+                                height: h,
+                            },
                             &values,
                             baseline,
                             style,
@@ -686,10 +690,8 @@ pub fn score_ring(score: u32, size: f32, color: Rgba) -> AnyElement {
                         for i in 0..=arc_segs {
                             let frac = (i as f32 / arc_segs as f32) * ratio;
                             let angle = -PI * 0.5 + TAU * frac;
-                            let pt = point(
-                                px(cx + radius * angle.cos()),
-                                px(cy + radius * angle.sin()),
-                            );
+                            let pt =
+                                point(px(cx + radius * angle.cos()), px(cy + radius * angle.sin()));
                             if i == 0 {
                                 fg.move_to(pt);
                             } else {
@@ -1219,7 +1221,11 @@ pub fn compute_lp_y_axis(points: &[RankLpPoint]) -> LpYAxis {
         raw_boundaries
     } else {
         let last = raw_boundaries.len() - 1;
-        vec![raw_boundaries[0], raw_boundaries[last / 2], raw_boundaries[last]]
+        vec![
+            raw_boundaries[0],
+            raw_boundaries[last / 2],
+            raw_boundaries[last],
+        ]
     };
 
     let markers = chosen_lps
@@ -1753,11 +1759,7 @@ pub fn rank_progression_chart(
                     .items_center()
                     .gap(px(5.))
                     .text_size(px(10.))
-                    .child(
-                        div()
-                            .text_color(theme::muted_fg())
-                            .child(t(date)),
-                    )
+                    .child(div().text_color(theme::muted_fg()).child(t(date)))
                     .child(div().text_color(theme::subtle_fg()).child(t("·")))
                     .child(
                         div()
@@ -1863,16 +1865,26 @@ fn smooth_curve(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
     smooth
 }
 
-fn paint_rate_series(
-    window: &mut gpui::Window,
+struct PlotBounds {
     origin_x: f32,
     origin_y: f32,
     width: f32,
     height: f32,
+}
+
+fn paint_rate_series(
+    window: &mut gpui::Window,
+    plot: PlotBounds,
     values: &[f32],
     baseline: Option<f32>,
     style: SeriesStyle,
 ) {
+    let PlotBounds {
+        origin_x,
+        origin_y,
+        width,
+        height,
+    } = plot;
     let series: Vec<(f32, bool)> = values.iter().copied().map(|value| (value, false)).collect();
     let (points, base_y) = normalize_series(&series, baseline, width, height, style.pad);
     let plot: Vec<(f32, f32)> = points.iter().map(|(x, y, _)| (*x, *y)).collect();
@@ -2097,14 +2109,7 @@ pub fn draft_radar_chart(axes: Vec<(&'static str, f32)>, size: f32) -> AnyElemen
                             let oy = f32::from(bounds.origin.y);
                             paint_radar_grid(window, ox, oy, scale, count, grid);
                             paint_radar_polygon(
-                                window,
-                                ox,
-                                oy,
-                                scale,
-                                &red,
-                                red_fill,
-                                red_stroke,
-                                false,
+                                window, ox, oy, scale, &red, red_fill, red_stroke, false,
                             );
                             paint_radar_polygon(
                                 window,
@@ -2473,7 +2478,18 @@ mod tests {
                 let (other_left, other_top) = frame.labels[other];
                 assert!(
                     !rects_overlap(
-                        left, top, label_w, label_h, other_left, other_top, label_w, label_h,
+                        PxRect {
+                            x: left,
+                            y: top,
+                            w: label_w,
+                            h: label_h,
+                        },
+                        PxRect {
+                            x: other_left,
+                            y: other_top,
+                            w: label_w,
+                            h: label_h,
+                        },
                     ),
                     "axis {index} overlaps axis {other}"
                 );
@@ -2499,17 +2515,18 @@ mod tests {
         (dx * dx + dy * dy).sqrt()
     }
 
-    fn rects_overlap(
-        ax: f32,
-        ay: f32,
-        aw: f32,
-        ah: f32,
-        bx: f32,
-        by: f32,
-        bw: f32,
-        bh: f32,
-    ) -> bool {
-        ax < bx + bw - 1.0 && ax + aw > bx + 1.0 && ay < by + bh - 1.0 && ay + ah > by + 1.0
+    struct PxRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    }
+
+    fn rects_overlap(a: PxRect, b: PxRect) -> bool {
+        a.x < b.x + b.w - 1.0
+            && a.x + a.w > b.x + 1.0
+            && a.y < b.y + b.h - 1.0
+            && a.y + a.h > b.y + 1.0
     }
 
     #[test]
@@ -2621,10 +2638,22 @@ mod tests {
         let now = 1_765_400_000_i64;
         let day = 86_400_i64;
         let pts = vec![
-            RankLpPoint { abs_lp: 2000.0, epoch_secs: now - 60 * day },
-            RankLpPoint { abs_lp: 2080.0, epoch_secs: now - 25 * day },
-            RankLpPoint { abs_lp: 2120.0, epoch_secs: now - 5 * day },
-            RankLpPoint { abs_lp: 2164.0, epoch_secs: now },
+            RankLpPoint {
+                abs_lp: 2000.0,
+                epoch_secs: now - 60 * day,
+            },
+            RankLpPoint {
+                abs_lp: 2080.0,
+                epoch_secs: now - 25 * day,
+            },
+            RankLpPoint {
+                abs_lp: 2120.0,
+                epoch_secs: now - 5 * day,
+            },
+            RankLpPoint {
+                abs_lp: 2164.0,
+                epoch_secs: now,
+            },
         ];
         assert_eq!(default_lp_timeframe(&pts), LpTimeframe::D90);
         assert_eq!(default_lp_timeframe(&pts[1..]), LpTimeframe::D30);

@@ -77,7 +77,7 @@ pub fn json_f64(v: Option<&Value>) -> f64 {
     }
 }
 
-pub fn json_str<'a>(v: Option<&'a Value>) -> &'a str {
+pub fn json_str(v: Option<&Value>) -> &str {
     v.and_then(Value::as_str).unwrap_or("")
 }
 

@@ -75,4 +75,50 @@ mod tests {
         }
         assert!(assets.load("icons/nonexistent.svg").unwrap().is_none());
     }
+
+    #[test]
+    fn embedded_icons_paint_with_current_color() {
+        for &(name, bytes) in ICONS {
+            let svg = std::str::from_utf8(bytes).unwrap_or_else(|_| panic!("{name} is not UTF-8"));
+            assert!(
+                svg.contains("currentColor"),
+                "{name} must paint with currentColor"
+            );
+            assert!(
+                !svg.contains("fill=\"#"),
+                "{name} has a hardcoded hex fill"
+            );
+            assert!(
+                !svg.contains("stroke=\"#"),
+                "{name} has a hardcoded hex stroke"
+            );
+        }
+    }
+
+    #[test]
+    fn every_icon_svg_on_disk_is_registered() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
+        let mut on_disk = std::collections::BTreeSet::new();
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".svg") {
+                on_disk.insert(format!("icons/{name}"));
+            }
+        }
+        let mut registered = std::collections::BTreeSet::new();
+        for &(name, _) in ICONS {
+            registered.insert(name.to_string());
+        }
+        let orphans: Vec<_> = on_disk.difference(&registered).cloned().collect();
+        let missing: Vec<_> = registered.difference(&on_disk).cloned().collect();
+        assert!(orphans.is_empty(), "orphaned icons: {orphans:?}");
+        assert!(
+            missing.is_empty(),
+            "registered but absent on disk: {missing:?}"
+        );
+    }
 }

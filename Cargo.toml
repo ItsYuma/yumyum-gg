@@ -67,3 +67,25 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+needless_lifetimes = "deny"
+collapsible_if = "deny"
+useless_vec = "deny"
+needless_return = "deny"
+derivable_impls = "deny"
+unnecessary_sort_by = "deny"
+type_complexity = "deny"
+field_reassign_with_default = "deny"
+manual_c_str_literals = "deny"
+needless_borrows_for_generic_args = "deny"
+needless_range_loop = "deny"
+needless_borrow = "deny"
+trim_split_whitespace = "deny"
+redundant_closure = "deny"

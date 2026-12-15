@@ -445,7 +445,7 @@ fn phase_pill(model: &DraftModel) -> AnyElement {
     let p = theme::palette();
     let (label, bg, fg) = match model.question {
         DraftQuestion::Pick => ("PICK", rgb(p.primary_solid), rgb(p.primary_foreground)),
-        DraftQuestion::Ban => ("BAN", rgb(p.destructive), rgb(0xFFFFFF)),
+        DraftQuestion::Ban => ("BAN", rgb(p.destructive), theme::on_destructive()),
         DraftQuestion::Build => (
             "BUILD",
             theme::with_alpha(p.positive, 0.18),
@@ -1107,7 +1107,7 @@ fn seat_card(
                             .justify_center()
                             .text_size(px(9.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
+                            .text_color(theme::on_scrim())
                             .child(t("HOVER")),
                     ),
             );
@@ -1130,9 +1130,9 @@ fn seat_card(
                     .items_center()
                     .justify_center()
                     .cursor(CursorStyle::PointingHand)
-                    .bg(theme::with_alpha(0x000000, 0.55))
-                    .hover(|style| style.bg(theme::with_alpha(0x000000, 0.75)))
-                    .child(glyph(Glyph::ArrowLeftRight, 12., rgb(0xFFFFFF)))
+                    .bg(theme::scrim_bg(0.55))
+                    .hover(|style| style.bg(theme::scrim_bg(0.75)))
+                    .child(glyph(Glyph::ArrowLeftRight, 12., theme::on_scrim()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.update(cx, |state, cx| {
                             state.cycle_enemy_lane(champion_id, role, cx);

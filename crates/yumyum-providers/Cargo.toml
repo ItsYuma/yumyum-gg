@@ -17,3 +17,6 @@ tracing.workspace = true
 urlencoding.workspace = true
 yumyum-core.workspace = true
 yumyum-storage.workspace = true
+
+[lints]
+workspace = true

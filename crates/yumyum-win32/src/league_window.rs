@@ -78,7 +78,7 @@ impl Drop for TrackerHandle {
 pub fn find_league_game_window() -> Option<LeagueWindowRect> {
     #[cfg(windows)]
     {
-        return find_league_game_window_win32();
+        find_league_game_window_win32()
     }
     #[cfg(not(windows))]
     {

@@ -1451,37 +1451,51 @@ fn slot_options(players: &[&PlayerRecord], slot: usize) -> Vec<ItemOption> {
         .collect()
 }
 
+struct RunePageCount {
+    primary_style_id: u32,
+    sub_style_id: u32,
+    perk_ids: Vec<u32>,
+    stat_shards: Vec<u32>,
+    wins: u32,
+    games: u32,
+}
+
 fn best_page(players: &[&PlayerRecord]) -> (u32, u32, Vec<u32>, Vec<u32>) {
-    let mut pages: HashMap<String, (u32, u32, Vec<u32>, Vec<u32>, u32, u32)> = HashMap::new();
+    let mut pages: HashMap<String, RunePageCount> = HashMap::new();
     for player in players {
         let key = format!(
             "{}:{}:{:?}:{:?}",
             player.primary_style_id, player.sub_style_id, player.perk_ids, player.stat_shards
         );
-        let entry = pages.entry(key).or_insert_with(|| {
-            (
-                player.primary_style_id,
-                player.sub_style_id,
-                player.perk_ids.clone(),
-                player.stat_shards.clone(),
-                0,
-                0,
-            )
+        let entry = pages.entry(key).or_insert_with(|| RunePageCount {
+            primary_style_id: player.primary_style_id,
+            sub_style_id: player.sub_style_id,
+            perk_ids: player.perk_ids.clone(),
+            stat_shards: player.stat_shards.clone(),
+            wins: 0,
+            games: 0,
         });
-        entry.5 += 1;
+        entry.games += 1;
         if player.win {
-            entry.4 += 1;
+            entry.wins += 1;
         }
     }
     pages
         .into_values()
         .max_by(|left, right| {
-            wilson_interval(left.4, left.5, 1.96)
+            wilson_interval(left.wins, left.games, 1.96)
                 .0
-                .total_cmp(&wilson_interval(right.4, right.5, 1.96).0)
-                .then(left.5.cmp(&right.5))
+                .total_cmp(&wilson_interval(right.wins, right.games, 1.96).0)
+                .then(left.games.cmp(&right.games))
         })
-        .map(|page| (page.0, page.1, page.2, page.3))
+        .map(|page| {
+            (
+                page.primary_style_id,
+                page.sub_style_id,
+                page.perk_ids,
+                page.stat_shards,
+            )
+        })
         .unwrap_or((0, 0, Vec::new(), Vec::new()))
 }
 

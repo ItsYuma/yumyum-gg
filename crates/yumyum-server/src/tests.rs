@@ -66,11 +66,14 @@ struct Harness {
 }
 
 async fn start(mut configure: impl FnMut(&mut ServerConfig), with_snapshots: bool) -> Harness {
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
     let mock = Mock::new();
     let base = spawn_mock(mock.clone()).await;
+    let seq = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "yumyum-api-{}-{}",
+        "yumyum-api-{}-{}-{}",
         std::process::id(),
+        seq,
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

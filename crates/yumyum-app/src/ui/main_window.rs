@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, Context, CursorStyle, Entity, FontWeight, IntoElement, MouseButton, ObjectFit,
-    Render, Subscription, Window, WindowControlArea, div, img, prelude::*, px, rgb,
+    Render, Subscription, Window, WindowControlArea, div, img, prelude::*, px,
 };
 use rustc_hash::FxHashMap;
 use yumyum_core::{GameId, GameflowPhase, RiotId, Role};
@@ -959,7 +959,9 @@ fn caption_button(
         .text_color(theme::text_primary())
         .hover(move |style| {
             if close {
-                style.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF))
+                style
+                    .bg(theme::window_close_hover_bg())
+                    .text_color(theme::window_close_hover_fg())
             } else {
                 style.bg(theme::elevated())
             }

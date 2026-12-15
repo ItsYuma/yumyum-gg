@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/yum-bao-icon.png" width="84" height="84" alt="Bao.gg">
+  <img src="assets/yumbao-icon-128.png" width="84" height="84" alt="Bao.gg">
 </p>
 
 <h1 align="center">Bao.gg</h1>

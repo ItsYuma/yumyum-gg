@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, CursorStyle, FontWeight, IntoElement, Rgba, div, prelude::*, px, relative,
-    rgb,
 };
 use yumyum_core::{
     BuildRowHighlight, ChampionMatchupIntel, DamageType, DraftCounterEntry, DraftSynergyEntry,
@@ -1845,7 +1844,7 @@ fn skill_cell(active: bool, is_ult: bool, level: u32) -> AnyElement {
         .justify_center();
     if active {
         let (bg, fg) = if is_ult {
-            (theme::gold(), rgb(0x0E1014))
+            (theme::gold(), theme::gold_fg())
         } else {
             (theme::primary_solid(), theme::primary_fg())
         };

@@ -548,6 +548,17 @@ impl BuildsSnapshot {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BuildProbe<'a> {
+    champion_id: u32,
+    role: Role,
+    queue: QueueType,
+    chain: &'a [RankBucket],
+    opponent: Option<u32>,
+    requested: RankBucket,
+    matchup_specific: bool,
+}
+
 impl<'a> BuildsSnapshotIndex<'a> {
     pub fn build(snapshot: &'a BuildsSnapshot) -> Self {
         let mut by_key: FxHashMap<(u32, Role, QueueType, RankBucket, u32), usize> =
@@ -602,69 +613,59 @@ impl<'a> BuildsSnapshotIndex<'a> {
         }
         let chain = rank_bucket.fallback_chain();
         let opponent = opponent_champion_id.filter(|id| *id != 0);
+        let probe = BuildProbe {
+            champion_id,
+            role,
+            queue,
+            chain,
+            opponent: None,
+            requested: rank_bucket,
+            matchup_specific: false,
+        };
         if let Some(opponent) = opponent
             && let Some(found) = self.find(
-                champion_id,
-                role,
-                queue,
-                chain,
-                Some(opponent),
-                rank_bucket,
-                true,
+                BuildProbe {
+                    opponent: Some(opponent),
+                    matchup_specific: true,
+                    ..probe
+                },
                 |entry| entry.metadata.sample_matches >= MATCHUP_BUILD_MIN_GAMES,
             )
         {
             return Some(found);
         }
-        if let Some(found) = self.find(
-            champion_id,
-            role,
-            queue,
-            chain,
-            None,
-            rank_bucket,
-            false,
-            |entry| entry.metadata.sample_matches > 0,
-        ) {
+        if let Some(found) = self.find(probe, |entry| entry.metadata.sample_matches > 0) {
             return Some(found);
         }
         if let Some(opponent) = opponent
             && let Some(found) = self.find(
-                champion_id,
-                role,
-                queue,
-                chain,
-                Some(opponent),
-                rank_bucket,
-                true,
+                BuildProbe {
+                    opponent: Some(opponent),
+                    matchup_specific: true,
+                    ..probe
+                },
                 |_| true,
             )
         {
             return Some(found);
         }
-        self.find(
-            champion_id,
-            role,
-            queue,
-            chain,
-            None,
-            rank_bucket,
-            false,
-            |_| true,
-        )
+        self.find(probe, |_| true)
     }
 
     fn find(
         &self,
-        champion_id: u32,
-        role: Role,
-        queue: QueueType,
-        chain: &[RankBucket],
-        opponent: Option<u32>,
-        requested: RankBucket,
-        matchup_specific: bool,
+        probe: BuildProbe<'_>,
         accept: impl Fn(&BuildEntry) -> bool,
     ) -> Option<BuildLookup<'a>> {
+        let BuildProbe {
+            champion_id,
+            role,
+            queue,
+            chain,
+            opponent,
+            requested,
+            matchup_specific,
+        } = probe;
         let opponent_id = opponent.unwrap_or(0);
         for candidate in chain {
             let Some(&index) =

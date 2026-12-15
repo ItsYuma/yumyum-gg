@@ -382,6 +382,27 @@ pub struct HybridProvider {
     draft_disk_ttl: i64,
 }
 
+struct ProfileLoad<'a> {
+    route: ProfileRoute,
+    riot: Option<RiotApiProvider>,
+    riot_id: &'a RiotId,
+    game: GameId,
+    memory_key: &'a str,
+    generation: u64,
+    bypass: bool,
+}
+
+struct BuildLoad<'a> {
+    champion_id: u32,
+    role: Role,
+    queue: QueueType,
+    opponent_champion_id: Option<u32>,
+    rank_bucket: u8,
+    disk_key: &'a str,
+    memory_key: &'a str,
+    patch: &'a str,
+}
+
 impl HybridProvider {
     pub fn new(champions: Arc<RwLock<ChampionCatalog>>) -> Self {
         Self::assemble(champions, None, None)
@@ -1066,16 +1087,16 @@ impl HybridProvider {
         }
     }
 
-    async fn load_profile(
-        &self,
-        route: ProfileRoute,
-        riot: Option<RiotApiProvider>,
-        riot_id: &RiotId,
-        game: GameId,
-        memory_key: &str,
-        generation: u64,
-        bypass: bool,
-    ) -> Result<PlayerProfile> {
+    async fn load_profile(&self, request: ProfileLoad<'_>) -> Result<PlayerProfile> {
+        let ProfileLoad {
+            route,
+            riot,
+            riot_id,
+            game,
+            memory_key,
+            generation,
+            bypass,
+        } = request;
         let result = if !bypass && let Some(hit) = self.fresh_profile(memory_key, game, riot_id) {
             Ok(hit)
         } else {
@@ -1176,17 +1197,17 @@ impl HybridProvider {
             .await
     }
 
-    async fn load_builds(
-        &self,
-        champion_id: u32,
-        role: Role,
-        queue: QueueType,
-        opponent_champion_id: Option<u32>,
-        rank_bucket: u8,
-        disk_key: &str,
-        memory_key: &str,
-        patch: &str,
-    ) -> Result<Vec<ChampionBuild>> {
+    async fn load_builds(&self, request: BuildLoad<'_>) -> Result<Vec<ChampionBuild>> {
+        let BuildLoad {
+            champion_id,
+            role,
+            queue,
+            opponent_champion_id,
+            rank_bucket,
+            disk_key,
+            memory_key,
+            patch,
+        } = request;
         if let Some(hit) = self.fresh_builds(disk_key, memory_key, patch) {
             return Ok(hit);
         }
@@ -1352,7 +1373,15 @@ impl ProfileProvider for HybridProvider {
                     key: flight_key,
                 };
                 let result = self
-                    .load_profile(route, riot, riot_id, game, &memory_key, generation, bypass)
+                    .load_profile(ProfileLoad {
+                        route,
+                        riot,
+                        riot_id,
+                        game,
+                        memory_key: &memory_key,
+                        generation,
+                        bypass,
+                    })
                     .await;
                 let _ = tx.send(Some(share_result(&result)));
                 drop(guard);
@@ -1532,16 +1561,16 @@ impl BuildProvider for HybridProvider {
                     key: memory_key.clone(),
                 };
                 let result = self
-                    .load_builds(
+                    .load_builds(BuildLoad {
                         champion_id,
                         role,
                         queue,
                         opponent_champion_id,
                         rank_bucket,
-                        &disk_key,
-                        &memory_key,
-                        &patch,
-                    )
+                        disk_key: &disk_key,
+                        memory_key: &memory_key,
+                        patch: &patch,
+                    })
                     .await;
                 let _ = tx.send(Some(share_result(&result)));
                 drop(guard);

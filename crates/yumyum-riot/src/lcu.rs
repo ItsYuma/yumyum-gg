@@ -102,10 +102,10 @@ pub fn parse_ux_log_credentials(contents: &str) -> Option<LcuCredentials> {
         let word = word.trim_matches(|ch: char| matches!(ch, '"' | '\'' | ',' | ';'));
         if let Some(value) = word.strip_prefix("--app-port=") {
             let value = value.trim_matches(|ch: char| matches!(ch, '"' | '\''));
-            if let Ok(parsed) = value.parse::<u16>() {
-                if parsed != 0 {
-                    port = Some(parsed);
-                }
+            if let Ok(parsed) = value.parse::<u16>()
+                && parsed != 0
+            {
+                port = Some(parsed);
             }
         } else if let Some(value) = word.strip_prefix("--remoting-auth-token=") {
             let value = value.trim_matches(|ch: char| matches!(ch, '"' | '\''));
@@ -133,10 +133,10 @@ pub fn league_install_roots_from_json(raw: &str) -> Vec<PathBuf> {
         if let Some(root) = install_root_from_exe(key) {
             push_unique(&mut roots, root);
         }
-        if let Some(path) = entry.as_str() {
-            if let Some(root) = install_root_from_exe(path) {
-                push_unique(&mut roots, root);
-            }
+        if let Some(path) = entry.as_str()
+            && let Some(root) = install_root_from_exe(path)
+        {
+            push_unique(&mut roots, root);
         }
     }
     roots
@@ -222,7 +222,7 @@ fn credentials_from_newest_log(roots: &[PathBuf]) -> Option<LcuCredentials> {
             files.push((modified, entry.path()));
         }
     }
-    files.sort_by(|left, right| right.0.cmp(&left.0));
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
     for (_, path) in files {
         let Some(text) = read_head_lossy(&path, UX_LOG_HEAD) else {
             continue;
@@ -1624,10 +1624,10 @@ fn ally_names(team: &[Value], names: &[NamedSummoner]) -> Vec<String> {
         if id == 0 {
             continue;
         }
-        if let Some(named) = names.iter().find(|named| named.id == id) {
-            if !named.name.is_empty() {
-                out.push(named.name.clone());
-            }
+        if let Some(named) = names.iter().find(|named| named.id == id)
+            && !named.name.is_empty()
+        {
+            out.push(named.name.clone());
         }
     }
     out

@@ -301,8 +301,8 @@ fn parse_participant(player: &Value, index: usize) -> RichParticipant {
     };
     let (primary_style_id, sub_style_id, perk_ids, stat_shards) = parse_perks(player);
     let mut items = [0; 6];
-    for slot in 0..6 {
-        items[slot] = json_u32(player, &format!("item{slot}"));
+    for (slot, item) in items.iter_mut().enumerate() {
+        *item = json_u32(player, &format!("item{slot}"));
     }
     RichParticipant {
         participant_id,

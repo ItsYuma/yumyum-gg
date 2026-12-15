@@ -43,6 +43,9 @@ jobs:
           shared-key: "windows-x64"
           cache-on-failure: true
 
+      - name: Run clippy lints
+        run: cargo clippy --workspace --all-targets --locked
+
       - name: Run workspace tests
         run: cargo test --workspace --locked
 

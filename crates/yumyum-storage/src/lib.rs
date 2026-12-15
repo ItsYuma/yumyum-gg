@@ -48,11 +48,11 @@ impl Storage {
     /// Opens (and creates) a database file at `path`, including parent directories.
     pub fn open_path(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create directory {}", parent.display()))?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create directory {}", parent.display()))?;
         }
         let conn = Connection::open(path)
             .with_context(|| format!("open sqlite database {}", path.display()))?;
@@ -438,10 +438,10 @@ impl Storage {
             .optional()
             .context("read latest lp snapshot")?;
 
-        if let Some(prev) = &latest {
-            if prev.same_state(snap) {
-                return Ok(None);
-            }
+        if let Some(prev) = &latest
+            && prev.same_state(snap)
+        {
+            return Ok(None);
         }
 
         tx.execute(
@@ -986,6 +986,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lp(
         game: GameId,
         key: &str,
