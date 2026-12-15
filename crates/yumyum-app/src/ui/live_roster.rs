@@ -804,6 +804,8 @@ fn rows(
     }
     if model.demo_swap {
         column = column.child(swap_chrome());
+    } else if let Some(lane) = view.live_menu_lane {
+        column = column.child(action_menu(lane, cx));
     }
     column.into_any_element()
 }
@@ -886,6 +888,12 @@ fn player_half(
                 .flex_shrink_0()
                 .flex()
                 .justify_center()
+                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    if this.live_drag_active && this.live_drag_hover != Some(lane) {
+                        this.live_drag_hover = Some(lane);
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1529,6 +1537,83 @@ fn legend() -> AnyElement {
         ))
         .child(t("Drag an enemy row by its grip to fix a pairing, or right-click it."))
         .into_any_element()
+}
+
+fn action_menu(lane: Role, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let up = match lane {
+        Role::Jungle => Some(Role::Top),
+        Role::Mid => Some(Role::Jungle),
+        Role::Adc => Some(Role::Mid),
+        Role::Support => Some(Role::Adc),
+        _ => None,
+    };
+    let down = match lane {
+        Role::Top => Some(Role::Jungle),
+        Role::Jungle => Some(Role::Mid),
+        Role::Mid => Some(Role::Adc),
+        Role::Adc => Some(Role::Support),
+        _ => None,
+    };
+    div()
+        .mt(px(8.))
+        .flex()
+        .justify_end()
+        .child(
+            div()
+                .w(px(240.))
+                .rounded(px(8.))
+                .bg(theme::secondary())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .p(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(menu_action(
+                    "live-menu-up",
+                    &format!("Move up to {}", up.map(lane_label).unwrap_or("—")),
+                    up.is_some(),
+                    cx.listener(move |this, _, _, cx| {
+                        if up.is_some() {
+                            this.state
+                                .update(cx, |state, cx| state.nudge_live_lane(lane, -1, cx));
+                        }
+                        this.live_menu_lane = None;
+                    }),
+                ))
+                .child(menu_action(
+                    "live-menu-down",
+                    &format!("Move down to {}", down.map(lane_label).unwrap_or("—")),
+                    down.is_some(),
+                    cx.listener(move |this, _, _, cx| {
+                        if down.is_some() {
+                            this.state
+                                .update(cx, |state, cx| state.nudge_live_lane(lane, 1, cx));
+                        }
+                        this.live_menu_lane = None;
+                    }),
+                ))
+                .child(menu_action(
+                    "live-menu-reset",
+                    "Reset inferred lanes",
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.reset_live_lanes(cx));
+                        this.live_menu_lane = None;
+                    }),
+                )),
+        )
+        .into_any_element()
+}
+
+fn menu_action(
+    id: &'static str,
+    label: &str,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    shadcn::button_sm_opts(id, label, None, ButtonVariant::Ghost, !enabled, on_click)
 }
 
 fn swap_chrome() -> AnyElement {
