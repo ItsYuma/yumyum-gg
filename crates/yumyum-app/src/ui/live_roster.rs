@@ -74,6 +74,7 @@ struct PageModel {
     notice: Option<String>,
 }
 
+#[derive(Clone)]
 struct Banner {
     title: String,
     message: String,

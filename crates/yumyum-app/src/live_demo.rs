@@ -832,7 +832,7 @@ fn loaded_roster() -> LiveRoster {
     enemy_board.slots[4].confidence = LaneConfidence::High;
     let enemy_baseline = enemy_board.clone();
     LiveRoster {
-        game_id: 16_24_001,
+        game_id: 1_624_001,
         region: Region::Euw1,
         queue: QueueType::RankedSolo,
         game_length_secs: 12 * 60 + 34,
