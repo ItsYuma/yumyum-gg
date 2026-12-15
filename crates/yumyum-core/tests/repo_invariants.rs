@@ -39,6 +39,7 @@ const HOTKEYS: &[(&str, &str)] = &[
     ("Ctrl+G", "\"Ctrl+G\""),
     ("Ctrl+K", "\"Ctrl+K\""),
     ("Ctrl+Shift+Y", "\"Ctrl+Shift+Y\""),
+    ("Ctrl+Shift+L", "\"Ctrl+Shift+L\""),
     ("Tab", "VK_TAB"),
 ];
 
@@ -258,10 +259,7 @@ fn agent_docs_stay_minimal_and_links_resolve() {
                     }
                     let target_path = dir.join(target.trim_start_matches("./"));
                     if !target_path.exists() {
-                        problems.push(format!(
-                            "{}: broken link {link}",
-                            display_path(root, &file)
-                        ));
+                        problems.push(format!("{}: broken link {link}", display_path(root, &file)));
                     }
                 }
             }
