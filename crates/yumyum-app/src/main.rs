@@ -4,6 +4,7 @@
 
 mod assets;
 mod icons;
+mod live_demo;
 mod matrix_io;
 mod shell;
 mod state;
@@ -39,6 +40,10 @@ fn main() {
 
 fn boot() -> anyhow::Result<()> {
     init_tracing();
+    if let Some(launch) = live_demo::parse_live_demo(&std::env::args().skip(1).collect::<Vec<_>>())
+    {
+        live_demo::install_live_demo(launch);
+    }
     update::remove_previous_install_leftovers();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -47,7 +52,12 @@ fn boot() -> anyhow::Result<()> {
         .build()?;
 
     let storage = Storage::open_default()?;
-    let config = storage.load_config()?;
+    let mut config = storage.load_config()?;
+    if let Some(launch) = live_demo::live_demo()
+        && let Some(theme_id) = launch.theme
+    {
+        config.theme = theme_id;
+    }
     theme::set_active_theme(config.theme);
     theme::set_profile_win_color(config.profile_win_color);
     theme::set_profile_loss_color(config.profile_loss_color);

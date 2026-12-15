@@ -163,6 +163,13 @@ pub struct MainWindowView {
     pub profile_lp_hover_idx: Option<usize>,
     pub omni_open: bool,
     pub omni_selected: usize,
+    pub live_drag_lane: Option<Role>,
+    pub live_drag_hover: Option<Role>,
+    pub live_drag_active: bool,
+    pub live_drag_origin: (f32, f32),
+    pub live_menu_lane: Option<Role>,
+    pub live_menu_swap: bool,
+    pub live_hotkey_capture: bool,
     active_image_cache_tab: AppTab,
     image_cache: Entity<gpui::RetainAllImageCache>,
     #[allow(dead_code)]
@@ -303,19 +310,13 @@ impl MainWindowView {
         });
         let draft_state = state.downgrade();
         let draft_search_input = cx.new(move |cx| {
-            TextInput::new(
-                "draft-search",
-                "Search champion…",
-                false,
-                String::new(),
-                cx,
-            )
-            .borderless()
-            .on_change(move |text, cx| {
-                draft_state
-                    .update(cx, |state, cx| state.set_draft_search(text, cx))
-                    .ok();
-            })
+            TextInput::new("draft-search", "Search champion…", false, String::new(), cx)
+                .borderless()
+                .on_change(move |text, cx| {
+                    draft_state
+                        .update(cx, |state, cx| state.set_draft_search(text, cx))
+                        .ok();
+                })
         });
         let initial_tab = state.read(cx).active_tab;
         let image_cache = gpui::RetainAllImageCache::new(cx);
@@ -338,6 +339,13 @@ impl MainWindowView {
             profile_lp_hover_idx: None,
             omni_open: false,
             omni_selected: 0,
+            live_drag_lane: None,
+            live_drag_hover: None,
+            live_drag_active: false,
+            live_drag_origin: (0.0, 0.0),
+            live_menu_lane: None,
+            live_menu_swap: false,
+            live_hotkey_capture: false,
             active_image_cache_tab: initial_tab,
             image_cache,
             input_sync: None,
@@ -525,6 +533,7 @@ impl Render for MainWindowView {
                 loading: state.profile_loading,
                 update_ready: update::phase_update_ready(&state.update_phase),
                 in_champ_select: state.gameflow_phase == GameflowPhase::ChampSelect,
+                in_live_game: state.gameflow_phase.is_in_game(),
                 post_game_ready: state.post_game_unseen(),
                 recent: state.recent_searches.clone(),
             }
@@ -632,6 +641,7 @@ struct TopSnapshot {
     loading: bool,
     update_ready: bool,
     in_champ_select: bool,
+    in_live_game: bool,
     post_game_ready: bool,
     recent: Vec<yumyum_core::RiotId>,
 }
@@ -817,11 +827,7 @@ fn preview_button(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> i
         } else {
             theme::muted_fg()
         })
-        .hover(|style| {
-            style
-                .bg(theme::accent())
-                .text_color(theme::foreground())
-        })
+        .hover(|style| style.bg(theme::accent()).text_color(theme::foreground()))
         .on_click(cx.listener(|this, _, _, cx| {
             this.state.update(cx, |state, cx| state.toggle_preview(cx));
         }))
@@ -1090,13 +1096,13 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         ))
         .child(nav_button(
             "nav-live",
-            "Live Game",
+            "Live",
             Glyph::Radio,
             AppTab::LiveGame,
             snapshot.tab,
             None,
             false,
-            false,
+            snapshot.in_live_game,
             cx,
         ))
         .child(nav_button(
@@ -1282,7 +1288,7 @@ fn body(
     match snapshot.tab {
         AppTab::Profile => profile_view(view, window, cx),
         AppTab::Draft => draft_view(view, window, cx),
-        AppTab::LiveGame => live_view(view, cx),
+        AppTab::LiveGame => live_view(view, window, cx),
         AppTab::PostGame => post_game_view(view, window, cx),
         AppTab::Builds => builds_view(view, cx),
         AppTab::Settings => settings_view(view, cx),
@@ -1385,8 +1391,7 @@ fn omni_search_overlay(
                     .items_center()
                     .justify_center();
                 if let Some(path) = icon {
-                    portrait =
-                        portrait.child(img(path).size_full().object_fit(ObjectFit::Cover));
+                    portrait = portrait.child(img(path).size_full().object_fit(ObjectFit::Cover));
                 } else {
                     portrait = portrait
                         .text_size(px(9.))

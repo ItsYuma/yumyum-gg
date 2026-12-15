@@ -23,7 +23,7 @@ use yumyum_win32::{
 use crate::state::{AppEvent, AppState, should_hibernate, should_restore_main};
 use crate::ui::{
     BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH, BuildOverlayView, GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH,
-    GoldDiffOverlayView, MainWindowView,
+    GoldDiffOverlayView, LIVE_OVERLAY_HEIGHT, LIVE_OVERLAY_WIDTH, LiveOverlayView, MainWindowView,
 };
 
 struct ShellKeepAlive(Entity<AppShell>);
@@ -48,36 +48,36 @@ pub(crate) fn launch(args: LaunchArgs) {
     gpui_platform::application()
         .with_assets(crate::assets::Assets)
         .run(move |cx| {
-        cx.set_window_appearance(Some(gpui::WindowAppearance::Dark));
-        let mono_family = if cx
-            .text_system()
-            .all_font_names()
-            .iter()
-            .any(|name| name == "Cascadia Mono")
-        {
-            "Cascadia Mono"
-        } else {
-            "Consolas"
-        };
-        crate::theme::set_mono_font(mono_family);
-        let LaunchArgs {
-            deps,
-            events,
-            runtime_events,
-            platform,
-        } = args;
-        let state = cx.new(|_| AppState::new(deps));
-        let shell = cx.new({
-            let state = state.clone();
-            move |cx| AppShell::new(state, platform, events, runtime_events, cx)
+            cx.set_window_appearance(Some(gpui::WindowAppearance::Dark));
+            let mono_family = if cx
+                .text_system()
+                .all_font_names()
+                .iter()
+                .any(|name| name == "Cascadia Mono")
+            {
+                "Cascadia Mono"
+            } else {
+                "Consolas"
+            };
+            crate::theme::set_mono_font(mono_family);
+            let LaunchArgs {
+                deps,
+                events,
+                runtime_events,
+                platform,
+            } = args;
+            let state = cx.new(|_| AppState::new(deps));
+            let shell = cx.new({
+                let state = state.clone();
+                move |cx| AppShell::new(state, platform, events, runtime_events, cx)
+            });
+            state.update(cx, |app, cx| {
+                app.check_for_updates(true, cx);
+                app.boot_draft_matrix(cx);
+            });
+            cx.set_global(ShellKeepAlive(shell.clone()));
+            let _kept = cx.global::<ShellKeepAlive>().0.entity_id();
         });
-        state.update(cx, |app, cx| {
-            app.check_for_updates(true, cx);
-            app.boot_draft_matrix(cx);
-        });
-        cx.set_global(ShellKeepAlive(shell.clone()));
-        let _kept = cx.global::<ShellKeepAlive>().0.entity_id();
-    });
 }
 
 struct AppShell {
@@ -92,6 +92,7 @@ struct AppShell {
     suppress_quit: Arc<AtomicBool>,
     gold_hwnd: Arc<AtomicIsize>,
     build_hwnd: Arc<AtomicIsize>,
+    live_hwnd: Arc<AtomicIsize>,
     gold_scale: Arc<AtomicU32>,
     build_scale: Arc<AtomicU32>,
     rect_key: Option<RectKey>,
@@ -143,6 +144,7 @@ impl AppShell {
             suppress_quit: Arc::new(AtomicBool::new(false)),
             gold_hwnd: Arc::new(AtomicIsize::new(0)),
             build_hwnd: Arc::new(AtomicIsize::new(0)),
+            live_hwnd: Arc::new(AtomicIsize::new(0)),
             gold_scale: Arc::new(AtomicU32::new(1f32.to_bits())),
             build_scale: Arc::new(AtomicU32::new(1f32.to_bits())),
             rect_key: None,
@@ -336,6 +338,17 @@ impl AppShell {
                 cx.new(|cx| BuildOverlayView::new(state, cx))
             },
         );
+        let state = self.state.clone();
+        let live_hwnd = Arc::clone(&self.live_hwnd);
+        let live_scale = Arc::new(AtomicU32::new(1f32.to_bits()));
+        self.open_overlay_window(
+            cx,
+            overlay_options(px(200.), px(120.), LIVE_OVERLAY_WIDTH, LIVE_OVERLAY_HEIGHT),
+            move |window, cx| {
+                capture_overlay_surface(window, &live_hwnd, &live_scale);
+                cx.new(|cx| LiveOverlayView::new(state, cx))
+            },
+        );
     }
 
     fn open_overlay_window<V>(
@@ -349,6 +362,7 @@ impl AppShell {
         let opened = cx.open_window(options, build);
         let gold_hwnd = Arc::clone(&self.gold_hwnd);
         let build_hwnd = Arc::clone(&self.build_hwnd);
+        let live_hwnd = Arc::clone(&self.live_hwnd);
         cx.spawn(async move |this, async_cx| {
             if let Err(err) = opened.await {
                 tracing::error!("overlay window failed to open: {err:#}");
@@ -362,6 +376,10 @@ impl AppShell {
             let b = build_hwnd.load(Ordering::Acquire);
             if b != 0 {
                 apply_click_through_overlay_styles(b);
+            }
+            let live = live_hwnd.load(Ordering::Acquire);
+            if live != 0 {
+                apply_click_through_overlay_styles(live);
             }
             this.update(async_cx, |shell, cx| shell.sync_overlays(cx))
                 .ok();
@@ -381,6 +399,7 @@ impl AppShell {
         };
         let gold_hwnd = self.gold_hwnd.load(Ordering::Acquire);
         let build_hwnd = self.build_hwnd.load(Ordering::Acquire);
+        let live_hwnd = self.live_hwnd.load(Ordering::Acquire);
         let key = rect_key(
             plan.anchor,
             gold_hwnd,
@@ -424,6 +443,21 @@ impl AppShell {
                             visible: plan.build_show,
                         });
                     }
+                    if live_hwnd != 0 {
+                        let scale = (rect.height as f32 / 1080.0).max(0.5);
+                        let width = (LIVE_OVERLAY_WIDTH * scale).round() as i32;
+                        let height = (LIVE_OVERLAY_HEIGHT * scale).round() as i32;
+                        let x = rect.left + (rect.width - width) / 2;
+                        let y = rect.top + (120.0 * scale).round() as i32;
+                        ops.push(Win32OverlayOp::SetRect {
+                            hwnd: live_hwnd,
+                            x,
+                            y,
+                            width,
+                            height,
+                            visible: plan.live_show,
+                        });
+                    }
                 }
                 None => {
                     if gold_hwnd != 0 {
@@ -435,6 +469,12 @@ impl AppShell {
                     if build_hwnd != 0 {
                         ops.push(Win32OverlayOp::SetVisible {
                             hwnd: build_hwnd,
+                            visible: false,
+                        });
+                    }
+                    if live_hwnd != 0 {
+                        ops.push(Win32OverlayOp::SetVisible {
+                            hwnd: live_hwnd,
                             visible: false,
                         });
                     }
@@ -456,6 +496,12 @@ impl AppShell {
                     visible: plan.build_show,
                 });
                 self.build_shown = plan.build_show;
+            }
+            if live_hwnd != 0 {
+                ops.push(Win32OverlayOp::SetVisible {
+                    hwnd: live_hwnd,
+                    visible: plan.live_show,
+                });
             }
         }
         if !ops.is_empty() {
@@ -542,8 +588,15 @@ fn rect_key(
 }
 
 fn main_window_options(cx: &App) -> WindowOptions {
+    let (width, height) = crate::live_demo::live_demo()
+        .and_then(|launch| launch.window)
+        .unwrap_or((1360.0, 860.0));
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
+        window_bounds: Some(WindowBounds::centered(
+            None,
+            size(px(width), px(height)),
+            cx,
+        )),
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("YumBao".into()),
             appears_transparent: true,

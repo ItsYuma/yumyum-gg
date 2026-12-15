@@ -26,7 +26,7 @@ use yumyum_core::{
     live_benchmark, live_win_input, live_win_probability, next_lane, patch_family, same_patch,
     sample_draft_state, sample_post_game_summary, skill_and_trinket_advice, strip_riot_tag,
 };
-use yumyum_providers::HybridProvider;
+use yumyum_providers::{HybridProvider, LiveFetchPlan, LiveFetchUpdate};
 use yumyum_riot::LcuClient;
 use yumyum_storage::Storage;
 
@@ -284,6 +284,11 @@ pub(crate) enum AppEvent {
         request: u64,
         result: std::result::Result<Option<LiveGameScouting>, String>,
     },
+    LiveFetch {
+        request: u64,
+        local_puuid: String,
+        update: LiveFetchUpdate,
+    },
     BuildsReady {
         request: u64,
         result: std::result::Result<Vec<ChampionBuild>, String>,
@@ -353,6 +358,7 @@ pub(crate) struct OverlayPlan {
     pub anchor: Option<LeagueWindowRect>,
     pub gold_show: bool,
     pub build_show: bool,
+    pub live_show: bool,
 }
 
 enum Change {
@@ -456,6 +462,7 @@ pub(crate) struct AppState {
     pub live_scouting: Option<LiveGameScouting>,
     pub scouting_loading: bool,
     pub scouting_error: Option<String>,
+    pub live: crate::live_demo::LiveSession,
     pub preview_overlay_mode: bool,
 
     pub available_builds: Vec<ChampionBuild>,
@@ -625,6 +632,7 @@ impl AppState {
             live_scouting: None,
             scouting_loading: false,
             scouting_error: None,
+            live: crate::live_demo::LiveSession::idle(),
             preview_overlay_mode: false,
             available_builds: Vec::new(),
             selected_build_idx: 0,
@@ -684,6 +692,14 @@ impl AppState {
         };
         state.load_cached_draft_matrix();
         state.refresh_overlay_flags();
+        if let Some(launch) = crate::live_demo::live_demo() {
+            state.live = crate::live_demo::LiveSession::from_demo(launch);
+            state.live.read_expanded = launch.expand_live_read;
+            state.active_tab = AppTab::LiveGame;
+            if launch.kind == crate::live_demo::LiveDemoKind::Overlay {
+                state.live.overlay_held = true;
+            }
+        }
         state
     }
 
@@ -696,6 +712,11 @@ impl AppState {
                 self.apply_match_detail(match_id, result)
             }
             AppEvent::ScoutingReady { request, result } => self.apply_scouting(request, result),
+            AppEvent::LiveFetch {
+                request,
+                local_puuid,
+                update,
+            } => self.apply_live_fetch(request, local_puuid, update),
             AppEvent::BuildsReady { request, result } => self.apply_builds(request, result),
             AppEvent::TierListMetaReady {
                 request,
@@ -776,6 +797,7 @@ impl AppState {
         OverlayPlan {
             gold_show: self.gold_overlay_visible && anchor.is_some(),
             build_show: self.build_overlay_visible && anchor.is_some(),
+            live_show: self.live_overlay_should_show() && anchor.is_some(),
             anchor,
         }
     }
@@ -1388,6 +1410,261 @@ impl AppState {
         };
         self.queue_scouting(riot_id);
         self.finish(Change::Desktop, cx);
+    }
+
+    pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
+        self.queue_live_roster();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn toggle_live_drawer(&mut self, role: Role, cx: &mut Context<Self>) {
+        self.live.open_lane = if self.live.open_lane == Some(role) {
+            None
+        } else {
+            Some(role)
+        };
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn swap_live_lanes(&mut self, left: Role, right: Role, cx: &mut Context<Self>) {
+        self.live.swap_enemy(left, right);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn nudge_live_lane(&mut self, role: Role, delta: i32, cx: &mut Context<Self>) {
+        self.live.nudge_enemy(role, delta);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn reset_live_lanes(&mut self, cx: &mut Context<Self>) {
+        self.live.reset_enemy();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn toggle_live_read(&mut self, cx: &mut Context<Self>) {
+        self.live.read_expanded = !self.live.read_expanded;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_live_overlay_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.live_overlay_enabled = enabled;
+        let _ = self.persist_config();
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_live_overlay_mode(
+        &mut self,
+        mode: yumyum_core::LiveOverlayMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.live_overlay_mode = mode;
+        let _ = self.persist_config();
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_live_hotkey(&mut self, chord: yumyum_core::HotkeyChord, cx: &mut Context<Self>) {
+        match chord.validate() {
+            Ok(chord) => {
+                self.config.live_overlay_hotkey = chord;
+                self.settings_status = Some(format!(
+                    "Live overlay hotkey set to {}.",
+                    self.config.live_overlay_hotkey.display()
+                ));
+                let _ = self.persist_config();
+            }
+            Err(_) => {
+                self.settings_status = Some(
+                    "That shortcut is reserved. Ctrl+G, Ctrl+K, Ctrl+Shift+Y, and Alt+X are unavailable."
+                        .into(),
+                );
+            }
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    fn sync_live_phase(&mut self, phase: GameflowPhase) {
+        if self.live.demo.is_some() {
+            return;
+        }
+        match phase {
+            GameflowPhase::ChampSelect => {
+                self.live.screen = yumyum_core::LiveScreen::ChampSelect;
+                self.live.roster = None;
+                self.live.fetching = false;
+                self.live.open_lane = None;
+            }
+            GameflowPhase::GameStart | GameflowPhase::InProgress | GameflowPhase::Reconnect => {
+                if !self.live.fetching && self.live.roster.is_none() {
+                    self.queue_live_roster();
+                }
+            }
+            GameflowPhase::EndOfGame
+            | GameflowPhase::PreEndOfGame
+            | GameflowPhase::WaitingForStats => {
+                self.live.screen = yumyum_core::LiveScreen::Ended;
+                if let Some(roster) = self.live.roster.as_mut() {
+                    roster.screen = yumyum_core::LiveScreen::Ended;
+                }
+            }
+            GameflowPhase::None
+            | GameflowPhase::Lobby
+            | GameflowPhase::Matchmaking
+            | GameflowPhase::ReadyCheck => {
+                self.live.screen = yumyum_core::LiveScreen::Empty;
+                self.live.roster = None;
+                self.live.fetching = false;
+                self.live.open_lane = None;
+            }
+        }
+    }
+
+    fn queue_live_roster(&mut self) {
+        if self.live.demo.is_some() {
+            return;
+        }
+        let Some(riot) = self.provider.riot_api() else {
+            self.live.screen = yumyum_core::LiveScreen::Error;
+            self.live.notice = Some(
+                "Add a Riot API key in Settings. Live scouting uses official Riot APIs only."
+                    .into(),
+            );
+            return;
+        };
+        let target = self
+            .local_summoner
+            .as_ref()
+            .map(|summoner| summoner.riot_id.clone())
+            .or_else(|| {
+                self.current_profile
+                    .as_ref()
+                    .map(|profile| profile.riot_id.clone())
+            });
+        let Some(riot_id) = target else {
+            self.live.screen = yumyum_core::LiveScreen::Error;
+            self.live.notice = Some("Connect to the League client or open a profile first.".into());
+            return;
+        };
+        self.live.local_puuid = self
+            .current_profile
+            .as_ref()
+            .and_then(|profile| profile.puuid.clone());
+        self.live.hints = self
+            .last_draft_snapshot
+            .as_ref()
+            .map(|draft| {
+                draft
+                    .allies
+                    .iter()
+                    .map(|seat| yumyum_core::AllyLaneHint {
+                        champion_id: if seat.champion_id > 0 {
+                            seat.champion_id
+                        } else {
+                            seat.pick_intent
+                        },
+                        cell_id: seat.cell_id,
+                        role: seat.role,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.live.meta = self.draft_meta.clone().or(self.tier_list_meta.clone());
+        self.live.request = self.live.request.wrapping_add(1);
+        let request = self.live.request;
+        self.live.fetching = true;
+        self.live.screen = yumyum_core::LiveScreen::Loading;
+        let hints = self.live.hints.clone();
+        let meta = self.live.meta.clone();
+        let catalog = Arc::clone(&self.champ_catalog);
+        let storage = self.storage.clone();
+        let tx = self.ui_tx.clone();
+        let known_puuid = self.live.local_puuid.clone();
+        self.rt.spawn(async move {
+            let puuid = if let Some(puuid) = known_puuid {
+                puuid
+            } else {
+                match riot.puuid_for(&riot_id).await {
+                    Ok(puuid) => puuid,
+                    Err(error) => {
+                        let _ = tx
+                            .send(AppEvent::LiveFetch {
+                                request,
+                                local_puuid: String::new(),
+                                update: LiveFetchUpdate::Failed {
+                                    message: error.to_string(),
+                                },
+                            })
+                            .await;
+                        return;
+                    }
+                }
+            };
+            let (send, mut recv) = tokio::sync::mpsc::channel(64);
+            let plan = LiveFetchPlan {
+                region: riot_id.region,
+                puuid: puuid.clone(),
+                catalog,
+                storage: Some(storage),
+                meta,
+                hints,
+            };
+            let fetch = yumyum_providers::run_live_fetch(riot, plan, send);
+            let forward = async {
+                while let Some(update) = recv.recv().await {
+                    if tx
+                        .send(AppEvent::LiveFetch {
+                            request,
+                            local_puuid: puuid.clone(),
+                            update,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(fetch, forward);
+        });
+    }
+
+    fn apply_live_fetch(
+        &mut self,
+        request: u64,
+        local_puuid: String,
+        update: LiveFetchUpdate,
+    ) -> Change {
+        if request != self.live.request {
+            return Change::Silent;
+        }
+        if !local_puuid.is_empty() {
+            self.live.local_puuid = Some(local_puuid);
+        }
+        self.live.apply_fetch(update);
+        Change::Desktop
+    }
+
+    fn live_overlay_should_show(&self) -> bool {
+        if self.live.demo == Some(crate::live_demo::LiveDemoKind::Overlay) {
+            return true;
+        }
+        if self.gameflow_phase == GameflowPhase::ChampSelect {
+            return false;
+        }
+        if !self.config.overlays_enabled
+            || !self.config.live_overlay_enabled
+            || self.config.live_overlay_mode == yumyum_core::LiveOverlayMode::Never
+        {
+            return false;
+        }
+        let session = self.gameflow_phase.is_in_game() || self.live.roster.is_some();
+        if !session {
+            return false;
+        }
+        match self.config.live_overlay_mode {
+            yumyum_core::LiveOverlayMode::Hold => self.live.overlay_held,
+            yumyum_core::LiveOverlayMode::Toggle => self.live.overlay_toggled,
+            yumyum_core::LiveOverlayMode::Never => false,
+        }
     }
 
     #[allow(dead_code)]
@@ -2774,11 +3051,7 @@ impl AppState {
                     self.queue_draft_meta(false);
                     self.queue_draft_roster();
                 }
-                if matches!(phase, GameflowPhase::GameStart | GameflowPhase::InProgress)
-                    && (previous == GameflowPhase::ChampSelect || self.active_tab == AppTab::Draft)
-                {
-                    self.active_tab = AppTab::LiveGame;
-                }
+                self.sync_live_phase(phase);
                 if self.config.post_game_auto_switch
                     && matches!(
                         phase,
@@ -2904,6 +3177,24 @@ impl AppState {
                     self.tab_held = false;
                     Change::Overlay
                 }
+            }
+            AppRuntimeEvent::HotkeyTriggered(AppHotkey::LiveOverlayDown) => {
+                match self.config.live_overlay_mode {
+                    yumyum_core::LiveOverlayMode::Hold => self.live.overlay_held = true,
+                    yumyum_core::LiveOverlayMode::Toggle => {
+                        self.live.overlay_toggled = !self.live.overlay_toggled;
+                    }
+                    yumyum_core::LiveOverlayMode::Never => {}
+                }
+                Change::Overlay
+            }
+            AppRuntimeEvent::HotkeyTriggered(AppHotkey::LiveOverlayUp) => {
+                self.live.overlay_held = false;
+                Change::Overlay
+            }
+            AppRuntimeEvent::HotkeyTriggered(AppHotkey::ToggleLiveOverlay) => {
+                self.live.overlay_toggled = !self.live.overlay_toggled;
+                Change::Overlay
             }
             AppRuntimeEvent::LeagueWindowChanged(rect) => {
                 if self.league_window_rect == rect {
@@ -4085,6 +4376,15 @@ impl AppState {
     }
 
     fn overlay_anchor(&self) -> Option<LeagueWindowRect> {
+        if self.live.demo == Some(crate::live_demo::LiveDemoKind::Overlay) {
+            return Some(LeagueWindowRect {
+                left: 80,
+                top: 40,
+                width: 1440,
+                height: 900,
+                is_foreground: true,
+            });
+        }
         if let Some(rect) = self.league_window_rect {
             return Some(rect);
         }

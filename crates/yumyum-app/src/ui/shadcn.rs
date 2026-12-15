@@ -508,7 +508,8 @@ pub fn badge(label: impl Into<SharedString>, variant: BadgeVariant) -> AnyElemen
 fn tier_icon(grade: TierGrade) -> Arc<Image> {
     static ICONS: OnceLock<[Arc<Image>; 6]> = OnceLock::new();
     let icons = ICONS.get_or_init(|| {
-        let svg = |bytes: &'static [u8]| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
+        let svg =
+            |bytes: &'static [u8]| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()));
         [
             svg(include_bytes!("../../../../assets/tiers/tier-s-plus.svg")),
             svg(include_bytes!("../../../../assets/tiers/tier-s.svg")),
@@ -526,7 +527,11 @@ pub fn tier_badge(grade: TierGrade, size: f32) -> AnyElement {
         .w(px(size))
         .h(px(size))
         .flex_shrink_0()
-        .child(img(tier_icon(grade)).size_full().object_fit(ObjectFit::Contain))
+        .child(
+            img(tier_icon(grade))
+                .size_full()
+                .object_fit(ObjectFit::Contain),
+        )
         .into_any_element()
 }
 
@@ -1098,5 +1103,181 @@ pub fn td_num(
         })
         .text_color(color)
         .child(text.into())
+        .into_any_element()
+}
+
+pub fn keycap(label: impl Into<SharedString>) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .h(px(18.))
+        .px(px(5.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme::border_subtle())
+        .bg(theme::secondary())
+        .flex()
+        .items_center()
+        .font_family(theme::mono())
+        .text_size(px(10.5))
+        .text_color(theme::secondary_fg())
+        .child(label.into())
+        .into_any_element()
+}
+
+fn hanko_colors(tone: TagTone) -> (Rgba, Rgba) {
+    if tone == TagTone::Danger {
+        let ink = theme::red_chaos();
+        return (theme::with_alpha(theme::red_chaos_hex(), 0.12), ink);
+    }
+    theme::tone(tone)
+}
+
+pub fn hanko_stamp(
+    kanji: &'static str,
+    label: impl Into<SharedString>,
+    tone: TagTone,
+    _mirrored: bool,
+) -> AnyElement {
+    let (fill, ink) = hanko_colors(tone);
+    let label = label.into();
+    div()
+        .flex_shrink_0()
+        .h(px(20.))
+        .pl(px(2.))
+        .pr(px(6.))
+        .rounded(px(4.))
+        .bg(fill)
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .overflow_hidden()
+        .child(hanko_seal(kanji, ink, 20.0))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink)
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .into_any_element()
+}
+
+pub fn hanko_stamp_sm(kanji: &'static str, tone: TagTone) -> AnyElement {
+    let (_, ink) = hanko_colors(tone);
+    hanko_seal(kanji, ink, 17.0)
+}
+
+fn hanko_seal(kanji: &'static str, ink: Rgba, size: f32) -> AnyElement {
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(ink)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(theme::cjk())
+        .text_size(px(if size < 18.0 { 10.0 } else { 11.5 }))
+        .text_color(ink)
+        .child(t(kanji))
+        .into_any_element()
+}
+
+pub fn hanko_mark(kanji: &'static str) -> AnyElement {
+    div()
+        .w(px(64.))
+        .h(px(64.))
+        .rounded(px(8.))
+        .border_1()
+        .border_dashed()
+        .border_color(theme::subtle_fg())
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(theme::cjk())
+        .text_size(px(28.))
+        .text_color(theme::muted_fg())
+        .child(t(kanji))
+        .into_any_element()
+}
+
+pub fn mastery_chip(level: u32) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .h(px(15.))
+        .px(px(4.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .font_family(theme::mono())
+        .text_size(px(10.))
+        .text_color(theme::subtle_fg())
+        .child(t(format!("M{level}")))
+        .into_any_element()
+}
+
+pub fn last_10_ticks(results: &[bool]) -> AnyElement {
+    let mut row = div().flex().items_end().gap(px(2.)).h(px(12.));
+    for (index, win) in results.iter().take(10).enumerate() {
+        let height = if *win { 12.0 } else { 7.0 };
+        let color = if *win {
+            theme::with_alpha(theme::palette().positive, 0.90)
+        } else {
+            theme::with_alpha(theme::red_chaos_hex(), 0.75)
+        };
+        row = row.child(
+            div()
+                .id(("last10", index))
+                .w(px(5.))
+                .h(px(height))
+                .flex_shrink_0()
+                .rounded(px(1.))
+                .bg(color),
+        );
+    }
+    row.into_any_element()
+}
+
+pub fn alert_warning(
+    title: impl Into<SharedString>,
+    message: impl Into<SharedString>,
+    action: Option<AnyElement>,
+) -> AnyElement {
+    div()
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(theme::with_alpha(theme::palette().warning, 0.12))
+        .border_1()
+        .border_color(theme::with_alpha(theme::palette().warning, 0.28))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::amber_warn())
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::secondary_fg())
+                        .child(message.into()),
+                ),
+        )
+        .when_some(action, |row, action| row.child(action))
         .into_any_element()
 }

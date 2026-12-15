@@ -299,11 +299,7 @@ fn render_scoreboard_gold(
                     .text_size(px(10.0 * s))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(alpha_hex(0xE8EEF9, 0.72))
-                    .child(t(if preview {
-                        "YumBao preview"
-                    } else {
-                        "YumBao"
-                    })),
+                    .child(t(if preview { "YumBao preview" } else { "YumBao" })),
             ),
     );
 
@@ -695,5 +691,128 @@ fn highlight_label(highlight: BuildRowHighlight) -> &'static str {
         BuildRowHighlight::CoreAndFourth => "Core + 4th",
         BuildRowHighlight::FourthAndFifth => "4th + 5th",
         BuildRowHighlight::FifthAndSixth => "5th + 6th",
+    }
+}
+
+pub const LIVE_OVERLAY_WIDTH: f32 = 760.0;
+pub const LIVE_OVERLAY_HEIGHT: f32 = 318.0;
+
+pub struct LiveOverlayView {
+    state: Entity<AppState>,
+    #[allow(dead_code)]
+    subscription: Subscription,
+}
+
+impl LiveOverlayView {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+        Self {
+            state,
+            subscription,
+        }
+    }
+}
+
+impl Render for LiveOverlayView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (hotkey, rows) = {
+            let state = self.state.read(cx);
+            let hotkey = state.config.live_overlay_hotkey.display();
+            let rows = state.live.roster.as_ref().map(|roster| {
+                roster
+                    .rows()
+                    .into_iter()
+                    .filter_map(|row| {
+                        let ally = roster.allies.get(row.ally_index)?;
+                        let enemy = roster.enemies.get(row.enemy_index)?;
+                        Some((
+                            yumyum_core::lane_label(row.role).to_string(),
+                            ally.riot_id.game_name.clone(),
+                            ally.champion_name.clone(),
+                            enemy.champion_name.clone(),
+                            enemy.is_hidden,
+                            row.fixed,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            (hotkey, rows.unwrap_or_default())
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(LIVE_OVERLAY_WIDTH))
+                    .h(px(LIVE_OVERLAY_HEIGHT))
+                    .rounded(px(12.))
+                    .bg(theme::live_overlay_card())
+                    .border_1()
+                    .border_color(theme::live_overlay_border())
+                    .flex()
+                    .flex_col()
+                    .text_color(theme::live_overlay_fg())
+                    .child(
+                        div()
+                            .h(px(38.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(t("Live")),
+                            )
+                            .child(crate::ui::shadcn::keycap(hotkey)),
+                    )
+                    .children(rows.into_iter().map(|row| {
+                        div()
+                            .h(px(50.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(theme::live_overlay_border())
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .child(t(format!("{}  {}", row.1, row.2))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(t(row.0)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .child(t(if row.4 {
+                                        format!("{}  Hidden", row.3)
+                                    } else {
+                                        row.3
+                                    })),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .h(px(28.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.))
+                            .text_color(theme::live_overlay_muted())
+                            .child(t(
+                                "推定  Enemy lanes inferred · dots = confidence · fix pairings in the Live tab",
+                            ))
+                            .child(t("Click-through")),
+                    ),
+            )
     }
 }

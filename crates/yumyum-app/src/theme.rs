@@ -685,6 +685,70 @@ pub fn overlay_fill(opacity: f32) -> Rgba {
     with_alpha(palette().card, opacity)
 }
 
+/// AD share of a live damage-split bar. Dark themes use the spec orange at 85%.
+pub fn damage_ad() -> Rgba {
+    if light_surface(active_theme()) {
+        rgb(0xC2410C)
+    } else {
+        with_alpha(0xFB923C, 0.85)
+    }
+}
+
+/// AP share of a live damage-split bar. Dark themes use the spec violet at 55%.
+pub fn damage_ap() -> Rgba {
+    if light_surface(active_theme()) {
+        rgb(0x6D28D9)
+    } else {
+        with_alpha(0xA78BFA, 0.55)
+    }
+}
+
+pub fn row_hover_bg() -> Rgba {
+    if light_surface(active_theme()) {
+        with_alpha(0x18181B, 0.04)
+    } else {
+        with_alpha(0xFFFFFF, 0.025)
+    }
+}
+
+pub fn drawer_active_row_bg() -> Rgba {
+    if light_surface(active_theme()) {
+        with_alpha(0x18181B, 0.035)
+    } else {
+        with_alpha(0xFFFFFF, 0.018)
+    }
+}
+
+pub fn drop_target_bg() -> Rgba {
+    with_alpha(palette().primary, 0.10)
+}
+
+/// Live overlay stays on the Graphite card so it stays readable over the game.
+pub fn live_overlay_card() -> Rgba {
+    with_alpha(0x15181F, 0.86)
+}
+
+pub fn live_overlay_border() -> Rgba {
+    with_alpha(0xFFFFFF, 0.08)
+}
+
+pub fn live_overlay_fg() -> Rgba {
+    rgb(0xF2F4F8)
+}
+
+pub fn live_overlay_muted() -> Rgba {
+    rgb(0x9AA1B0)
+}
+
+pub fn live_overlay_subtle() -> Rgba {
+    rgb(0x6B7282)
+}
+
+/// Windows CJK face for hanko kanji. GPUI falls back when the face is missing.
+pub fn cjk() -> &'static str {
+    "Yu Gothic UI"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

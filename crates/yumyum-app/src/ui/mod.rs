@@ -8,6 +8,7 @@ mod charts;
 mod draft_view;
 mod format;
 pub mod glyph;
+mod live_roster;
 mod live_view;
 mod main_window;
 mod names;
@@ -23,7 +24,7 @@ mod text_input;
 pub use main_window::MainWindowView;
 pub use overlays::{
     BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH, BuildOverlayView, GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH,
-    GoldDiffOverlayView,
+    GoldDiffOverlayView, LIVE_OVERLAY_HEIGHT, LIVE_OVERLAY_WIDTH, LiveOverlayView,
 };
 
 pub(crate) fn t(text: impl Into<SharedString>) -> SharedString {

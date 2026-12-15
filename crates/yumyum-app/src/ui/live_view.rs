@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use gpui::{AnyElement, Context, CursorStyle, FontWeight, Rgba, div, prelude::*, px};
 use yumyum_core::{
     DraftEdge, GoldDiffSnapshot, LiveBenchmark, LiveGameScouting, LivePlayer, LiveScoutingPlayer,
@@ -15,7 +17,11 @@ use crate::ui::main_window::MainWindowView;
 use crate::ui::shadcn::{self, ButtonVariant};
 use crate::ui::t;
 
-pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
+pub fn live_view(
+    view: &mut MainWindowView,
+    window: &gpui::Window,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
     let model = {
         let state = view.state.read(cx);
         LiveModel {
@@ -34,9 +40,11 @@ pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> Any
                 .unwrap_or_default(),
             scouting: state.live_scouting.clone(),
             preview: state.preview_overlay_mode,
+            read_open: state.live.read_expanded,
         }
     };
 
+    let show_telemetry = model.in_game || model.win.is_some() || model.gold.is_some();
     div()
         .id("live-scroll")
         .overflow_y_scroll()
@@ -44,27 +52,110 @@ pub fn live_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> Any
         .flex_col()
         .size_full()
         .gap(px(12.))
-        .child(header(&model, cx))
-        .when(
-            model.in_game || model.win.is_some() || model.benchmark.is_some(),
-            |column| column.child(intel_card(&model)),
+        .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+            let Some(lane) = this.live_drag_lane else {
+                return;
+            };
+            let dx = f32::from(event.position.x) - this.live_drag_origin.0;
+            let dy = f32::from(event.position.y) - this.live_drag_origin.1;
+            if dx * dx + dy * dy >= 16.0 {
+                this.live_drag_active = true;
+            }
+            let _ = lane;
+            cx.notify();
+        }))
+        .on_mouse_up(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if this.live_drag_active
+                    && let (Some(source), Some(target)) =
+                        (this.live_drag_lane, this.live_drag_hover)
+                    && source != target
+                {
+                    this.state.update(cx, |state, cx| {
+                        state.swap_live_lanes(source, target, cx);
+                    });
+                }
+                this.live_drag_lane = None;
+                this.live_drag_hover = None;
+                this.live_drag_active = false;
+                cx.notify();
+            }),
         )
-        .child(match model.gold.clone() {
-            Some(snapshot) => gold_panel(snapshot, &model.players, cx),
-            None => shadcn::card()
-                .p(px(16.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(section_title("Team gold"))
-                .child(shadcn::empty_state(
-                    "No live match",
-                    "Start a game, or turn on Overlays preview to inspect the HUD with sample data.",
-                    None,
-                ))
-                .into_any_element(),
+        .child(crate::ui::live_roster::page(view, window, cx))
+        .when(show_telemetry, |column| {
+            column
+                .child(live_read(&model, cx))
+                .child(match model.gold.clone() {
+                    Some(snapshot) => gold_panel(snapshot, &model.players, cx),
+                    None => shadcn::card()
+                        .p(px(16.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(section_title("Team gold"))
+                        .child(shadcn::empty_state(
+                            "No live match",
+                            "Team gold appears once the live client reports a scoreboard.",
+                            None,
+                        ))
+                        .into_any_element(),
+                })
         })
-        .child(scouting_panel(&model, cx))
+        .into_any_element()
+}
+
+fn live_read(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let summary = model
+        .win
+        .as_ref()
+        .map(|prob| prob.summary.clone())
+        .unwrap_or_else(|| "Statistical estimate".into());
+    shadcn::card()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("live-read-toggle")
+                .px(px(16.))
+                .h(px(40.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.toggle_live_read(cx));
+                    }),
+                )
+                .child(section_title("Live read"))
+                .child(shadcn::tag_pill("Statistical estimate", TagTone::Neutral))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(theme::muted_fg())
+                        .child(t(summary)),
+                ),
+        )
+        .when(model.read_open && model.win.is_some(), |card| {
+            card.child(
+                shadcn::card_content().when_some(model.win.as_ref(), |content, prob| {
+                    content.child(win_block(prob))
+                }),
+            )
+        })
+        .when(model.read_open, |card| {
+            card.when_some(model.benchmark.clone(), |card, bench| {
+                card.child(shadcn::card_content().child(benchmark_block(&bench)))
+            })
+        })
         .into_any_element()
 }
 
@@ -80,6 +171,7 @@ struct LiveModel {
     players: Vec<LivePlayer>,
     scouting: Option<LiveGameScouting>,
     preview: bool,
+    read_open: bool,
 }
 
 fn section_title(text: &'static str) -> AnyElement {

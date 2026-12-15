@@ -1,5 +1,7 @@
 use gpui::{AnyElement, Context, CursorStyle, Entity, FontWeight, div, prelude::*, px, rgb};
-use yumyum_core::{DataSourceMode, OverlayDisplayMode, ProfileLossColor, ProfileWinColor, ThemeId};
+use yumyum_core::{
+    DataSourceMode, LiveOverlayMode, OverlayDisplayMode, ProfileLossColor, ProfileWinColor, ThemeId,
+};
 
 use crate::state::AppState;
 use crate::theme::{self, TagTone, ThemePalette};
@@ -41,6 +43,9 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             live_win: state.config.show_live_win_prob_overlay,
             live_benchmark: state.config.show_live_benchmark_overlay,
             skill_trinket: state.config.show_skill_trinket_overlay,
+            live_overlay: state.config.live_overlay_enabled,
+            live_overlay_mode: state.config.live_overlay_mode,
+            live_hotkey: state.config.live_overlay_hotkey.display(),
             auto_runes: state.config.auto_import_runes,
             auto_items: state.config.auto_import_items,
             auto_spells: state.config.auto_import_spells,
@@ -126,6 +131,9 @@ struct SettingsModel {
     live_win: bool,
     live_benchmark: bool,
     skill_trinket: bool,
+    live_overlay: bool,
+    live_overlay_mode: LiveOverlayMode,
+    live_hotkey: String,
     auto_runes: bool,
     auto_items: bool,
     auto_spells: bool,
@@ -271,8 +279,7 @@ fn updates_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> A
                                 "Update and restart",
                                 ButtonVariant::Primary,
                                 cx.listener(|this, _, _, cx| {
-                                    this.state
-                                        .update(cx, |state, cx| state.install_update(cx));
+                                    this.state.update(cx, |state, cx| state.install_update(cx));
                                 }),
                             ))
                         })
@@ -299,14 +306,13 @@ fn theme_section(active: ThemeId, cx: &mut Context<MainWindowView>) -> AnyElemen
     shadcn::section(
         "Color Theme",
         "Choose the colors used in the window and overlays.",
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .gap(px(12.))
-            .children(ThemeId::ALL.iter().copied().enumerate().map(|(i, id)| {
-                theme_preview_card(i, id, id == active, cx)
-            })),
+        div().w_full().flex().flex_wrap().gap(px(12.)).children(
+            ThemeId::ALL
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, id)| theme_preview_card(i, id, id == active, cx)),
+        ),
     )
 }
 
@@ -425,20 +431,26 @@ fn mini_window_preview(p: ThemePalette) -> AnyElement {
                                 .child(t("YumBao")),
                         ),
                 )
-                .child(
-                    div()
-                        .w(px(38.))
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(rgb(p.muted)),
-                )
+                .child(div().w(px(38.)).h(px(6.)).rounded(px(3.)).bg(rgb(p.muted)))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(3.))
-                        .child(div().w(px(5.)).h(px(5.)).rounded(px(999.)).bg(rgb(p.accent)))
-                        .child(div().w(px(5.)).h(px(5.)).rounded(px(999.)).bg(rgb(p.accent))),
+                        .child(
+                            div()
+                                .w(px(5.))
+                                .h(px(5.))
+                                .rounded(px(999.))
+                                .bg(rgb(p.accent)),
+                        )
+                        .child(
+                            div()
+                                .w(px(5.))
+                                .h(px(5.))
+                                .rounded(px(999.))
+                                .bg(rgb(p.accent)),
+                        ),
                 ),
         )
         // Mini body
@@ -469,24 +481,14 @@ fn mini_window_preview(p: ThemePalette) -> AnyElement {
                                 .flex()
                                 .items_center()
                                 .gap(px(3.))
-                                .child(
-                                    div()
-                                        .w(px(3.5))
-                                        .h(px(3.5))
-                                        .rounded(px(999.))
-                                        .bg(if i == 0 {
-                                            rgb(p.primary)
-                                        } else {
-                                            rgb(p.muted_foreground)
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(14.))
-                                        .h(px(2.5))
-                                        .rounded(px(2.))
-                                        .bg(rail_bar),
-                                )
+                                .child(div().w(px(3.5)).h(px(3.5)).rounded(px(999.)).bg(
+                                    if i == 0 {
+                                        rgb(p.primary)
+                                    } else {
+                                        rgb(p.muted_foreground)
+                                    },
+                                ))
+                                .child(div().w(px(14.)).h(px(2.5)).rounded(px(2.)).bg(rail_bar))
                         })),
                 )
                 // Mini content
@@ -984,8 +986,8 @@ fn performance_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) 
 }
 
 fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
-    let opacity_seg = shadcn::segmented(false)
-        .children([
+    let opacity_seg = shadcn::segmented(false).children(
+        [
             ("op-75", 0.75_f32, "75%"),
             ("op-85", 0.85_f32, "85%"),
             ("op-92", 0.92_f32, "92%"),
@@ -1002,11 +1004,12 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
                         .update(cx, |state, cx| state.set_opacity(val, cx));
                 }),
             )
-        }));
+        }),
+    );
 
     shadcn::section(
         "Overlays",
-        "Gold diff is Ctrl+G. Build advisor is Ctrl+K. Hold Tab samples the scoreboard key without eating it. Ctrl+Shift+Y brings the desktop window back.",
+        "Gold diff is Ctrl+G. Build advisor is Ctrl+K. Live roster is Ctrl+Shift+L (hold). Hold Tab samples the scoreboard key without eating it. Ctrl+Shift+Y brings the desktop window back.",
         div()
             .flex()
             .flex_col()
@@ -1068,6 +1071,46 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
                             move |this, _, _, cx| {
                                 this.state.update(cx, |state, cx| {
                                     state.set_build_overlay_enabled(!enabled, cx)
+                                });
+                            }
+                        }),
+                    )),
+                false,
+            ))
+            .child(shadcn::setting_row(
+                "Live roster overlay",
+                Some(t(
+                    "Hold shows the roster while the shortcut is held. Toggle keeps it up. Alt+X is rejected.",
+                )),
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(shadcn::keycap(model.live_hotkey.clone()))
+                    .child(shadcn::button_sm_opts(
+                        "live-hotkey-reset",
+                        "Reset Ctrl+Shift+L",
+                        None,
+                        ButtonVariant::Secondary,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.set_live_hotkey(yumyum_core::HotkeyChord::default(), cx);
+                            });
+                        }),
+                    ))
+                    .child(live_mode_button("live-mode-hold", "Hold", model.live_overlay_mode == LiveOverlayMode::Hold, LiveOverlayMode::Hold, cx))
+                    .child(live_mode_button("live-mode-toggle", "Toggle", model.live_overlay_mode == LiveOverlayMode::Toggle, LiveOverlayMode::Toggle, cx))
+                    .child(live_mode_button("live-mode-never", "Never", model.live_overlay_mode == LiveOverlayMode::Never, LiveOverlayMode::Never, cx))
+                    .child(shadcn::switch(
+                        "live-overlay-enabled",
+                        model.live_overlay,
+                        cx.listener({
+                            let enabled = model.live_overlay;
+                            move |this, _, _, cx| {
+                                this.state.update(cx, |state, cx| {
+                                    state.set_live_overlay_enabled(!enabled, cx);
                                 });
                             }
                         }),
@@ -1244,6 +1287,30 @@ fn overlay_status_chip(on_screen: bool) -> AnyElement {
         )
         .child(t(if on_screen { "On screen" } else { "Hidden" }))
         .into_any_element()
+}
+
+fn live_mode_button(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    mode: LiveOverlayMode,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    shadcn::button_sm_opts(
+        id,
+        label,
+        None,
+        if selected {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        },
+        false,
+        cx.listener(move |this, _, _, cx| {
+            this.state
+                .update(cx, |state, cx| state.set_live_overlay_mode(mode, cx));
+        }),
+    )
 }
 
 fn overlay_mode_seg(
@@ -1485,9 +1552,8 @@ fn draft_assistant_section(
                                 "Import .json.gz",
                                 ButtonVariant::Secondary,
                                 cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |state, cx| {
-                                        state.import_draft_matrix_file(cx)
-                                    });
+                                    this.state
+                                        .update(cx, |state, cx| state.import_draft_matrix_file(cx));
                                 }),
                             ))
                             .child(shadcn::button_sm_opts(
