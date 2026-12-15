@@ -466,48 +466,29 @@ pub fn derive_local_player_tags(
     if streak >= 3 {
         if first_win {
             tags.push(PlayerTag {
-                label: format!("Hot Streak ({streak}W)"),
-                tooltip: format!("Won the last {streak} games in a row"),
+                label: format!("{streak}W streak"),
+                tooltip: format!("Won the last {streak} ranked games"),
                 sentiment: TagSentiment::Positive,
             });
         } else {
             tags.push(PlayerTag {
-                label: format!("Cold Streak ({streak}L)"),
-                tooltip: format!("Lost the last {streak} games in a row"),
+                label: format!("{streak}L streak"),
+                tooltip: format!("Lost the last {streak} ranked games"),
                 sentiment: TagSentiment::Warning,
             });
         }
     }
 
-    // OTP detection (>60% of recent games on one champion with >=5 games)
     if let Some(top) = pool.first() {
         let total_pool: u32 = pool.iter().map(|c| c.games).sum();
-        if top.games >= 5 && total_pool > 0 && (top.games as f32 / total_pool as f32) >= 0.60 {
+        if top.games >= 8 && total_pool > 0 && (top.games as f32 / total_pool as f32) >= 0.60 {
+            let pct = (100.0 * top.games as f32 / total_pool as f32).round() as u32;
             tags.push(PlayerTag {
-                label: format!("{} OTP", top.champion_name),
+                label: format!("One-trick {pct}%"),
                 tooltip: format!(
-                    "{} games ({:.0}% WR) on {}",
-                    top.games,
-                    top.win_rate(),
-                    top.champion_name
+                    "{} of {} recent games on {}",
+                    top.games, total_pool, top.champion_name
                 ),
-                sentiment: TagSentiment::Positive,
-            });
-        }
-    }
-
-    // Average CS/min
-    let sr_matches: Vec<&&MatchSummary> = non_remake
-        .iter()
-        .filter(|m| !m.queue.is_aram() && m.role != Role::Support)
-        .collect();
-    if sr_matches.len() >= 3 {
-        let avg_cs =
-            sr_matches.iter().map(|m| m.cs_per_min()).sum::<f32>() / sr_matches.len() as f32;
-        if avg_cs >= 7.5 {
-            tags.push(PlayerTag {
-                label: "High CS".into(),
-                tooltip: format!("Averages {avg_cs:.1} CS/min in recent games"),
                 sentiment: TagSentiment::Positive,
             });
         }

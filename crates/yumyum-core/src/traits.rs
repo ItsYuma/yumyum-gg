@@ -133,6 +133,12 @@ pub enum AppHotkey {
     ToggleMainWindow,
     HoldTabDown,
     HoldTabUp,
+    /// Live roster overlay key went down. Hold mode shows the overlay until up.
+    LiveOverlayDown,
+    /// Live roster overlay chord was released.
+    LiveOverlayUp,
+    /// Toggle-mode press. The app flips visibility and ignores the matching up event.
+    ToggleLiveOverlay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
