@@ -77,6 +77,20 @@ pub fn json_f64(v: Option<&Value>) -> f64 {
     }
 }
 
+pub fn json_u64(v: Option<&Value>) -> u64 {
+    let Some(v) = v else {
+        return 0;
+    };
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_i64().map(|value| value.max(0) as u64))
+            .unwrap_or(0),
+        Value::String(s) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 pub fn json_str(v: Option<&Value>) -> &str {
     v.and_then(Value::as_str).unwrap_or("")
 }

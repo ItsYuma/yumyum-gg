@@ -1,10 +1,11 @@
 //! Official Riot Games API provider (`account-v1`, `summoner-v4`, `league-v4`, `match-v5`, `spectator-v5`, TFT).
 
+use crate::live_scheduler::LiveDataSource;
 use crate::util::{
-    build_http_client, json_f64, json_i64, json_str, json_u32, normalize_duration_secs,
+    build_http_client, json_f64, json_i64, json_str, json_u32, json_u64, normalize_duration_secs,
     normalize_epoch_ms, now_epoch_secs,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -12,8 +13,38 @@ use std::sync::{Arc, RwLock};
 use yumyum_core::{
     ChampionCatalog, ChampionPoolEntry, GameId, LiveGameScouting, LiveScoutingPlayer, MatchDetail,
     MatchParticipant, MatchPlayerDetail, MatchSummary, PlayerProfile, ProfileProvider, QueueType,
-    RankedEntry, Region, RiotId, Role, TeamObjectives, derive_local_player_tags,
+    RankedEntry, Region, RiotId, Role, SpectatorGame, SpectatorParticipant, TeamObjectives,
+    TeamSide, derive_local_player_tags,
 };
+use yumyum_storage::Storage;
+
+/// A Riot HTTP failure that keeps the rate-limit delay separate from other errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RiotApiError {
+    RateLimited { retry_after_secs: u64 },
+    NotFound,
+    Unauthorized,
+    Other(String),
+}
+
+impl std::fmt::Display for RiotApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited { retry_after_secs } => write!(
+                formatter,
+                "Riot API rate limit reached (429), retry after {retry_after_secs}s"
+            ),
+            Self::NotFound => write!(formatter, "Riot API returned 404"),
+            Self::Unauthorized => write!(
+                formatter,
+                "Riot API key was rejected. Generate a new key in the Riot Developer Portal."
+            ),
+            Self::Other(message) => write!(formatter, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for RiotApiError {}
 
 const RECENT_MATCH_COUNT: usize = 15;
 const MATCH_FETCH_CONCURRENCY: usize = 4;
@@ -24,6 +55,7 @@ pub struct RiotApiProvider {
     api_key: String,
     client: reqwest::Client,
     champions: Arc<RwLock<ChampionCatalog>>,
+    storage: Option<Storage>,
 }
 
 impl RiotApiProvider {
@@ -40,7 +72,31 @@ impl RiotApiProvider {
             api_key: api_key.into(),
             client,
             champions,
+            storage: None,
         }
+    }
+
+    /// Resolves a Riot ID to a puuid through account-v1. Live scouting uses this
+    /// before Spectator-V5 and never falls back to a third-party API.
+    pub async fn puuid_for(&self, riot_id: &RiotId) -> Result<String, RiotApiError> {
+        let url = Self::account_url(riot_id.region, &riot_id.game_name, &riot_id.tag_line);
+        let Some(body) = self.riot_exchange(&url).await? else {
+            return Err(RiotApiError::NotFound);
+        };
+        let puuid = json_str(body.get("puuid")).trim();
+        if puuid.is_empty() {
+            return Err(RiotApiError::Other(format!(
+                "Riot account-v1 did not return a puuid for {}.",
+                riot_id.display()
+            )));
+        }
+        Ok(puuid.to_string())
+    }
+
+    /// Shares Match-V5 payloads with Profile and the Live tab.
+    pub fn with_storage(mut self, storage: Storage) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     fn platform_base(region: Region) -> String {
@@ -61,32 +117,41 @@ impl RiotApiProvider {
     }
 
     async fn riot_get(&self, url: &str) -> Result<Option<Value>> {
+        self.riot_exchange(url)
+            .await
+            .map_err(|error| anyhow!(error.to_string()))
+    }
+
+    pub(crate) async fn riot_exchange(&self, url: &str) -> Result<Option<Value>, RiotApiError> {
         let response = self
             .client
             .get(url)
             .header("X-Riot-Token", &self.api_key)
             .send()
             .await
-            .with_context(|| format!("Riot API request failed for {url}"))?;
+            .map_err(|error| {
+                RiotApiError::Other(format!("Riot API request failed for {url}: {error}"))
+            })?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            anyhow::bail!("Riot API rate limit reached (429) for {url}");
+            return Err(RiotApiError::RateLimited {
+                retry_after_secs: retry_after_secs(response.headers()),
+            });
         }
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            anyhow::bail!(
-                "Riot API key was rejected ({status}). Generate a new key in the Riot Developer Portal."
-            );
+            return Err(RiotApiError::Unauthorized);
         }
         if !status.is_success() {
-            anyhow::bail!("Riot API returned {status} for {url}");
+            return Err(RiotApiError::Other(format!(
+                "Riot API returned {status} for {url}"
+            )));
         }
-        let body = response
-            .json()
-            .await
-            .with_context(|| format!("Riot API returned invalid JSON for {url}"))?;
+        let body = response.json().await.map_err(|error| {
+            RiotApiError::Other(format!("Riot API returned invalid JSON for {url}: {error}"))
+        })?;
         Ok(Some(body))
     }
 
@@ -96,10 +161,10 @@ impl RiotApiProvider {
             .ok_or_else(|| anyhow!("Riot API returned 404 for {url}"))
     }
 
-    async fn fetch_match_bodies(&self, urls: &[String]) -> Vec<Value> {
+    async fn fetch_match_bodies(&self, region: Region, urls: &[String]) -> Vec<Value> {
         let mut bodies = Vec::with_capacity(urls.len());
         for chunk in urls.chunks(MATCH_FETCH_CONCURRENCY) {
-            let batch = self.fetch_match_chunk(chunk).await;
+            let batch = self.fetch_match_chunk(region, chunk).await;
             for (url, result) in chunk.iter().zip(batch) {
                 match result {
                     Ok(Some(body)) => bodies.push(body),
@@ -111,33 +176,62 @@ impl RiotApiProvider {
         bodies
     }
 
-    async fn fetch_match_chunk(&self, urls: &[String]) -> Vec<Result<Option<Value>>> {
+    async fn fetch_match_chunk(
+        &self,
+        region: Region,
+        urls: &[String],
+    ) -> Vec<Result<Option<Value>>> {
         match urls.len() {
             0 => Vec::new(),
-            1 => vec![self.riot_get(&urls[0]).await],
+            1 => vec![self.fetch_one_match(region, &urls[0]).await],
             2 => {
-                let (first, second) =
-                    tokio::join!(self.riot_get(&urls[0]), self.riot_get(&urls[1]));
+                let (first, second) = tokio::join!(
+                    self.fetch_one_match(region, &urls[0]),
+                    self.fetch_one_match(region, &urls[1])
+                );
                 vec![first, second]
             }
             3 => {
                 let (first, second, third) = tokio::join!(
-                    self.riot_get(&urls[0]),
-                    self.riot_get(&urls[1]),
-                    self.riot_get(&urls[2])
+                    self.fetch_one_match(region, &urls[0]),
+                    self.fetch_one_match(region, &urls[1]),
+                    self.fetch_one_match(region, &urls[2])
                 );
                 vec![first, second, third]
             }
             _ => {
                 let (first, second, third, fourth) = tokio::join!(
-                    self.riot_get(&urls[0]),
-                    self.riot_get(&urls[1]),
-                    self.riot_get(&urls[2]),
-                    self.riot_get(&urls[3])
+                    self.fetch_one_match(region, &urls[0]),
+                    self.fetch_one_match(region, &urls[1]),
+                    self.fetch_one_match(region, &urls[2]),
+                    self.fetch_one_match(region, &urls[3])
                 );
                 vec![first, second, third, fourth]
             }
         }
+    }
+
+    async fn fetch_one_match(&self, region: Region, url: &str) -> Result<Option<Value>> {
+        let match_id = url
+            .rsplit('/')
+            .next()
+            .unwrap_or(url)
+            .split('?')
+            .next()
+            .unwrap_or(url);
+        if let Some(storage) = &self.storage
+            && let Ok(Some(json)) = storage.get_cached_match(match_id)
+            && let Ok(value) = serde_json::from_str::<Value>(&json)
+        {
+            return Ok(Some(value));
+        }
+        let body = self.riot_get(url).await?;
+        if let (Some(storage), Some(body)) = (&self.storage, &body)
+            && let Ok(json) = serde_json::to_string(body)
+        {
+            let _ = storage.upsert_cached_match(match_id, region, &json);
+        }
+        Ok(body)
     }
 
     pub async fn fetch_match_detail(
@@ -244,7 +338,7 @@ impl ProfileProvider for RiotApiProvider {
                 ),
             })
             .collect();
-        let bodies = self.fetch_match_bodies(&match_urls).await;
+        let bodies = self.fetch_match_bodies(riot_id.region, &match_urls).await;
         let catalog = self
             .champions
             .read()
@@ -806,40 +900,109 @@ pub(crate) fn parse_spectator(
     region: Region,
     catalog: &ChampionCatalog,
 ) -> LiveGameScouting {
-    let participants = body.get("participants").and_then(Value::as_array);
+    let game = parse_spectator_game(body, region, catalog);
     let mut team_order = Vec::new();
     let mut team_chaos = Vec::new();
-    if let Some(participants) = participants {
-        for participant in participants {
-            let champion_id = json_u32(participant.get("championId"));
-            let player = LiveScoutingPlayer {
-                riot_id: spectator_riot_id(participant, region),
-                champion_id,
-                champion_name: catalog.name(champion_id).to_string(),
-                role: Role::None,
-                on_role: true,
-                rank: None,
-                champ_wins: 0,
-                champ_losses: 0,
-                tags: Vec::new(),
-                is_anonymous: participant
-                    .get("bot")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            };
-            if json_u32(participant.get("teamId")) == 200 {
-                team_chaos.push(player);
-            } else {
-                team_order.push(player);
-            }
+    for player in game.participants {
+        let row = LiveScoutingPlayer {
+            riot_id: player.riot_id,
+            champion_id: player.champion_id,
+            champion_name: player.champion_name,
+            role: Role::None,
+            on_role: true,
+            rank: None,
+            champ_wins: 0,
+            champ_losses: 0,
+            tags: Vec::new(),
+            is_anonymous: player.is_hidden,
+        };
+        if player.team == TeamSide::Chaos {
+            team_chaos.push(row);
+        } else {
+            team_order.push(row);
         }
     }
     LiveGameScouting {
-        queue: QueueType::from_queue_id(json_u32(body.get("gameQueueConfigId"))),
-        game_length_secs: json_u32(body.get("gameLength")),
+        queue: game.queue,
+        game_length_secs: game.game_length_secs,
         team_order,
         team_chaos,
     }
+}
+
+pub(crate) fn parse_spectator_game(
+    body: &Value,
+    region: Region,
+    catalog: &ChampionCatalog,
+) -> SpectatorGame {
+    let mut participants = Vec::new();
+    if let Some(rows) = body.get("participants").and_then(Value::as_array) {
+        for participant in rows {
+            let champion_id = json_u32(participant.get("championId"));
+            let perks = participant.get("perks");
+            let keystone = perks
+                .and_then(|perks| perks.get("perkIds"))
+                .and_then(Value::as_array)
+                .and_then(|ids| ids.first())
+                .map(|value| json_u32(Some(value)))
+                .unwrap_or(0);
+            participants.push(SpectatorParticipant {
+                puuid: json_str(participant.get("puuid")).trim().to_string(),
+                riot_id: spectator_riot_id(participant, region),
+                champion_id,
+                champion_name: catalog.name(champion_id).to_string(),
+                team: if json_u32(participant.get("teamId")) == 200 {
+                    TeamSide::Chaos
+                } else {
+                    TeamSide::Order
+                },
+                spells: [
+                    json_u32(participant.get("spell1Id")),
+                    json_u32(participant.get("spell2Id")),
+                ],
+                keystone_id: keystone,
+                sub_style_id: json_u32(perks.and_then(|perks| perks.get("perkSubStyle"))),
+                is_hidden: spectator_hidden(participant),
+            });
+        }
+    }
+    SpectatorGame {
+        game_id: json_u64(body.get("gameId")),
+        region,
+        queue: QueueType::from_queue_id(json_u32(body.get("gameQueueConfigId"))),
+        game_length_secs: json_u32(body.get("gameLength")),
+        participants,
+    }
+}
+
+fn spectator_hidden(participant: &Value) -> bool {
+    if participant
+        .get("bot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if json_str(participant.get("puuid")).trim().is_empty() {
+        return true;
+    }
+    let riot_id = participant
+        .get("riotId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let game_name = json_str(participant.get("riotIdGameName")).trim();
+    let summoner = json_str(participant.get("summonerName")).trim();
+    riot_id.is_empty() && game_name.is_empty() && summoner.is_empty()
+}
+
+pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(1)
 }
 
 fn spectator_riot_id(participant: &Value, region: Region) -> RiotId {
@@ -910,6 +1073,108 @@ fn pool_from_matches(
             .then(left.champion_id.cmp(&right.champion_id))
     });
     pool
+}
+
+#[async_trait]
+impl LiveDataSource for RiotApiProvider {
+    async fn spectator(
+        &self,
+        region: Region,
+        puuid: &str,
+    ) -> Result<Option<SpectatorGame>, RiotApiError> {
+        let url = format!(
+            "{}/lol/spectator/v5/active-games/by-summoner/{}",
+            Self::platform_base(region),
+            urlencoding::encode(puuid)
+        );
+        let Some(body) = self.riot_exchange(&url).await? else {
+            return Ok(None);
+        };
+        let catalog = self
+            .champions
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(Some(parse_spectator_game(&body, region, &catalog)))
+    }
+
+    async fn league_entries(
+        &self,
+        region: Region,
+        puuid: &str,
+    ) -> Result<Vec<RankedEntry>, RiotApiError> {
+        let url = format!(
+            "{}/lol/league/v4/entries/by-puuid/{}",
+            Self::platform_base(region),
+            urlencoding::encode(puuid)
+        );
+        let Some(body) = self.riot_exchange(&url).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(parse_league_entries(&body))
+    }
+
+    async fn match_ids(
+        &self,
+        region: Region,
+        puuid: &str,
+        queue: Option<u32>,
+    ) -> Result<Vec<String>, RiotApiError> {
+        let filter = match queue {
+            Some(queue_id) => format!("&queue={queue_id}"),
+            None => String::new(),
+        };
+        let url = format!(
+            "{}/lol/match/v5/matches/by-puuid/{}/ids?start=0&count=20{filter}",
+            Self::regional_base(region),
+            urlencoding::encode(puuid)
+        );
+        let Some(body) = self.riot_exchange(&url).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(parse_match_ids(&body))
+    }
+
+    async fn match_json(
+        &self,
+        region: Region,
+        match_id: &str,
+    ) -> Result<Option<Value>, RiotApiError> {
+        if let Some(storage) = &self.storage
+            && let Ok(Some(json)) = storage.get_cached_match(match_id)
+            && let Ok(value) = serde_json::from_str::<Value>(&json)
+        {
+            return Ok(Some(value));
+        }
+        let url = format!(
+            "{}/lol/match/v5/matches/{}",
+            Self::regional_base(region),
+            urlencoding::encode(match_id)
+        );
+        let body = self.riot_exchange(&url).await?;
+        if let (Some(storage), Some(body)) = (&self.storage, &body)
+            && let Ok(json) = serde_json::to_string(body)
+        {
+            let _ = storage.upsert_cached_match(match_id, region, &json);
+        }
+        Ok(body)
+    }
+
+    async fn mastery(
+        &self,
+        region: Region,
+        puuid: &str,
+        champion_id: u32,
+    ) -> Result<Option<(u32, u64)>, RiotApiError> {
+        let url = format!(
+            "{}/lol/champion-mastery/v4/champion-masteries/by-puuid/{}/by-champion/{champion_id}",
+            Self::platform_base(region),
+            urlencoding::encode(puuid)
+        );
+        let Some(body) = self.riot_exchange(&url).await? else {
+            return Ok(None);
+        };
+        Ok(crate::live_scheduler::mastery_from_json(&body))
+    }
 }
 
 #[cfg(test)]
@@ -1053,5 +1318,87 @@ mod tests {
         assert_eq!(summary.kills, 2);
         assert_eq!(summary.level, 8);
         assert_eq!(summary.duration_secs, 1810);
+    }
+
+    #[test]
+    fn spectator_keeps_puuid_spells_perks_and_hides_streamer_mode() {
+        let catalog = ChampionCatalog::default();
+        let game = parse_spectator_game(
+            &serde_json::json!({
+                "gameId": 9876543210u64,
+                "gameQueueConfigId": 420,
+                "gameLength": 90,
+                "participants": [
+                    {
+                        "puuid": "visible-puuid",
+                        "riotId": "Night Courier#YUM",
+                        "championId": 98,
+                        "teamId": 100,
+                        "spell1Id": 4,
+                        "spell2Id": 12,
+                        "perks": { "perkIds": [8112, 8143], "perkStyle": 8100, "perkSubStyle": 8000 }
+                    },
+                    {
+                        "puuid": "",
+                        "championId": 234,
+                        "teamId": 200,
+                        "bot": false
+                    }
+                ]
+            }),
+            Region::Euw1,
+            &catalog,
+        );
+        assert_eq!(game.game_id, 9_876_543_210);
+        assert_eq!(game.participants.len(), 2);
+        assert_eq!(game.participants[0].puuid, "visible-puuid");
+        assert_eq!(game.participants[0].spells, [4, 12]);
+        assert_eq!(game.participants[0].keystone_id, 8112);
+        assert_eq!(game.participants[0].sub_style_id, 8000);
+        assert!(!game.participants[0].is_hidden);
+        assert!(game.participants[1].is_hidden);
+        let legacy = parse_spectator(
+            &serde_json::json!({
+                "gameQueueConfigId": 420,
+                "gameLength": 1,
+                "participants": [{ "teamId": 100, "championId": 1, "riotId": "Named#EUW" }]
+            }),
+            Region::Euw1,
+            &catalog,
+        );
+        assert!(legacy.team_order[0].is_anonymous);
+    }
+
+    #[tokio::test]
+    async fn retry_after_header_is_a_rate_limit_error() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 2048];
+            let _ = socket.readable().await;
+            let _ = socket.try_read(&mut buffer);
+            let response = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 40\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(response).await;
+        });
+        let provider = RiotApiProvider::with_client(
+            "test-key",
+            crate::util::build_http_client(),
+            std::sync::Arc::new(std::sync::RwLock::new(ChampionCatalog::default())),
+        );
+        let error = provider
+            .riot_exchange(&format!(
+                "http://{address}/lol/spectator/v5/active-games/by-summoner/x"
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            RiotApiError::RateLimited {
+                retry_after_secs: 40
+            }
+        );
     }
 }
