@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, CursorStyle, FontWeight, ObjectFit, Window, div, img, prelude::*, px};
+use gpui::{
+    AnyElement, Context, CursorStyle, FontWeight, ObjectFit, Window, div, img, prelude::*, px,
+};
 use yumyum_core::{
     GameflowPhase, PostGameBadge, PostGamePlayer, PostGameSummary, PostGameTeam,
     compute_cs_per_min, compute_kda_ratio,
@@ -182,9 +184,7 @@ fn loading_state() -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .children((0..6usize).map(|i| {
-                    shadcn::skeleton(("pg-skel-row", i), 900., 36., 4.)
-                })),
+                .children((0..6usize).map(|i| shadcn::skeleton(("pg-skel-row", i), 900., 36., 4.))),
         )
         .into_any_element()
 }
@@ -267,7 +267,11 @@ fn hero(
                     row.min_h(px(88.)).py(px(12.)).flex().items_center()
                 })
                 .when(narrow, |row| {
-                    row.py(px(14.)).flex().flex_wrap().items_center().gap(px(16.))
+                    row.py(px(14.))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(16.))
                 })
                 // Zone 1: Identity
                 .child(hero_identity(
@@ -351,9 +355,7 @@ fn hero_identity(
                         .border_color(outcome_color)
                         .bg(theme::muted_bg())
                         .when_some(model.champion(champion_id), |box_el, path| {
-                            box_el.child(
-                                img(path.clone()).size_full().object_fit(ObjectFit::Cover),
-                            )
+                            box_el.child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
                         }),
                 )
                 .when(level > 0, |wrap| {
@@ -830,14 +832,7 @@ fn scoreboard(
         for (idx, player) in team.players.iter().enumerate() {
             let is_last = t_pos == 1 && idx + 1 == count;
             rows.push(player_row(
-                model,
-                summary,
-                team_index,
-                idx,
-                player,
-                max_damage,
-                is_last,
-                cx,
+                model, summary, team_index, idx, player, max_damage, is_last, cx,
             ));
         }
     }

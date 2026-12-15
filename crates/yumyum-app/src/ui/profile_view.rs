@@ -49,11 +49,7 @@ pub struct ProfileComputedCache {
 }
 
 impl ProfileComputedCache {
-    fn compute(
-        key: ProfileCacheKey,
-        profile: &PlayerProfile,
-        history: &[LpSnapshot],
-    ) -> Self {
+    fn compute(key: ProfileCacheKey, profile: &PlayerProfile, history: &[LpSnapshot]) -> Self {
         let filtered_indices: Vec<usize> = profile
             .recent_matches
             .iter()
@@ -73,9 +69,8 @@ impl ProfileComputedCache {
             .collect();
 
         let recent_summary = summarize_recent(&filtered_refs);
-        let kda_trend_points = charts::compute_kda_trend_points(
-            &filtered_refs[..filtered_refs.len().min(20)],
-        );
+        let kda_trend_points =
+            charts::compute_kda_trend_points(&filtered_refs[..filtered_refs.len().min(20)]);
         let solo = profile
             .ranks
             .iter()
@@ -475,7 +470,11 @@ impl ProfileModel {
 }
 
 fn loading_profile(tier: LayoutTier) -> AnyElement {
-    let left_w = if tier == LayoutTier::Wide { 300.0 } else { 264.0 };
+    let left_w = if tier == LayoutTier::Wide {
+        300.0
+    } else {
+        264.0
+    };
     div()
         .size_full()
         .flex()
@@ -509,9 +508,11 @@ fn loading_profile(tier: LayoutTier) -> AnyElement {
                         .flex()
                         .flex_col()
                         .gap(px(12.))
-                        .children((0..3usize).map(|i| {
-                            shadcn::skeleton(("prof-skel-left", i), left_w, 140., 12.)
-                        })),
+                        .children(
+                            (0..3usize).map(|i| {
+                                shadcn::skeleton(("prof-skel-left", i), left_w, 140., 12.)
+                            }),
+                        ),
                 )
                 .child(
                     div()
@@ -521,9 +522,10 @@ fn loading_profile(tier: LayoutTier) -> AnyElement {
                         .flex_col()
                         .gap(px(8.))
                         .child(shadcn::skeleton("prof-skel-hdr", 680., 140., 12.))
-                        .children((0..4usize).map(|i| {
-                            shadcn::skeleton(("prof-skel-row", i), 680., 96., 10.)
-                        })),
+                        .children(
+                            (0..4usize)
+                                .map(|i| shadcn::skeleton(("prof-skel-row", i), 680., 96., 10.)),
+                        ),
                 ),
         )
         .into_any_element()
@@ -538,12 +540,11 @@ fn empty_profile(model: &ProfileModel, cx: &mut Context<MainWindowView>) -> AnyE
         .justify_center()
         .gap(px(12.))
         .when_some(model.error.clone(), |col, err| {
-            col.child(
-                div()
-                    .w(px(460.))
-                    .max_w_full()
-                    .child(shadcn::alert("Lookup failed", err, true)),
-            )
+            col.child(div().w(px(460.)).max_w_full().child(shadcn::alert(
+                "Lookup failed",
+                err,
+                true,
+            )))
         })
         .child(shadcn::empty_state(
             "Search a summoner",
@@ -617,8 +618,7 @@ fn loaded_profile(
                 "Try again",
                 ButtonVariant::Secondary,
                 cx.listener(|this, _, _, cx| {
-                    this.state
-                        .update(cx, |state, cx| state.refresh_profile(cx));
+                    this.state.update(cx, |state, cx| state.refresh_profile(cx));
                 }),
             ))
     });
@@ -641,9 +641,11 @@ fn loaded_profile(
                     .child(solo_rank_card(model, solo))
                     .child(lp_trend_card(model, cache, lp_timeframe, lp_hover_idx, cx))
                     .child(compact_rank_card(model, "Ranked Flex", flex))
-                    .children(other.iter().map(|rank| {
-                        compact_rank_card(model, rank.queue.label(), Some(*rank))
-                    }))
+                    .children(
+                        other
+                            .iter()
+                            .map(|rank| compact_rank_card(model, rank.queue.label(), Some(*rank))),
+                    )
                     .child(champion_pool_card(
                         model,
                         &profile.champion_pool,
@@ -688,19 +690,19 @@ fn loaded_profile(
                         .flex()
                         .items_start()
                         .gap(px(16.))
-                    .child(left_sidebar(
-                        model,
-                        profile,
-                        cache,
-                        solo,
-                        flex,
-                        &other,
-                        sidebar_w,
-                        show_all_pool,
-                        lp_timeframe,
-                        lp_hover_idx,
-                        cx,
-                    ))
+                        .child(left_sidebar(
+                            model,
+                            profile,
+                            cache,
+                            solo,
+                            flex,
+                            &other,
+                            sidebar_w,
+                            show_all_pool,
+                            lp_timeframe,
+                            lp_hover_idx,
+                            cx,
+                        ))
                         .child(match_history_column(
                             model,
                             profile,
@@ -1510,18 +1512,22 @@ fn champion_pool_card(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .children(pool.iter().take(shown_count).enumerate().map(|(idx, entry)| {
-                    pool_row(
-                        idx,
-                        entry,
-                        model
-                            .icons
-                            .as_ref()
-                            .and_then(|icons| icons.champ(entry.champion_id, &entry.champion_name)),
-                        model.champion_filter == Some(entry.champion_id),
-                        cx,
-                    )
-                }))
+                .children(
+                    pool.iter()
+                        .take(shown_count)
+                        .enumerate()
+                        .map(|(idx, entry)| {
+                            pool_row(
+                                idx,
+                                entry,
+                                model.icons.as_ref().and_then(|icons| {
+                                    icons.champ(entry.champion_id, &entry.champion_name)
+                                }),
+                                model.champion_filter == Some(entry.champion_id),
+                                cx,
+                            )
+                        }),
+                )
                 .when(pool.is_empty(), |this| {
                     this.child(shadcn::alert(
                         "No champion stats",
@@ -1531,8 +1537,11 @@ fn champion_pool_card(
                 })
                 .when(total_capped > 8, |col| {
                     col.child(
-                        div().pt(px(6.)).flex().justify_center().child(
-                            shadcn::button_sm(
+                        div()
+                            .pt(px(6.))
+                            .flex()
+                            .justify_center()
+                            .child(shadcn::button_sm(
                                 "pool-show-all",
                                 if show_all {
                                     "Show fewer".to_string()
@@ -1544,8 +1553,7 @@ fn champion_pool_card(
                                     this.profile_show_all_pool = !this.profile_show_all_pool;
                                     cx.notify();
                                 }),
-                            ),
-                        ),
+                            )),
                     )
                 }),
         )
@@ -2091,7 +2099,10 @@ fn recent_summary_strip(
                 .flex_col()
                 .justify_center()
                 .gap(px(4.))
-                .child(farm_stat_row("CS/m", format_one_decimal(stats.avg_cs_per_min)))
+                .child(farm_stat_row(
+                    "CS/m",
+                    format_one_decimal(stats.avg_cs_per_min),
+                ))
                 .child(farm_stat_row(
                     "Vis/g",
                     format_one_decimal(stats.avg_vision_per_game),
@@ -2144,46 +2155,43 @@ fn recent_summary_strip(
                             .text_color(theme::muted_fg())
                             .child(t("Top Champions")),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .children(stats.top_champs.iter().take(max_champs).map(|agg| {
-                                let wr = agg.win_rate();
-                                let icon = model.icons.as_ref().and_then(|icons| {
-                                    icons.champ(agg.champion_id, &agg.champion_name)
-                                });
-                                let initials = summoner_initials(&agg.champion_name);
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .child(framed_icon(
-                                        icon,
-                                        26.,
-                                        999.,
-                                        theme::border(),
-                                        theme::secondary(),
-                                        div()
-                                            .text_size(px(9.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::muted_fg())
-                                            .child(t(initials)),
-                                    ))
-                                    .child(
-                                        div()
-                                            .font_family(theme::mono())
-                                            .text_size(px(11.))
-                                            .line_height(px(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::winrate_color(wr))
-                                            .child(t(format_percent(wr))),
-                                    )
-                            })),
-                    ),
+                    .child(div().flex().items_center().gap(px(10.)).children(
+                        stats.top_champs.iter().take(max_champs).map(|agg| {
+                            let wr = agg.win_rate();
+                            let icon = model
+                                .icons
+                                .as_ref()
+                                .and_then(|icons| icons.champ(agg.champion_id, &agg.champion_name));
+                            let initials = summoner_initials(&agg.champion_name);
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(framed_icon(
+                                    icon,
+                                    26.,
+                                    999.,
+                                    theme::border(),
+                                    theme::secondary(),
+                                    div()
+                                        .text_size(px(9.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::muted_fg())
+                                        .child(t(initials)),
+                                ))
+                                .child(
+                                    div()
+                                        .font_family(theme::mono())
+                                        .text_size(px(11.))
+                                        .line_height(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::winrate_color(wr))
+                                        .child(t(format_percent(wr))),
+                                )
+                        }),
+                    )),
             )
         })
         .into_any_element()
@@ -2401,31 +2409,27 @@ fn match_card(
                         .child(t(sub_fallback)),
                 )),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .children(summary.summoner_spells.into_iter().map(|spell_id| {
-                    let icon = model.icons.as_ref().and_then(|icons| icons.spell(spell_id));
-                    framed_icon(
-                        icon,
-                        20.,
-                        5.,
-                        theme::border(),
-                        theme::secondary(),
-                        div()
-                            .text_size(px(8.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::muted_fg())
-                            .child(t(if spell_id > 0 {
-                                summoner_spell_short(spell_id)
-                            } else {
-                                "-"
-                            })),
-                    )
-                })),
-        );
+        .child(div().flex().items_center().gap(px(3.)).children(
+            summary.summoner_spells.into_iter().map(|spell_id| {
+                let icon = model.icons.as_ref().and_then(|icons| icons.spell(spell_id));
+                framed_icon(
+                    icon,
+                    20.,
+                    5.,
+                    theme::border(),
+                    theme::secondary(),
+                    div()
+                        .text_size(px(8.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::muted_fg())
+                        .child(t(if spell_id > 0 {
+                            summoner_spell_short(spell_id)
+                        } else {
+                            "-"
+                        })),
+                )
+            }),
+        ));
 
     let zone_champ = div()
         .w(px(92.))
@@ -2904,9 +2908,9 @@ fn expanded_match_panel(
             .flex()
             .flex_col()
             .gap(px(6.))
-            .children((0..6usize).map(|i| {
-                shadcn::skeleton(("match-detail-skel", i), 640., 32., 6.)
-            }))
+            .children(
+                (0..6usize).map(|i| shadcn::skeleton(("match-detail-skel", i), 640., 32., 6.)),
+            )
             .into_any_element()
     } else if let Some(detail) = model.expanded_match_detail.as_ref() {
         match model.expanded_match_tab {
@@ -2929,11 +2933,11 @@ fn expanded_match_panel(
                         .items_center()
                         .justify_between()
                         .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(shadcn::alert("Detailed scoreboard unavailable", err, true)),
-                        )
+                        .child(div().flex_1().child(shadcn::alert(
+                            "Detailed scoreboard unavailable",
+                            err,
+                            true,
+                        )))
                         .child(shadcn::button_sm(
                             ("retry-match-detail", match_idx),
                             "Retry",
