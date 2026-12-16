@@ -9,8 +9,8 @@ use gpui::{
 use yumyum_core::{
     FetchCellStatus, HankoTone, LiveLayoutTier, LiveParticipant, LiveRoster, LiveScreen, Role,
     TeamSide, compute_team_avg_rank, compute_team_season_wr, format_compact_rank,
-    format_game_clock, format_mastery_points, lane_glyph, lane_label, live_column_layout,
-    live_content_width, queue_live_label, role_readout, team_damage_for,
+    format_game_clock, format_mastery_points, lane_label, live_column_layout, live_content_width,
+    queue_live_label, role_readout, team_damage_for,
 };
 
 use crate::state::AppTab;
@@ -21,6 +21,7 @@ use crate::state::AppState;
 use crate::theme::{self, TagTone};
 use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::main_window::MainWindowView;
+use crate::ui::role_icon::{RoleIconSize, RoleTone, role_icon, role_name_tooltip};
 use crate::ui::shadcn::{self, ButtonVariant};
 use crate::ui::t;
 
@@ -1927,42 +1928,49 @@ fn skeleton_lines(key: usize) -> AnyElement {
 
 fn spine(row: &yumyum_core::LiveLaneRow, row_h: f32) -> AnyElement {
     div()
+        .relative()
         .w(px(92.))
-        .flex_shrink_0()
         .h(px(row_h))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(4.))
+        .flex_shrink_0()
         .child(
             div()
-                .w(px(54.))
-                .h(px(38.))
-                .rounded(px(8.))
-                .bg(theme::secondary())
-                .border_1()
-                .border_color(theme::border_subtle())
+                .absolute()
+                .inset_0()
                 .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(theme::subtle_fg())
-                        .child(t(lane_glyph(row.role))),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::foreground())
-                        .child(t(lane_label(row.role))),
+                        .id(("live-lane-role", usize::from(row.role.ugg_int())))
+                        .w(px(60.))
+                        .h(px(38.))
+                        .min_w(px(0.))
+                        .flex_shrink_0()
+                        .rounded(px(8.))
+                        .bg(theme::secondary())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .px(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.))
+                        .tooltip(role_name_tooltip(row.role))
+                        .child(role_icon(row.role, RoleIconSize::Md, RoleTone::Muted))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .whitespace_nowrap()
+                                .text_color(theme::foreground())
+                                .child(t(lane_label(row.role))),
+                        ),
                 ),
         )
         .when(row.fixed, |col| {
-            col.child(
+            col.child(spine_footer(
                 div()
                     .px(px(6.))
                     .h(px(16.))
@@ -1972,10 +1980,10 @@ fn spine(row: &yumyum_core::LiveLaneRow, row_h: f32) -> AnyElement {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::primary())
                     .child(t("Fixed")),
-            )
+            ))
         })
         .when(row.inferred && !row.fixed, |col| {
-            col.child(
+            col.child(spine_footer(
                 div()
                     .flex()
                     .items_center()
@@ -1996,8 +2004,20 @@ fn spine(row: &yumyum_core::LiveLaneRow, row_h: f32) -> AnyElement {
                             .child(t("推定")),
                     )
                     .child(confidence_dots(row.confidence.dots())),
-            )
+            ))
         })
+        .into_any_element()
+}
+
+fn spine_footer(mark: impl IntoElement) -> AnyElement {
+    div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(mark)
         .into_any_element()
 }
 

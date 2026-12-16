@@ -1,7 +1,6 @@
 //! Typed vector glyph helpers backed by [`crate::assets::Assets`].
 
 use gpui::{Rgba, Svg, prelude::*, px, svg};
-use yumyum_core::Role;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -75,17 +74,6 @@ impl Glyph {
             Self::Info => "icons/info.svg",
             Self::Sparkles => "icons/sparkles.svg",
             Self::GripVertical => "icons/grip-vertical.svg",
-        }
-    }
-
-    pub const fn for_role(role: Role) -> Self {
-        match role {
-            Role::Top => Self::Shield,
-            Role::Jungle => Self::Trees,
-            Role::Mid => Self::Wand,
-            Role::Adc => Self::Crosshair,
-            Role::Support => Self::HandHeart,
-            Role::All | Role::None => Self::Swords,
         }
     }
 }

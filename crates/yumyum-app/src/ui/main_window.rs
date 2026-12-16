@@ -16,6 +16,7 @@ use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::live_view::live_view;
 use crate::ui::post_game_view::post_game_view;
 use crate::ui::profile_view::{ProfileComputedCache, profile_view};
+use crate::ui::role_icon::{RoleIconSize, RoleTone, role_icon, role_icon_path};
 use crate::ui::settings_view::settings_view;
 use crate::ui::shadcn::{self, ButtonVariant};
 use crate::ui::text_input::{TextInput, TextInputNavKey};
@@ -1583,7 +1584,10 @@ fn omni_search_overlay(
                     )
                     .child(
                         div()
+                            .flex()
                             .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.))
                             .px(px(6.))
                             .py(px(1.))
                             .rounded(px(4.))
@@ -1593,7 +1597,22 @@ fn omni_search_overlay(
                             .font_family(theme::mono())
                             .text_size(px(10.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::muted_fg())
+                            .text_color(if is_selected {
+                                theme::primary()
+                            } else {
+                                theme::muted_fg()
+                            })
+                            .when(role_icon_path(role).is_some(), |chip| {
+                                chip.child(role_icon(
+                                    role,
+                                    RoleIconSize::Md,
+                                    if is_selected {
+                                        RoleTone::Active
+                                    } else {
+                                        RoleTone::Muted
+                                    },
+                                ))
+                            })
                             .child(t(role.short_label().to_ascii_uppercase())),
                     )
             }

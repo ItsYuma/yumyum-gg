@@ -24,6 +24,7 @@ use crate::ui::builds_view::{
 use crate::ui::charts;
 use crate::ui::main_window::MainWindowView;
 use crate::ui::names::summoner_spell_name;
+use crate::ui::role_icon::role_filter_chip;
 use crate::ui::rune_editor;
 use crate::ui::rune_matrix::{self, RuneMatrixMode};
 use crate::ui::shadcn::{self, BadgeVariant, ButtonVariant};
@@ -1111,8 +1112,9 @@ fn role_share_chips(
             Some(rate) if rate > 0.0 => format!("{} {:.0}%", role_display_label(role), rate),
             _ => role_display_label(role).to_string(),
         };
-        track = track.child(shadcn::segment(
+        track = track.child(role_filter_chip(
             ("detail-share", role.ugg_int() as usize),
+            role,
             label,
             role == selected,
             cx.listener(move |this, _, _, cx| {

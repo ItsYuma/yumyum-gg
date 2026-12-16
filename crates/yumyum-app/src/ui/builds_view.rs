@@ -16,6 +16,7 @@ use crate::theme;
 use crate::ui::champion_detail_view;
 use crate::ui::charts;
 use crate::ui::main_window::MainWindowView;
+use crate::ui::role_icon::role_filter_chip;
 use crate::ui::shadcn::{self, ButtonVariant};
 use crate::ui::t;
 
@@ -454,8 +455,9 @@ fn role_switch(selected: Role, cx: &mut Context<MainWindowView>) -> AnyElement {
 
     let mut bar = shadcn::segmented(false);
     for role in roles {
-        bar = bar.child(shadcn::segment(
+        bar = bar.child(role_filter_chip(
             ("builds-role", role.ugg_int() as usize),
+            role,
             role_display_label(role),
             selected == role,
             cx.listener(move |this, _, _, cx| {
