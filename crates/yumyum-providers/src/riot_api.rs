@@ -1371,17 +1371,42 @@ mod tests {
 
     #[tokio::test]
     async fn retry_after_header_is_a_rate_limit_error() {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buffer = [0u8; 2048];
-            let _ = socket.readable().await;
-            let _ = socket.try_read(&mut buffer);
+            // Drain the request before responding. A partial `try_read` leaves
+            // unread bytes in the socket; dropping it then makes Winsock abort
+            // the connection with WSAECONNRESET instead of delivering the 429.
+            let mut request = [0u8; 4096];
+            let mut filled = 0usize;
+            while filled < request.len()
+                && !request[..filled]
+                    .windows(4)
+                    .any(|window| window == b"\r\n\r\n")
+            {
+                match socket.read(&mut request[filled..]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => filled += read,
+                }
+            }
             let response = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 40\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let _ = socket.write_all(response).await;
+            let _ = socket.flush().await;
+            let _ = socket.shutdown().await;
+            // Half-close, then wait until the client finishes reading and closes
+            // its side. Dropping the socket before that FIN also resets Windows.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async move {
+                let mut discard = [0u8; 256];
+                while let Ok(read) = socket.read(&mut discard).await {
+                    if read == 0 {
+                        break;
+                    }
+                }
+            })
+            .await;
         });
         let provider = RiotApiProvider::with_client(
             "test-key",
