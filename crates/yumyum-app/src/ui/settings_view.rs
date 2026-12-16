@@ -41,9 +41,19 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             scoreboard_right_col_x: state.config.scoreboard_right_col_x,
             gold_on_screen: state.gold_overlay_visible,
             build_on_screen: state.build_overlay_visible,
+            benchmark_on_screen: state.benchmark_overlay_visible,
+            skill_on_screen: state.skill_overlay_visible,
+            trinket_on_screen: state.trinket_overlay_visible,
             live_win: state.config.show_live_win_prob_overlay,
-            live_benchmark: state.config.show_live_benchmark_overlay,
-            skill_trinket: state.config.show_skill_trinket_overlay,
+            benchmark: state.config.show_live_benchmark_overlay,
+            benchmark_mode: state.config.benchmark_overlay_mode,
+            skill: state.config.skill_overlay_enabled,
+            skill_mode: state.config.skill_overlay_mode,
+            trinket: state.config.trinket_overlay_enabled,
+            trinket_mode: state.config.trinket_overlay_mode,
+            skill_bar_offset_x: state.config.skill_bar_offset_x,
+            skill_bar_offset_y: state.config.skill_bar_offset_y,
+            skill_bar_scale: state.config.skill_bar_scale,
             live_overlay: state.config.live_overlay_enabled,
             live_overlay_mode: state.config.live_overlay_mode,
             live_hotkey: state.config.live_overlay_hotkey.display(),
@@ -130,9 +140,19 @@ struct SettingsModel {
     scoreboard_right_col_x: f32,
     gold_on_screen: bool,
     build_on_screen: bool,
+    benchmark_on_screen: bool,
+    skill_on_screen: bool,
+    trinket_on_screen: bool,
     live_win: bool,
-    live_benchmark: bool,
-    skill_trinket: bool,
+    benchmark: bool,
+    benchmark_mode: OverlayDisplayMode,
+    skill: bool,
+    skill_mode: OverlayDisplayMode,
+    trinket: bool,
+    trinket_mode: OverlayDisplayMode,
+    skill_bar_offset_x: i32,
+    skill_bar_offset_y: i32,
+    skill_bar_scale: f32,
     live_overlay: bool,
     live_overlay_mode: LiveOverlayMode,
     live_hotkey: String,
@@ -385,7 +405,7 @@ fn theme_preview_card(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(glyph(Glyph::Check, 12., rgb(0xFFFFFF))),
+                    .child(glyph(Glyph::Check, 12., theme::primary_fg())),
             )
         })
         .into_any_element()
@@ -1012,7 +1032,7 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
 
     shadcn::section(
         "Overlays",
-        "Gold diff is Ctrl+G. Build advisor is Ctrl+K. Live roster is Ctrl+Shift+L (hold). Hold Tab samples the scoreboard key without eating it. Ctrl+Shift+Y brings the desktop window back.",
+        "Gold diff is Ctrl+G. Build advisor is Ctrl+K. Live roster is Ctrl+Shift+L (hold). Skill-up, trinket, and benchmark each have their own window. Hold Tab samples the scoreboard key without eating it. Ctrl+Shift+Y brings the desktop window back.",
         div()
             .flex()
             .flex_col()
@@ -1033,52 +1053,70 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
                 ),
                 false,
             ))
-            .child(shadcn::setting_row(
+            .child(overlay_setting(
                 "Gold diff",
-                None,
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(overlay_status_chip(model.gold_on_screen))
-                    .child(overlay_mode_seg(model.gold_mode, true, cx))
-                    .child(shadcn::switch(
-                        "gold-enabled",
-                        model.gold,
-                        cx.listener({
-                            let enabled = model.gold;
-                            move |this, _, _, cx| {
-                                this.state
-                                    .update(cx, |state, cx| state.set_gold_enabled(!enabled, cx));
-                            }
-                        }),
-                    )),
-                false,
+                OverlayControls {
+                    on_screen: model.gold_on_screen,
+                    enabled: model.gold,
+                    mode: model.gold_mode,
+                    switch_id: "gold-enabled",
+                    mode_ids: ("gold-always", "gold-hold", "gold-never"),
+                },
+                |state, enabled, cx| state.set_gold_enabled(enabled, cx),
+                |state, mode, cx| state.set_gold_mode(mode, cx),
+                cx,
             ))
-            .child(shadcn::setting_row(
+            .child(overlay_setting(
                 "Build advisor",
-                None,
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(overlay_status_chip(model.build_on_screen))
-                    .child(overlay_mode_seg(model.build_mode, false, cx))
-                    .child(shadcn::switch(
-                        "build-enabled",
-                        model.build,
-                        cx.listener({
-                            let enabled = model.build;
-                            move |this, _, _, cx| {
-                                this.state.update(cx, |state, cx| {
-                                    state.set_build_overlay_enabled(!enabled, cx)
-                                });
-                            }
-                        }),
-                    )),
-                false,
+                OverlayControls {
+                    on_screen: model.build_on_screen,
+                    enabled: model.build,
+                    mode: model.build_mode,
+                    switch_id: "build-enabled",
+                    mode_ids: ("build-always", "build-hold", "build-never"),
+                },
+                |state, enabled, cx| state.set_build_overlay_enabled(enabled, cx),
+                |state, mode, cx| state.set_build_mode(mode, cx),
+                cx,
+            ))
+            .child(overlay_setting(
+                "Live benchmark",
+                OverlayControls {
+                    on_screen: model.benchmark_on_screen,
+                    enabled: model.benchmark,
+                    mode: model.benchmark_mode,
+                    switch_id: "bench-enabled",
+                    mode_ids: ("bench-always", "bench-hold", "bench-never"),
+                },
+                |state, enabled, cx| state.set_live_benchmark_overlay(enabled, cx),
+                |state, mode, cx| state.set_benchmark_mode(mode, cx),
+                cx,
+            ))
+            .child(overlay_setting(
+                "Skill-up highlight",
+                OverlayControls {
+                    on_screen: model.skill_on_screen,
+                    enabled: model.skill,
+                    mode: model.skill_mode,
+                    switch_id: "skill-enabled",
+                    mode_ids: ("skill-always", "skill-hold", "skill-never"),
+                },
+                |state, enabled, cx| state.set_skill_overlay_enabled(enabled, cx),
+                |state, mode, cx| state.set_skill_mode(mode, cx),
+                cx,
+            ))
+            .child(overlay_setting(
+                "Trinket reminder",
+                OverlayControls {
+                    on_screen: model.trinket_on_screen,
+                    enabled: model.trinket,
+                    mode: model.trinket_mode,
+                    switch_id: "trinket-enabled",
+                    mode_ids: ("trinket-always", "trinket-hold", "trinket-never"),
+                },
+                |state, enabled, cx| state.set_trinket_overlay_enabled(enabled, cx),
+                |state, mode, cx| state.set_trinket_mode(mode, cx),
+                cx,
             ))
             .child(shadcn::setting_row(
                 "Live roster overlay",
@@ -1146,40 +1184,6 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
                         move |this, _, _, cx| {
                             this.state.update(cx, |state, cx| {
                                 state.set_live_win_prob_overlay(!enabled, cx)
-                            });
-                        }
-                    }),
-                ),
-                false,
-            ))
-            .child(shadcn::setting_row(
-                "Live perf benchmark",
-                None,
-                shadcn::switch(
-                    "live-bench",
-                    model.live_benchmark,
-                    cx.listener({
-                        let enabled = model.live_benchmark;
-                        move |this, _, _, cx| {
-                            this.state.update(cx, |state, cx| {
-                                state.set_live_benchmark_overlay(!enabled, cx)
-                            });
-                        }
-                    }),
-                ),
-                false,
-            ))
-            .child(shadcn::setting_row(
-                "Skill-up & trinket hints",
-                None,
-                shadcn::switch(
-                    "live-skill",
-                    model.skill_trinket,
-                    cx.listener({
-                        let enabled = model.skill_trinket;
-                        move |this, _, _, cx| {
-                            this.state.update(cx, |state, cx| {
-                                state.set_skill_trinket_overlay(!enabled, cx)
                             });
                         }
                     }),
@@ -1279,6 +1283,75 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
                                     });
                                 }),
                             )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .pt(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::foreground())
+                                    .child(t("Skill-up alignment")),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(560.))
+                                    .text_size(px(12.))
+                                    .text_color(theme::muted_fg())
+                                    .child(t(
+                                        "The highlight sits on the Q W E R bar. Turn on Overlays preview, then nudge it until the box frames your spells.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(nudge_button(
+                                "sk-x-dn",
+                                format!("X {}px ←", model.skill_bar_offset_x),
+                                cx,
+                                |state, cx| state.nudge_skill_bar_x(-8, cx),
+                            ))
+                            .child(nudge_button("sk-x-up", "X +8px →", cx, |state, cx| {
+                                state.nudge_skill_bar_x(8, cx)
+                            }))
+                            .child(nudge_button(
+                                "sk-y-dn",
+                                format!("Y {}px ↑", model.skill_bar_offset_y),
+                                cx,
+                                |state, cx| state.nudge_skill_bar_y(-8, cx),
+                            ))
+                            .child(nudge_button("sk-y-up", "Y +8px ↓", cx, |state, cx| {
+                                state.nudge_skill_bar_y(8, cx)
+                            }))
+                            .child(nudge_button(
+                                "sk-scale-dn",
+                                format!(
+                                    "Scale {}% −",
+                                    (model.skill_bar_scale * 100.0).round() as i32
+                                ),
+                                cx,
+                                |state, cx| state.nudge_skill_bar_scale(-0.05, cx),
+                            ))
+                            .child(nudge_button("sk-scale-up", "Scale +5%", cx, |state, cx| {
+                                state.nudge_skill_bar_scale(0.05, cx)
+                            }))
+                            .child(shadcn::button_sm(
+                                "sk-reset",
+                                "Reset",
+                                ButtonVariant::Ghost,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |state, cx| {
+                                        state.reset_skill_bar_calibration(cx)
+                                    });
+                                }),
+                            )),
                     ),
             ),
     )
@@ -1331,24 +1404,59 @@ fn live_mode_button(
     )
 }
 
-fn overlay_mode_seg(
-    current: OverlayDisplayMode,
-    gold: bool,
+struct OverlayControls {
+    on_screen: bool,
+    enabled: bool,
+    mode: OverlayDisplayMode,
+    switch_id: &'static str,
+    mode_ids: (&'static str, &'static str, &'static str),
+}
+
+fn overlay_setting(
+    title: &'static str,
+    controls: OverlayControls,
+    set_enabled: impl Fn(&mut AppState, bool, &mut Context<AppState>) + 'static + Copy,
+    set_mode: impl Fn(&mut AppState, OverlayDisplayMode, &mut Context<AppState>) + 'static + Copy,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let modes = if gold {
-        [
-            ("gold-always", OverlayDisplayMode::Always),
-            ("gold-hold", OverlayDisplayMode::Hold),
-            ("gold-never", OverlayDisplayMode::Never),
-        ]
-    } else {
-        [
-            ("build-always", OverlayDisplayMode::Always),
-            ("build-hold", OverlayDisplayMode::Hold),
-            ("build-never", OverlayDisplayMode::Never),
-        ]
-    };
+    shadcn::setting_row(
+        title,
+        None,
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(10.))
+            .child(overlay_status_chip(controls.on_screen))
+            .child(overlay_mode_seg(
+                controls.mode,
+                controls.mode_ids,
+                set_mode,
+                cx,
+            ))
+            .child(shadcn::switch(
+                controls.switch_id,
+                controls.enabled,
+                cx.listener(move |this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| set_enabled(state, !controls.enabled, cx));
+                }),
+            )),
+        false,
+    )
+}
+
+fn overlay_mode_seg(
+    current: OverlayDisplayMode,
+    ids: (&'static str, &'static str, &'static str),
+    set_mode: impl Fn(&mut AppState, OverlayDisplayMode, &mut Context<AppState>) + 'static + Copy,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let modes = [
+        (ids.0, OverlayDisplayMode::Always),
+        (ids.1, OverlayDisplayMode::Hold),
+        (ids.2, OverlayDisplayMode::Never),
+    ];
     shadcn::segmented(false)
         .children(modes.into_iter().map(|(id, mode)| {
             shadcn::segment(
@@ -1356,13 +1464,7 @@ fn overlay_mode_seg(
                 overlay_mode_label(mode),
                 mode == current,
                 cx.listener(move |this, _, _, cx| {
-                    this.state.update(cx, |state, cx| {
-                        if gold {
-                            state.set_gold_mode(mode, cx);
-                        } else {
-                            state.set_build_mode(mode, cx);
-                        }
-                    });
+                    this.state.update(cx, |state, cx| set_mode(state, mode, cx));
                 }),
             )
         }))

@@ -6,6 +6,7 @@ mod assets;
 mod icons;
 mod live_demo;
 mod matrix_io;
+mod overlay_layout;
 mod shell;
 mod state;
 mod theme;
@@ -16,9 +17,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{RwLock, mpsc, watch};
-use yumyum_core::{
-    AppConfig, AppRuntimeEvent, ChampionCatalog, ItemCatalog, OverlayDisplayMode, RuneTreeCatalog,
-};
+use yumyum_core::{AppConfig, AppRuntimeEvent, ChampionCatalog, ItemCatalog, RuneTreeCatalog};
 use yumyum_providers::HybridProvider;
 use yumyum_riot::{
     DataDragonClient, parse_champion_catalog_json, parse_item_catalog_json, spawn_riot_supervisor,
@@ -27,7 +26,7 @@ use yumyum_storage::Storage;
 use yumyum_win32::{spawn_hotkey_listener_with, spawn_league_window_tracker};
 
 use crate::shell::{LaunchArgs, PlatformIo};
-use crate::state::{AppDeps, AppEvent};
+use crate::state::{AppDeps, AppEvent, hold_tab_wanted};
 
 fn main() {
     if let Err(err) = boot() {
@@ -164,13 +163,7 @@ fn init_tracing() {
 }
 
 fn initial_hold(config: &AppConfig) -> bool {
-    if !config.overlays_enabled {
-        return false;
-    }
-    let gold = config.gold_diff_enabled && config.gold_diff_mode == OverlayDisplayMode::Hold;
-    let build =
-        config.build_overlay_enabled && config.build_overlay_mode == OverlayDisplayMode::Hold;
-    gold || build
+    hold_tab_wanted(config)
 }
 
 fn load_cached_catalogs(

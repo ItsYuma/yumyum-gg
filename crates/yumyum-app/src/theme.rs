@@ -1072,10 +1072,6 @@ fn after() {
                 .unwrap_or_else(|| {
                     panic!("non-utf8 path {}", path.display());
                 });
-            // cleaned at integration
-            if file_name == "overlays.rs" || file_name == "settings_view.rs" {
-                continue;
-            }
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
             for (line_no, line) in raw_hex_rgb_lines(&source) {

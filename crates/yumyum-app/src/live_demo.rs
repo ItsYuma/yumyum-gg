@@ -492,6 +492,7 @@ fn seed_player(seed: Seed) -> LiveParticipant {
         player.mastery_status = FetchCellStatus::Skipped;
         return player;
     }
+    let shares = role_shares(&seed);
     player.rank = seed.rank;
     player.rank_status = FetchCellStatus::Ready;
     player.champ_games = seed.games;
@@ -501,7 +502,7 @@ fn seed_player(seed: Seed) -> LiveParticipant {
     player.avg_kills = seed.k;
     player.avg_deaths = seed.d;
     player.avg_assists = seed.a;
-    player.role_shares = role_shares(&seed);
+    player.role_shares = shares;
     player.last_10 = seed.last_10.to_vec();
     player.avg_cs_per_min = Some(7.1);
     player.avg_kp = Some(60.0);

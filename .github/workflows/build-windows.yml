@@ -44,7 +44,7 @@ jobs:
           cache-on-failure: true
 
       - name: Run clippy lints
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
