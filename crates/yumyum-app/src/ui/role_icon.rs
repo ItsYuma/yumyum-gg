@@ -12,9 +12,10 @@ use crate::ui::t;
 /// Pixel size of a role icon. Values are whole pixels so GPUI does not sub-pixel scale them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoleIconSize {
-    /// Dense rows and the Live lane spine.
+    /// 14px compact mark.
+    #[allow(dead_code)]
     Sm,
-    /// Rows and filter chips.
+    /// Rows, filter chips, omni-search, and the Live lane spine.
     Md,
     /// Draft seat cards.
     Lg,
@@ -52,6 +53,15 @@ impl RoleTone {
             Self::Ghost => theme::with_alpha(theme::palette().muted_foreground, 0.40),
         }
     }
+
+    /// Inactive lane bars: same RGB as [`Self::color`] at 35% alpha.
+    pub fn base_color(self) -> Rgba {
+        let color = self.color();
+        Rgba {
+            a: color.a * 0.35,
+            ..color
+        }
+    }
 }
 
 /// Asset path for a lane icon. `Role::All` and `Role::None` have no Riot position mark.
@@ -63,6 +73,17 @@ pub const fn role_icon_path(role: Role) -> Option<&'static str> {
         Role::Adc => Some("roles/position-bottom.svg"),
         Role::Support => Some("roles/position-utility.svg"),
         Role::All | Role::None => None,
+    }
+}
+
+/// Dim base layer for Top, Mid, and Bot. GPUI paints each SVG as one tint, so the
+/// half-opacity lane bars live in their own asset and take [`RoleTone::base_color`].
+pub const fn role_icon_base_path(role: Role) -> Option<&'static str> {
+    match role {
+        Role::Top => Some("roles/position-top-base.svg"),
+        Role::Mid => Some("roles/position-middle-base.svg"),
+        Role::Adc => Some("roles/position-bottom-base.svg"),
+        Role::Jungle | Role::Support | Role::All | Role::None => None,
     }
 }
 
@@ -79,17 +100,38 @@ pub const fn role_tooltip_label(role: Role) -> &'static str {
     }
 }
 
+/// Lane icon. Top, Mid, and Bot stack a dim base under the active stroke.
 pub fn role_icon(role: Role, size: RoleIconSize, tone: RoleTone) -> impl IntoElement {
     let side = size.pixels();
-    if let Some(path) = role_icon_path(role) {
-        svg()
-            .path(path)
+    match (role_icon_path(role), role_icon_base_path(role)) {
+        (Some(active_path), Some(base_path)) => div()
+            .relative()
+            .size(side)
+            .flex_shrink_0()
+            .child(
+                svg()
+                    .path(base_path)
+                    .absolute()
+                    .inset_0()
+                    .size(side)
+                    .text_color(tone.base_color()),
+            )
+            .child(
+                svg()
+                    .path(active_path)
+                    .absolute()
+                    .inset_0()
+                    .size(side)
+                    .text_color(tone.color()),
+            )
+            .into_any_element(),
+        (Some(active_path), None) => svg()
+            .path(active_path)
             .size(side)
             .text_color(tone.color())
             .flex_shrink_0()
-            .into_any_element()
-    } else {
-        div().size(side).flex_shrink_0().into_any_element()
+            .into_any_element(),
+        (None, _) => div().size(side).flex_shrink_0().into_any_element(),
     }
 }
 
@@ -267,29 +309,169 @@ mod tests {
 
     #[test]
     fn bundled_role_svgs_are_current_color_masks() {
-        let assets = Assets;
         for role in Role::LANES {
             let path = role_icon_path(role).unwrap();
-            let bytes = assets
-                .load(path)
-                .unwrap()
-                .unwrap_or_else(|| panic!("{path} missing from Assets"));
-            let svg = std::str::from_utf8(&bytes).unwrap();
-            assert!(svg.starts_with("<svg"), "{path}");
-            assert!(svg.contains("currentColor"), "{path}");
-            assert!(!svg.contains('#'), "{path} still has a hex color");
+            assert_flat_role_mask(path, &asset_svg(path));
+            if let Some(base) = role_icon_base_path(role) {
+                assert_flat_role_mask(base, &asset_svg(base));
+            }
+        }
+    }
+
+    #[test]
+    fn active_layers_are_pairwise_distinct() {
+        let mut layers = Vec::new();
+        for role in Role::LANES {
+            let path = role_icon_path(role).unwrap();
+            let svg = asset_svg(path);
+            layers.push((role, svg_geometry(&svg), svg));
+        }
+
+        let top = layers
+            .iter()
+            .find(|(role, _, _)| *role == Role::Top)
+            .unwrap();
+        let bot = layers
+            .iter()
+            .find(|(role, _, _)| *role == Role::Adc)
+            .unwrap();
+        assert_ne!(top.1, bot.1, "Top and Bot active geometry collapsed");
+        assert_ne!(
+            top.2.as_bytes(),
+            bot.2.as_bytes(),
+            "Top and Bot active bytes match"
+        );
+
+        for (index, left) in layers.iter().enumerate() {
+            for right in layers.iter().skip(index + 1) {
+                let left_role = left.0;
+                let right_role = right.0;
+                assert_ne!(
+                    left.1, right.1,
+                    "{left_role:?} and {right_role:?} share active geometry"
+                );
+                assert_ne!(
+                    left.2, right.2,
+                    "{left_role:?} and {right_role:?} share active bytes"
+                );
+            }
+        }
+
+        assert!(
+            top.2.contains(TOP_ACTIVE_POINTS),
+            "Top active polygon changed"
+        );
+        assert!(
+            bot.2.contains(BOT_ACTIVE_POINTS),
+            "Bot active polygon changed"
+        );
+        let mid = layers
+            .iter()
+            .find(|(role, _, _)| *role == Role::Mid)
+            .unwrap();
+        assert!(
+            mid.2.contains(MID_ACTIVE_POINTS),
+            "Mid active polygon changed"
+        );
+    }
+
+    #[test]
+    fn two_layer_roles_split_base_from_active() {
+        assert_eq!(
+            role_icon_base_path(Role::Top),
+            Some("roles/position-top-base.svg")
+        );
+        assert_eq!(
+            role_icon_base_path(Role::Mid),
+            Some("roles/position-middle-base.svg")
+        );
+        assert_eq!(
+            role_icon_base_path(Role::Adc),
+            Some("roles/position-bottom-base.svg")
+        );
+        assert_eq!(role_icon_base_path(Role::Jungle), None);
+        assert_eq!(role_icon_base_path(Role::Support), None);
+        assert_eq!(role_icon_base_path(Role::All), None);
+        assert_eq!(role_icon_base_path(Role::None), None);
+
+        let expected = [
+            (Role::Top, TOP_ACTIVE_POINTS, TOP_BASE_PATH),
+            (Role::Mid, MID_ACTIVE_POINTS, MID_BASE_PATH),
+            (Role::Adc, BOT_ACTIVE_POINTS, BOT_BASE_PATH),
+        ];
+        let mut bases = Vec::new();
+        for (role, active_points, base_path_d) in expected {
+            let active = asset_svg(role_icon_path(role).unwrap());
+            let base = asset_svg(role_icon_base_path(role).unwrap());
+            assert_ne!(
+                active.as_bytes(),
+                base.as_bytes(),
+                "{role:?} base bytes match the active layer"
+            );
+            assert_ne!(
+                svg_geometry(&active),
+                svg_geometry(&base),
+                "{role:?} base geometry matches the active layer"
+            );
+            assert!(active.contains(active_points), "{role:?} active geometry");
             assert!(
-                svg.contains("viewBox=\"0 0 34 34\""),
-                "{path} changed viewBox"
+                !active.contains("<path"),
+                "{role:?} active layer still has the base path"
             );
-            assert!(svg.contains("width=\"34\""), "{path}");
-            assert!(svg.contains("height=\"34\""), "{path}");
-            let muted_lane = matches!(role, Role::Top | Role::Mid | Role::Adc);
-            assert_eq!(
-                svg.contains("opacity=\"0.5\""),
-                muted_lane,
-                "{path} opacity should be kept only for the inactive lane bars"
+            assert!(base.contains(base_path_d), "{role:?} base geometry");
+            assert!(
+                !base.contains("<polygon"),
+                "{role:?} base layer still has the active polygon"
             );
+            assert!(
+                !base.contains("opacity"),
+                "{role:?} base still bakes opacity"
+            );
+            bases.push((role, base));
+        }
+        for (index, left) in bases.iter().enumerate() {
+            for right in bases.iter().skip(index + 1) {
+                let left_role = left.0;
+                let right_role = right.0;
+                assert_ne!(
+                    left.1.as_bytes(),
+                    right.1.as_bytes(),
+                    "{left_role:?} and {right_role:?} base bytes match"
+                );
+                assert_ne!(
+                    svg_geometry(&left.1),
+                    svg_geometry(&right.1),
+                    "{left_role:?} and {right_role:?} base geometry matches"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn base_color_scales_alpha_to_thirty_five_percent() {
+        let _restore = RestoreTheme(theme::active_theme());
+        for id in ThemeId::ALL {
+            set_active_theme(*id);
+            for tone in [
+                RoleTone::Muted,
+                RoleTone::Normal,
+                RoleTone::Active,
+                RoleTone::Ghost,
+            ] {
+                let color = tone.color();
+                let base = tone.base_color();
+                assert_eq!(base.r, color.r, "{id:?} {tone:?} red");
+                assert_eq!(base.g, color.g, "{id:?} {tone:?} green");
+                assert_eq!(base.b, color.b, "{id:?} {tone:?} blue");
+                let base_alpha = base.a;
+                let tone_alpha = color.a;
+                assert!(
+                    (base_alpha - tone_alpha * 0.35).abs() < 1e-5,
+                    "{id:?} {tone:?} alpha {base_alpha} should be 35% of {tone_alpha}"
+                );
+                assert!(color.a > 0.0, "{id:?} {tone:?}");
+                assert!(base.a < color.a, "{id:?} {tone:?} base should be quieter");
+            }
         }
     }
 
@@ -364,6 +546,55 @@ mod tests {
                 assert_ne!(painted, surface);
             }
         }
+    }
+
+    const TOP_ACTIVE_POINTS: &str = "points=\"4 4 4.003 28.045 9 23 9 9 23 9 28.045 4.003 4 4\"";
+    const MID_ACTIVE_POINTS: &str = "points=\"25 4 4 25 4 30 9 30 30 9 30 4 25 4\"";
+    const BOT_ACTIVE_POINTS: &str =
+        "points=\"29.997 5.955 25 11 25 25 11 25 5.955 29.997 30 30 29.997 5.955\"";
+    const TOP_BASE_PATH: &str = "d=\"M21,14H14v7h7V14Zm5-3V26L11.014,26l-4,4H30V7.016Z\"";
+    const MID_BASE_PATH: &str =
+        "d=\"M30,12.968l-4.008,4L26,26H17l-4,4H30ZM16.979,8L21,4H4V20.977L8,17,8,8h8.981Z\"";
+    const BOT_BASE_PATH: &str = "d=\"M13,20h7V13H13v7ZM4,4V26.984l3.955-4L8,8,22.986,8l4-4H4Z\"";
+
+    fn asset_svg(path: &str) -> String {
+        let bytes = Assets
+            .load(path)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{path} missing from Assets"));
+        String::from_utf8(bytes.into_owned()).unwrap_or_else(|_| panic!("{path} is not UTF-8"))
+    }
+
+    fn assert_flat_role_mask(path: &str, svg: &str) {
+        assert!(svg.starts_with("<svg"), "{path}");
+        assert!(svg.contains("currentColor"), "{path}");
+        assert!(!svg.contains('#'), "{path} still has a hex color");
+        assert!(
+            svg.contains("viewBox=\"0 0 34 34\""),
+            "{path} changed viewBox"
+        );
+        assert!(svg.contains("width=\"34\""), "{path}");
+        assert!(svg.contains("height=\"34\""), "{path}");
+        assert!(
+            !svg.contains("opacity"),
+            "{path} must stay a flat mask; GPUI applies the layer alpha"
+        );
+    }
+
+    fn svg_geometry(svg: &str) -> String {
+        let mut geometry = String::new();
+        for key in ["d=\"", "points=\""] {
+            let mut rest = svg;
+            while let Some(start) = rest.find(key) {
+                let value = &rest[start + key.len()..];
+                let end = value.find('"').expect("unterminated svg attribute");
+                geometry.push_str(&value[..end]);
+                geometry.push('|');
+                rest = &value[end..];
+            }
+        }
+        assert!(!geometry.is_empty(), "svg has no path or polygon geometry");
+        geometry
     }
 
     fn opaque_hex(color: Rgba) -> u32 {

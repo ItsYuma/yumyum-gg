@@ -1942,7 +1942,7 @@ fn spine(row: &yumyum_core::LiveLaneRow, row_h: f32) -> AnyElement {
                 .child(
                     div()
                         .id(("live-lane-role", usize::from(row.role.ugg_int())))
-                        .w(px(54.))
+                        .w(px(60.))
                         .h(px(38.))
                         .min_w(px(0.))
                         .flex_shrink_0()
@@ -1956,10 +1956,11 @@ fn spine(row: &yumyum_core::LiveLaneRow, row_h: f32) -> AnyElement {
                         .justify_center()
                         .gap(px(4.))
                         .tooltip(role_name_tooltip(row.role))
-                        .child(role_icon(row.role, RoleIconSize::Sm, RoleTone::Muted))
+                        .child(role_icon(row.role, RoleIconSize::Md, RoleTone::Muted))
                         .child(
                             div()
                                 .min_w(px(0.))
+                                .flex_shrink_0()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::BOLD)
                                 .whitespace_nowrap()

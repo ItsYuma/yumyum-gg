@@ -144,6 +144,10 @@ static ROLE_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/roles/position-top.svg"),
     ),
     (
+        "roles/position-top-base.svg",
+        include_bytes!("../../../assets/roles/position-top-base.svg"),
+    ),
+    (
         "roles/position-jungle.svg",
         include_bytes!("../../../assets/roles/position-jungle.svg"),
     ),
@@ -152,8 +156,16 @@ static ROLE_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/roles/position-middle.svg"),
     ),
     (
+        "roles/position-middle-base.svg",
+        include_bytes!("../../../assets/roles/position-middle-base.svg"),
+    ),
+    (
         "roles/position-bottom.svg",
         include_bytes!("../../../assets/roles/position-bottom.svg"),
+    ),
+    (
+        "roles/position-bottom-base.svg",
+        include_bytes!("../../../assets/roles/position-bottom-base.svg"),
     ),
     (
         "roles/position-utility.svg",
