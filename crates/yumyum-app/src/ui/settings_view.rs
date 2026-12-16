@@ -14,6 +14,7 @@ use crate::ui::text_input::TextInput;
 use crate::update::{self, UpdatePhase};
 
 pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let capturing = view.live_hotkey_capture;
     let model = {
         let state = view.state.read(cx);
         SettingsModel {
@@ -46,6 +47,7 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             live_overlay: state.config.live_overlay_enabled,
             live_overlay_mode: state.config.live_overlay_mode,
             live_hotkey: state.config.live_overlay_hotkey.display(),
+            capturing,
             auto_runes: state.config.auto_import_runes,
             auto_items: state.config.auto_import_items,
             auto_spells: state.config.auto_import_spells,
@@ -134,6 +136,7 @@ struct SettingsModel {
     live_overlay: bool,
     live_overlay_mode: LiveOverlayMode,
     live_hotkey: String,
+    capturing: bool,
     auto_runes: bool,
     auto_items: bool,
     auto_spells: bool,
@@ -1088,6 +1091,21 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
                     .flex_wrap()
                     .gap(px(8.))
                     .child(shadcn::keycap(model.live_hotkey.clone()))
+                    .child(shadcn::button_sm_opts(
+                        "live-hotkey-record",
+                        if model.capturing {
+                            "Press shortcut…"
+                        } else {
+                            "Record shortcut"
+                        },
+                        None,
+                        ButtonVariant::Secondary,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.live_hotkey_capture = true;
+                            cx.notify();
+                        }),
+                    ))
                     .child(shadcn::button_sm_opts(
                         "live-hotkey-reset",
                         "Reset Ctrl+Shift+L",

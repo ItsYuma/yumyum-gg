@@ -98,6 +98,7 @@ struct AppShell {
     rect_key: Option<RectKey>,
     gold_shown: bool,
     build_shown: bool,
+    live_shown: bool,
     opening_main: bool,
     want_main: bool,
     hibernated: bool,
@@ -118,6 +119,8 @@ struct RectKey {
     has_anchor: bool,
     gold_hwnd: isize,
     build_hwnd: isize,
+    live_hwnd: isize,
+    live_scale_bits: u32,
     scoreboard_scale_bits: u32,
     scoreboard_offset_x: i32,
     scoreboard_offset_y: i32,
@@ -150,6 +153,7 @@ impl AppShell {
             rect_key: None,
             gold_shown: false,
             build_shown: false,
+            live_shown: false,
             opening_main: false,
             want_main: false,
             hibernated: false,
@@ -388,13 +392,14 @@ impl AppShell {
     }
 
     fn sync_overlays(&mut self, cx: &mut Context<Self>) {
-        let (plan, scoreboard_scale, scoreboard_offset_x, scoreboard_offset_y) = {
+        let (plan, scoreboard_scale, scoreboard_offset_x, scoreboard_offset_y, live_scale) = {
             let state = self.state.read(cx);
             (
                 state.overlay_plan(),
                 state.config.scoreboard_scale,
                 state.config.scoreboard_offset_x,
                 state.config.scoreboard_offset_y,
+                state.config.live_overlay_scale,
             )
         };
         let gold_hwnd = self.gold_hwnd.load(Ordering::Acquire);
@@ -404,7 +409,9 @@ impl AppShell {
             plan.anchor,
             gold_hwnd,
             build_hwnd,
+            live_hwnd,
             scoreboard_scale,
+            live_scale,
             scoreboard_offset_x,
             scoreboard_offset_y,
         );
@@ -444,7 +451,7 @@ impl AppShell {
                         });
                     }
                     if live_hwnd != 0 {
-                        let scale = (rect.height as f32 / 1080.0).max(0.5);
+                        let scale = (rect.height as f32 / 1080.0).max(0.5) * live_scale.max(0.5);
                         let width = (LIVE_OVERLAY_WIDTH * scale).round() as i32;
                         let height = (LIVE_OVERLAY_HEIGHT * scale).round() as i32;
                         let x = rect.left + (rect.width - width) / 2;
@@ -482,6 +489,7 @@ impl AppShell {
             }
             self.gold_shown = plan.anchor.is_some() && plan.gold_show;
             self.build_shown = plan.anchor.is_some() && plan.build_show;
+            self.live_shown = plan.anchor.is_some() && plan.live_show;
         } else if plan.anchor.is_some() {
             if self.gold_shown != plan.gold_show && gold_hwnd != 0 {
                 ops.push(Win32OverlayOp::SetVisible {
@@ -497,11 +505,12 @@ impl AppShell {
                 });
                 self.build_shown = plan.build_show;
             }
-            if live_hwnd != 0 {
+            if self.live_shown != plan.live_show && live_hwnd != 0 {
                 ops.push(Win32OverlayOp::SetVisible {
                     hwnd: live_hwnd,
                     visible: plan.live_show,
                 });
+                self.live_shown = plan.live_show;
             }
         }
         if !ops.is_empty() {
@@ -552,11 +561,14 @@ fn rect_key(
     anchor: Option<yumyum_core::LeagueWindowRect>,
     gold_hwnd: isize,
     build_hwnd: isize,
+    live_hwnd: isize,
     scoreboard_scale: f32,
+    live_scale: f32,
     scoreboard_offset_x: i32,
     scoreboard_offset_y: i32,
 ) -> RectKey {
     let scoreboard_scale_bits = scoreboard_scale.to_bits();
+    let live_scale_bits = live_scale.to_bits();
     match anchor {
         Some(rect) => RectKey {
             anchor_left: rect.left,
@@ -567,6 +579,8 @@ fn rect_key(
             has_anchor: true,
             gold_hwnd,
             build_hwnd,
+            live_hwnd,
+            live_scale_bits,
             scoreboard_scale_bits,
             scoreboard_offset_x,
             scoreboard_offset_y,
@@ -580,6 +594,8 @@ fn rect_key(
             has_anchor: false,
             gold_hwnd,
             build_hwnd,
+            live_hwnd,
+            live_scale_bits,
             scoreboard_scale_bits,
             scoreboard_offset_x,
             scoreboard_offset_y,

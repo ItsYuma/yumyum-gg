@@ -55,6 +55,7 @@ pub struct LiveSession {
     pub request: u64,
     pub hints: Vec<AllyLaneHint>,
     pub meta: Option<DraftMetaTable>,
+    pub rate_limit_secs: Option<u64>,
 }
 
 impl LiveSession {
@@ -74,6 +75,7 @@ impl LiveSession {
             request: 0,
             hints: Vec::new(),
             meta: None,
+            rate_limit_secs: None,
         }
     }
 
@@ -127,15 +129,21 @@ impl LiveSession {
         }
         match update {
             LiveFetchUpdate::Spectator(game) => {
+                let previous = self.roster.clone();
                 let mut roster = LiveRoster::from_spectator(
                     &game,
                     self.local_puuid.as_deref(),
                     &self.hints,
                     self.meta.as_ref(),
                 );
+                if let Some(previous) = previous.as_ref() {
+                    roster.preserve_enemy_fixes(previous);
+                }
+                roster.refresh_enemy_stamps(now_ms());
                 roster.screen = LiveScreen::Loading;
                 self.screen = LiveScreen::Loading;
                 self.notice = None;
+                self.rate_limit_secs = None;
                 self.roster = Some(roster);
             }
             LiveFetchUpdate::Rank {
@@ -170,6 +178,7 @@ impl LiveSession {
                     }
                     if status == FetchCellStatus::Ready {
                         roster.reinfer_enemies(meta.as_ref());
+                        roster.refresh_enemy_stamps(now_ms());
                     }
                 }
                 self.recount();
@@ -196,6 +205,7 @@ impl LiveSession {
             LiveFetchUpdate::RateLimited {
                 retry_after_secs, ..
             } => {
+                self.rate_limit_secs = Some(retry_after_secs);
                 if let Some(roster) = self.roster.as_mut() {
                     roster.rate_limit_secs = Some(retry_after_secs);
                     roster.recount();
@@ -238,12 +248,14 @@ impl LiveSession {
     pub fn swap_enemy(&mut self, left: Role, right: Role) {
         if let Some(roster) = self.roster.as_mut() {
             roster.enemy_board.swap_roles(left, right);
+            roster.refresh_enemy_stamps(now_ms());
         }
     }
 
     pub fn nudge_enemy(&mut self, role: Role, delta: i32) {
         if let Some(roster) = self.roster.as_mut() {
             roster.enemy_board.nudge(role, delta);
+            roster.refresh_enemy_stamps(now_ms());
         }
     }
 
@@ -251,6 +263,7 @@ impl LiveSession {
         if let Some(roster) = self.roster.as_mut() {
             let baseline = roster.enemy_baseline.clone();
             roster.enemy_board.reset_from(&baseline);
+            roster.refresh_enemy_stamps(now_ms());
         }
     }
 }

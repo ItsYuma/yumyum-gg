@@ -12,8 +12,8 @@ mod theme;
 mod ui;
 mod update;
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::{RwLock, mpsc, watch};
 use yumyum_core::{
@@ -24,7 +24,7 @@ use yumyum_riot::{
     DataDragonClient, parse_champion_catalog_json, parse_item_catalog_json, spawn_riot_supervisor,
 };
 use yumyum_storage::Storage;
-use yumyum_win32::{spawn_hotkey_listener, spawn_league_window_tracker};
+use yumyum_win32::{spawn_hotkey_listener_with, spawn_league_window_tracker};
 
 use crate::shell::{LaunchArgs, PlatformIo};
 use crate::state::{AppDeps, AppEvent};
@@ -111,13 +111,16 @@ fn boot() -> anyhow::Result<()> {
     let is_league_focused = Arc::new(AtomicBool::new(false));
     let hold_enabled = Arc::new(AtomicBool::new(initial_hold(&config)));
     let hotkey_tx = runtime_tx.clone();
-    let hotkeys = spawn_hotkey_listener(
+    let live_hotkey = Arc::new(Mutex::new(config.live_overlay_hotkey.clone()));
+    let hotkeys = spawn_hotkey_listener_with(
         Arc::clone(&is_league_focused),
         Arc::clone(&hold_enabled),
+        Arc::clone(&live_hotkey),
         move |hotkey| {
             let _ = hotkey_tx.try_send(AppRuntimeEvent::HotkeyTriggered(hotkey));
         },
     );
+    let hotkey_wake = hotkeys.wake();
     let window_tx = runtime_tx;
     let tracker = spawn_league_window_tracker(move |rect| {
         let _ = window_tx.try_send(AppRuntimeEvent::LeagueWindowChanged(rect));
@@ -139,6 +142,8 @@ fn boot() -> anyhow::Result<()> {
             icons,
             config,
             patch,
+            live_hotkey,
+            hotkey_wake,
         },
         events: ui_rx,
         runtime_events: runtime_rx,

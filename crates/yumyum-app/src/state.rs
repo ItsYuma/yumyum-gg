@@ -2,7 +2,7 @@
 //! The GPUI task applies an event and calls `cx.notify` when something visible changed.
 
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 
 use crate::matrix_io::{self, MatrixFetchFailure};
 use gpui::Context;
@@ -381,6 +381,8 @@ pub(crate) struct AppDeps {
     pub icons: IconStore,
     pub config: AppConfig,
     pub patch: String,
+    pub live_hotkey: Arc<Mutex<yumyum_core::HotkeyChord>>,
+    pub hotkey_wake: yumyum_win32::HotkeyWake,
 }
 
 pub(crate) struct AppState {
@@ -396,6 +398,8 @@ pub(crate) struct AppState {
     pub config_tx: watch::Sender<AppConfig>,
     rt: Handle,
     ui_tx: mpsc::Sender<AppEvent>,
+    live_hotkey: Arc<Mutex<yumyum_core::HotkeyChord>>,
+    hotkey_wake: yumyum_win32::HotkeyWake,
 
     pub active_tab: AppTab,
     pub active_game: GameId,
@@ -542,6 +546,8 @@ impl AppState {
             icons,
             config,
             patch,
+            live_hotkey,
+            hotkey_wake,
         } = deps;
         let recent_searches = storage
             .get_recent_searches(config.active_game, 8)
@@ -571,6 +577,8 @@ impl AppState {
             config_tx,
             rt,
             ui_tx,
+            live_hotkey,
+            hotkey_wake,
             active_tab: AppTab::Profile,
             active_game,
             client_game: active_game,
@@ -1463,9 +1471,10 @@ impl AppState {
     }
 
     pub fn set_live_hotkey(&mut self, chord: yumyum_core::HotkeyChord, cx: &mut Context<Self>) {
-        match chord.validate() {
+        match yumyum_win32::publish_live_chord(&self.live_hotkey, chord) {
             Ok(chord) => {
                 self.config.live_overlay_hotkey = chord;
+                self.hotkey_wake.notify();
                 self.settings_status = Some(format!(
                     "Live overlay hotkey set to {}.",
                     self.config.live_overlay_hotkey.display()
@@ -1480,6 +1489,12 @@ impl AppState {
             }
         }
         self.finish(Change::Desktop, cx);
+    }
+
+    pub fn clear_live_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.live.open_lane.take().is_some() {
+            self.finish(Change::Desktop, cx);
+        }
     }
 
     fn sync_live_phase(&mut self, phase: GameflowPhase) {
@@ -1518,6 +1533,39 @@ impl AppState {
         }
     }
 
+    fn absorb_lcd_roster(&mut self, snapshot: &LiveGameState) {
+        if self.live.demo.is_some() {
+            return;
+        }
+        if let Some(roster) = self.live.roster.as_mut() {
+            if !roster.lcd_fallback {
+                roster.confirm_lcd_positions(snapshot);
+            }
+            return;
+        }
+        if self.live.fetching {
+            return;
+        }
+        let in_game = matches!(
+            self.gameflow_phase,
+            GameflowPhase::GameStart | GameflowPhase::InProgress | GameflowPhase::Reconnect
+        );
+        let blocked = self.provider.riot_api().is_none()
+            || matches!(
+                self.live.screen,
+                yumyum_core::LiveScreen::Error | yumyum_core::LiveScreen::Partial
+            );
+        if !in_game && !blocked {
+            return;
+        }
+        if let Some(roster) = yumyum_core::roster_from_lcd(snapshot, self.search_region) {
+            self.live.screen = roster.screen;
+            self.live.notice =
+                Some("In-game client roster. Rank and match history need the Riot API.".into());
+            self.live.roster = Some(roster);
+        }
+    }
+
     fn queue_live_roster(&mut self) {
         if self.live.demo.is_some() {
             return;
@@ -1544,10 +1592,13 @@ impl AppState {
             self.live.notice = Some("Connect to the League client or open a profile first.".into());
             return;
         };
-        self.live.local_puuid = self
-            .current_profile
-            .as_ref()
-            .and_then(|profile| profile.puuid.clone());
+        self.live.local_puuid = self.current_profile.as_ref().and_then(|profile| {
+            yumyum_core::matching_profile_puuid(
+                &riot_id,
+                &profile.riot_id,
+                profile.puuid.as_deref().unwrap_or(""),
+            )
+        });
         self.live.hints = self
             .last_draft_snapshot
             .as_ref()
@@ -3125,6 +3176,7 @@ impl AppState {
             }
             AppRuntimeEvent::LiveGameUpdated { state, gold_diff } => {
                 self.using_preview_samples = false;
+                self.absorb_lcd_roster(&state);
                 self.live_state = Some(state);
                 self.gold_diff = gold_diff;
                 self.recompute_build_progress();
@@ -5026,7 +5078,7 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
         champion_pool: pool,
         tags: vec![
             PlayerTag {
-                label: "Hot Streak (3W)".into(),
+                label: "3W streak".into(),
                 tooltip: "Won the last 3 ranked games".into(),
                 sentiment: TagSentiment::Positive,
             },
@@ -5034,11 +5086,6 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
                 label: "Ahri Main".into(),
                 tooltip: "64.6% win rate over 48 games".into(),
                 sentiment: TagSentiment::Positive,
-            },
-            PlayerTag {
-                label: "High CS (7.6/m)".into(),
-                tooltip: "Consistently out-farms lane opponents".into(),
-                sentiment: TagSentiment::Neutral,
             },
         ],
         source_label: "Demo Snapshot".into(),

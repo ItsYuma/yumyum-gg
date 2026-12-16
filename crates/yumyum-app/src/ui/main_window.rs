@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, CursorStyle, Entity, FontWeight, IntoElement, MouseButton, ObjectFit,
-    Render, Subscription, Window, WindowControlArea, div, img, prelude::*, px,
+    AnyElement, Context, CursorStyle, Entity, FocusHandle, FontWeight, IntoElement, MouseButton,
+    ObjectFit, Render, Subscription, Window, WindowControlArea, div, img, prelude::*, px,
 };
 use rustc_hash::FxHashMap;
 use yumyum_core::{GameId, GameflowPhase, RiotId, Role};
@@ -144,6 +144,28 @@ pub(crate) fn build_omni_items(
     items
 }
 
+fn chord_from_keystroke(stroke: &gpui::Keystroke) -> Option<yumyum_core::HotkeyChord> {
+    let token = stroke
+        .key_char
+        .clone()
+        .unwrap_or_else(|| stroke.key.clone());
+    let mut chars = token.chars();
+    let key = chars.next()?;
+    if chars.next().is_some() || !key.is_ascii_alphanumeric() {
+        return None;
+    }
+    let ctrl = stroke.modifiers.control || stroke.modifiers.platform;
+    if !ctrl && !stroke.modifiers.shift && !stroke.modifiers.alt {
+        return None;
+    }
+    Some(yumyum_core::HotkeyChord {
+        ctrl,
+        shift: stroke.modifiers.shift,
+        alt: stroke.modifiers.alt,
+        key,
+    })
+}
+
 pub struct MainWindowView {
     pub state: Entity<AppState>,
     pub search_input: Entity<TextInput>,
@@ -170,6 +192,8 @@ pub struct MainWindowView {
     pub live_menu_lane: Option<Role>,
     pub live_menu_swap: bool,
     pub live_hotkey_capture: bool,
+    live_keys_armed: bool,
+    pub focus: FocusHandle,
     active_image_cache_tab: AppTab,
     image_cache: Entity<gpui::RetainAllImageCache>,
     #[allow(dead_code)]
@@ -346,12 +370,55 @@ impl MainWindowView {
             live_menu_lane: None,
             live_menu_swap: false,
             live_hotkey_capture: false,
+            live_keys_armed: false,
+            focus: cx.focus_handle(),
             active_image_cache_tab: initial_tab,
             image_cache,
             input_sync: None,
         };
         view.install_sync(cx);
         view
+    }
+
+    fn on_app_key(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if self.live_hotkey_capture {
+            if key == "escape" {
+                self.live_hotkey_capture = false;
+                cx.notify();
+                return;
+            }
+            if let Some(chord) = chord_from_keystroke(&event.keystroke) {
+                self.live_hotkey_capture = false;
+                self.state
+                    .update(cx, |state, cx| state.set_live_hotkey(chord, cx));
+            }
+            return;
+        }
+        let on_live = self.state.read(cx).active_tab == AppTab::LiveGame;
+        if !on_live {
+            return;
+        }
+        if key == "escape" {
+            self.live_menu_lane = None;
+            self.live_drag_lane = None;
+            self.live_drag_hover = None;
+            self.live_drag_active = false;
+            self.state
+                .update(cx, |state, cx| state.clear_live_drawer(cx));
+            cx.notify();
+            return;
+        }
+        if event.keystroke.modifiers.alt && (key == "up" || key == "down") {
+            let lane = self
+                .live_menu_lane
+                .or_else(|| self.state.read(cx).live.open_lane);
+            if let Some(lane) = lane {
+                let delta = if key == "up" { -1 } else { 1 };
+                self.state
+                    .update(cx, |state, cx| state.nudge_live_lane(lane, delta, cx));
+            }
+        }
     }
 
     fn install_sync(&mut self, cx: &mut Context<Self>) {
@@ -587,10 +654,24 @@ impl Render for MainWindowView {
             None
         };
 
+        if snapshot.tab == AppTab::LiveGame && !self.live_keys_armed {
+            self.live_keys_armed = true;
+            self.focus.focus(window, cx);
+        }
+        if snapshot.tab != AppTab::LiveGame {
+            self.live_keys_armed = false;
+        }
+        if self.live_hotkey_capture {
+            self.focus.focus(window, cx);
+        }
+
         gpui::image_cache(self.image_cache.clone())
             .size_full()
             .child(
                 div()
+                    .id("app-root")
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(MainWindowView::on_app_key))
                     .relative()
                     .flex()
                     .flex_col()

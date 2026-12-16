@@ -1,6 +1,11 @@
 //! Transparent click-through HUD strips. They repaint only when `AppState` notifies.
 
-use gpui::{Context, Entity, Render, Rgba, Subscription, Window, div, prelude::*, px, rgb};
+use std::path::PathBuf;
+
+use gpui::{
+    AnyElement, Context, Entity, FontWeight, ObjectFit, Render, Rgba, Subscription, Window, div,
+    img, prelude::*, px, rgb,
+};
 use yumyum_core::{
     AppConfig, BuildRowHighlight, GoldDiffSnapshot, LiveBenchmark, LiveWinProbability,
     SkillAndTrinketAdvice, TrinketSwapHint,
@@ -725,14 +730,13 @@ impl Render for LiveOverlayView {
                     .filter_map(|row| {
                         let ally = roster.allies.get(row.ally_index)?;
                         let enemy = roster.enemies.get(row.enemy_index)?;
-                        Some((
-                            yumyum_core::lane_label(row.role).to_string(),
-                            ally.riot_id.game_name.clone(),
-                            ally.champion_name.clone(),
-                            enemy.champion_name.clone(),
-                            enemy.is_hidden,
-                            row.fixed,
-                        ))
+                        Some(OverlayLane {
+                            lane: yumyum_core::lane_label(row.role).to_string(),
+                            fixed: row.fixed,
+                            dots: row.confidence.dots(),
+                            ally: overlay_seat(state, ally),
+                            enemy: overlay_seat(state, enemy),
+                        })
                     })
                     .collect::<Vec<_>>()
             });
@@ -741,78 +745,270 @@ impl Render for LiveOverlayView {
         div()
             .size_full()
             .flex()
-            .items_center()
-            .justify_center()
+            .flex_col()
+            .bg(theme::live_overlay_card())
+            .border_1()
+            .border_color(theme::live_overlay_border())
+            .text_color(theme::live_overlay_fg())
+            .overflow_hidden()
             .child(
                 div()
-                    .w(px(LIVE_OVERLAY_WIDTH))
-                    .h(px(LIVE_OVERLAY_HEIGHT))
-                    .rounded(px(12.))
-                    .bg(theme::live_overlay_card())
-                    .border_1()
-                    .border_color(theme::live_overlay_border())
+                    .h(px(36.))
+                    .px(px(12.))
+                    .flex_shrink_0()
                     .flex()
-                    .flex_col()
-                    .text_color(theme::live_overlay_fg())
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .h(px(38.))
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(t("Live")),
-                            )
-                            .child(crate::ui::shadcn::keycap(hotkey)),
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Live")),
                     )
-                    .children(rows.into_iter().map(|row| {
-                        div()
-                            .h(px(50.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .border_b_1()
-                            .border_color(theme::live_overlay_border())
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .child(t(format!("{}  {}", row.1, row.2))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(t(row.0)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .child(t(if row.4 {
-                                        format!("{}  Hidden", row.3)
-                                    } else {
-                                        row.3
-                                    })),
-                            )
-                    }))
+                    .child(crate::ui::shadcn::keycap(hotkey)),
+            )
+            .children(rows.into_iter().map(overlay_row))
+            .child(
+                div()
+                    .min_h(px(28.))
+                    .px(px(12.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(11.))
+                    .text_color(theme::live_overlay_muted())
                     .child(
                         div()
-                            .h(px(28.))
-                            .px(px(12.))
+                            .px(px(4.))
+                            .h(px(16.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(theme::live_overlay_border())
+                            .font_family(theme::cjk())
+                            .text_size(px(10.))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .text_size(px(11.))
-                            .text_color(theme::live_overlay_muted())
-                            .child(t(
-                                "推定  Enemy lanes inferred · dots = confidence · fix pairings in the Live tab",
-                            ))
-                            .child(t("Click-through")),
-                    ),
+                            .child(t("推定")),
+                    )
+                    .child(t(
+                        "Enemy lanes inferred · dots = confidence · fix pairings in the Live tab",
+                    ))
+                    .child(div().flex_1().min_w(px(0.)))
+                    .child(t("Click-through")),
             )
+    }
+}
+
+struct OverlayLane {
+    lane: String,
+    fixed: bool,
+    dots: u8,
+    ally: OverlaySeat,
+    enemy: OverlaySeat,
+}
+
+struct OverlaySeat {
+    hidden: bool,
+    name: String,
+    champion: String,
+    rank: String,
+    record: String,
+    icon: Option<PathBuf>,
+    kanji: Option<(&'static str, crate::theme::TagTone)>,
+    ticks: Vec<bool>,
+}
+
+fn overlay_seat(state: &AppState, player: &yumyum_core::LiveParticipant) -> OverlaySeat {
+    let rank = player
+        .rank
+        .as_ref()
+        .map(|rank| yumyum_core::format_short_rank(&rank.tier, &rank.division, rank.lp))
+        .unwrap_or_else(|| "—".into());
+    let record = if player.history_status == yumyum_core::FetchCellStatus::Ready {
+        let games = player.games_on_champion;
+        let wr = if games == 0 {
+            0
+        } else {
+            ((player.champ_wins as f32 / games as f32) * 100.0).round() as u32
+        };
+        format!("{games}g {wr}%")
+    } else {
+        "—".into()
+    };
+    OverlaySeat {
+        hidden: player.is_hidden,
+        name: player.riot_id.game_name.clone(),
+        champion: player.champion_name.clone(),
+        rank,
+        record,
+        icon: champion_icon(state, player.champion_id, &player.champion_name),
+        kanji: player.stamps.first().map(|stamp| {
+            (
+                stamp.kanji,
+                match stamp.tone {
+                    yumyum_core::HankoTone::Primary => crate::theme::TagTone::Primary,
+                    yumyum_core::HankoTone::Warning => crate::theme::TagTone::Warning,
+                    yumyum_core::HankoTone::Positive => crate::theme::TagTone::Positive,
+                    yumyum_core::HankoTone::Danger => crate::theme::TagTone::Danger,
+                    yumyum_core::HankoTone::Gold => crate::theme::TagTone::Gold,
+                    yumyum_core::HankoTone::Neutral => crate::theme::TagTone::Neutral,
+                },
+            )
+        }),
+        ticks: player.last_10.clone(),
+    }
+}
+
+fn champion_icon(state: &AppState, id: u32, name: &str) -> Option<PathBuf> {
+    if id == 0 {
+        return None;
+    }
+    let catalog = state
+        .champ_catalog
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    crate::icons::resolve_champion_key(&catalog, id, name)
+        .and_then(|key| state.icons.path(&crate::icons::IconKey::Champion(key)))
+}
+
+fn overlay_row(row: OverlayLane) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h(px(48.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .border_b_1()
+        .border_color(theme::live_overlay_border())
+        .child(overlay_half(&row.ally, false))
+        .child(overlay_spine(&row))
+        .child(overlay_half(&row.enemy, true))
+        .into_any_element()
+}
+
+fn overlay_spine(row: &OverlayLane) -> AnyElement {
+    div()
+        .w(px(44.))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::BOLD)
+                .child(t(row.lane.clone())),
+        )
+        .child(if row.fixed {
+            div()
+                .w(px(5.))
+                .h(px(5.))
+                .rounded(px(1.))
+                .bg(theme::primary())
+        } else {
+            overlay_dots(row.dots)
+        })
+        .into_any_element()
+}
+
+fn overlay_dots(filled: u8) -> gpui::Div {
+    let mut row = div().flex().items_center().gap(px(3.));
+    for index in 0..3 {
+        let on = index < filled;
+        row = row.child(div().w(px(4.)).h(px(4.)).rounded(px(2.)).bg(if on {
+            theme::live_overlay_fg()
+        } else {
+            theme::live_overlay_border()
+        }));
+    }
+    row
+}
+
+fn overlay_half(seat: &OverlaySeat, enemy: bool) -> AnyElement {
+    let mut half = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .overflow_hidden();
+    if enemy {
+        half = half.flex_row_reverse();
+    }
+    half = half.child(overlay_icon(seat.icon.clone()));
+    let mut text = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .overflow_hidden();
+    if enemy {
+        text = text.items_end();
+    }
+    if seat.hidden {
+        text = text
+            .child(overlay_line(&seat.champion, true))
+            .child(overlay_line("Hidden", false));
+    } else {
+        let headline = if seat.name.is_empty() {
+            seat.champion.clone()
+        } else {
+            format!("{} · {}", seat.name, seat.champion)
+        };
+        text = text
+            .child(overlay_line(&headline, true))
+            .child(overlay_line(
+                &format!("{} · {}", seat.rank, seat.record),
+                false,
+            ));
+        if let Some((kanji, tone)) = seat.kanji {
+            text = text.child(crate::ui::shadcn::hanko_stamp_sm(kanji, tone));
+        } else if !seat.ticks.is_empty() {
+            text = text.child(crate::ui::shadcn::last_10_ticks(&seat.ticks));
+        }
+    }
+    half.child(text).into_any_element()
+}
+
+fn overlay_line(text: &str, strong: bool) -> AnyElement {
+    div()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .text_ellipsis()
+        .whitespace_nowrap()
+        .text_size(px(if strong { 12.0 } else { 11.0 }))
+        .font_weight(if strong {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if strong {
+            theme::live_overlay_fg()
+        } else {
+            theme::live_overlay_muted()
+        })
+        .child(t(text.to_string()))
+        .into_any_element()
+}
+
+fn overlay_icon(path: Option<PathBuf>) -> AnyElement {
+    let tile = div()
+        .w(px(28.))
+        .h(px(28.))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .overflow_hidden()
+        .bg(theme::live_overlay_border());
+    match path {
+        Some(path) => tile
+            .child(img(path).size_full().object_fit(ObjectFit::Cover))
+            .into_any_element(),
+        None => tile.into_any_element(),
     }
 }
