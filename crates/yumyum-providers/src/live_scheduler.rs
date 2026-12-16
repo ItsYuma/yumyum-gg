@@ -336,11 +336,11 @@ async fn enrich_player<S: LiveDataSource + Clone + 'static>(
             let _ = tx
                 .send(LiveFetchUpdate::History {
                     puuid: puuid.to_string(),
-                    window: summarize_ranked_window(0, &[]),
+                    window: summarize_ranked_window(champion_id, &[]),
                     status: FetchCellStatus::Unavailable,
                 })
                 .await;
-            return true;
+            return fetch_mastery(source, plan, puuid, champion_id, tx, stop).await;
         }
     };
     let mut rows = Vec::new();
@@ -356,28 +356,67 @@ async fn enrich_player<S: LiveDataSource + Clone + 'static>(
         let stop = Arc::clone(stop);
         tasks.spawn(async move {
             let Ok(permit) = semaphore.acquire_owned().await else {
-                return None;
+                return MatchLoad::Miss;
             };
             if stop.load(Ordering::Relaxed) {
                 drop(permit);
-                return None;
+                return MatchLoad::Miss;
             }
             let loaded = load_match(&source, storage.as_ref(), region, &match_id).await;
             drop(permit);
-            loaded.ok().flatten()
+            match loaded {
+                Ok(Some(body)) => MatchLoad::Body(body),
+                Ok(None) => MatchLoad::Miss,
+                Err(RiotApiError::RateLimited { retry_after_secs }) => {
+                    MatchLoad::Limited(retry_after_secs)
+                }
+                Err(_) => MatchLoad::Miss,
+            }
         });
     }
+    let mut limited_for = None;
     while let Some(joined) = tasks.join_next().await {
-        let Ok(Some(body)) = joined else {
-            continue;
-        };
-        let catalog = plan
-            .catalog
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(summary) = parse_lol_match(&body, puuid, plan.region, &catalog) {
-            rows.push(row_from_summary(&summary));
+        match joined {
+            Ok(MatchLoad::Body(body)) => {
+                let catalog = plan
+                    .catalog
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(summary) = parse_lol_match(&body, puuid, plan.region, &catalog) {
+                    rows.push(row_from_summary(&summary));
+                }
+            }
+            Ok(MatchLoad::Limited(retry_after_secs)) => {
+                limited_for = Some(retry_after_secs);
+                stop.store(true, Ordering::Relaxed);
+            }
+            _ => {}
         }
+    }
+    if let Some(retry_after_secs) = limited_for {
+        let _ = tx
+            .send(LiveFetchUpdate::RateLimited {
+                retry_after_secs,
+                incomplete: 1,
+            })
+            .await;
+        let _ = tx
+            .send(LiveFetchUpdate::History {
+                puuid: puuid.to_string(),
+                window: summarize_ranked_window(champion_id, &[]),
+                status: FetchCellStatus::Unavailable,
+            })
+            .await;
+        let _ = tx
+            .send(LiveFetchUpdate::Mastery {
+                puuid: puuid.to_string(),
+                level: None,
+                points: None,
+                known: false,
+                status: FetchCellStatus::Unavailable,
+            })
+            .await;
+        return false;
     }
     let window = summarize_ranked_window(champion_id, &rows);
     let _ = tx
@@ -390,6 +429,23 @@ async fn enrich_player<S: LiveDataSource + Clone + 'static>(
     if stop.load(Ordering::Relaxed) {
         return false;
     }
+    fetch_mastery(source, plan, puuid, champion_id, tx, stop).await
+}
+
+enum MatchLoad {
+    Body(Value),
+    Limited(u64),
+    Miss,
+}
+
+async fn fetch_mastery<S: LiveDataSource>(
+    source: &S,
+    plan: &LiveFetchPlan,
+    puuid: &str,
+    champion_id: u32,
+    tx: &mpsc::Sender<LiveFetchUpdate>,
+    stop: &Arc<AtomicBool>,
+) -> bool {
     match source.mastery(plan.region, puuid, champion_id).await {
         Ok(mastery) => {
             let (level, points, known) = match mastery {
@@ -499,6 +555,8 @@ mod tests {
         inflight: Arc<std::sync::atomic::AtomicUsize>,
         max_inflight: Arc<std::sync::atomic::AtomicUsize>,
         rate_limit_league: bool,
+        limit_matches: bool,
+        fail_ids: bool,
     }
 
     impl Mock {
@@ -508,6 +566,8 @@ mod tests {
                 inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 max_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 rate_limit_league,
+                limit_matches: false,
+                fail_ids: false,
             }
         }
 
@@ -599,6 +659,9 @@ mod tests {
             _queue: Option<u32>,
         ) -> Result<Vec<String>, RiotApiError> {
             self.note(&format!("ids:{puuid}"));
+            if self.fail_ids {
+                return Err(RiotApiError::Other("match ids unavailable".into()));
+            }
             Ok(vec!["SHARED".to_string()])
         }
 
@@ -609,6 +672,11 @@ mod tests {
         ) -> Result<Option<Value>, RiotApiError> {
             self.track().await;
             self.note(&format!("match:{match_id}"));
+            if self.limit_matches {
+                return Err(RiotApiError::RateLimited {
+                    retry_after_secs: 40,
+                });
+            }
             Ok(Some(serde_json::json!({"metadata": {"matchId": match_id}})))
         }
 
@@ -737,5 +805,81 @@ mod tests {
         }));
         assert_eq!(parsed, Some((7, 188234)));
         assert_eq!(mastery_from_json(&serde_json::json!({})), None);
+    }
+
+    fn plan() -> LiveFetchPlan {
+        LiveFetchPlan {
+            region: Region::Euw1,
+            puuid: "local".into(),
+            catalog: Arc::new(std::sync::RwLock::new(ChampionCatalog::default())),
+            storage: None,
+            meta: None,
+            hints: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn match_detail_rate_limit_does_not_mark_history_ready() {
+        let mut mock = Mock::fresh(false);
+        mock.limit_matches = true;
+        let (tx, mut rx) = mpsc::channel(64);
+        run_live_fetch(mock, plan(), tx).await;
+        let mut limited = false;
+        let mut history_unavailable = false;
+        let mut history_ready = false;
+        while let Ok(update) = rx.try_recv() {
+            match update {
+                LiveFetchUpdate::RateLimited {
+                    retry_after_secs: 40,
+                    ..
+                } => limited = true,
+                LiveFetchUpdate::History {
+                    status: FetchCellStatus::Unavailable,
+                    ..
+                } => history_unavailable = true,
+                LiveFetchUpdate::History {
+                    status: FetchCellStatus::Ready,
+                    ..
+                } => history_ready = true,
+                _ => {}
+            }
+        }
+        assert!(limited);
+        assert!(history_unavailable);
+        assert!(!history_ready);
+    }
+
+    #[tokio::test]
+    async fn match_id_failure_still_fetches_mastery() {
+        let mut mock = Mock::fresh(false);
+        mock.fail_ids = true;
+        let (tx, mut rx) = mpsc::channel(32);
+        let logged = mock.clone();
+        run_live_fetch(mock, plan(), tx).await;
+        let mut mastery = false;
+        let mut history_unavailable = false;
+        while let Ok(update) = rx.try_recv() {
+            match update {
+                LiveFetchUpdate::Mastery {
+                    status: FetchCellStatus::Ready,
+                    ..
+                } => mastery = true,
+                LiveFetchUpdate::History {
+                    status: FetchCellStatus::Unavailable,
+                    ..
+                } => history_unavailable = true,
+                _ => {}
+            }
+        }
+        assert!(history_unavailable);
+        assert!(mastery);
+        assert!(
+            logged
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("mastery:"))
+        );
     }
 }
