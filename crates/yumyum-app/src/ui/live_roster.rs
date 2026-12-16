@@ -1373,9 +1373,6 @@ fn player_half(
                 .min_w(px(0.))
                 .h(px(row_h))
                 .when(drag_source, |half| half.opacity(0.38))
-                .when(focused, |half| {
-                    half.border_1().border_color(theme::primary())
-                })
                 .hover(|style| style.bg(theme::row_hover_bg()))
                 .cursor(if enemy {
                     CursorStyle::OpenHand
@@ -1383,6 +1380,15 @@ fn player_half(
                     CursorStyle::PointingHand
                 })
         });
+    if focused {
+        half = half.relative().child(
+            div()
+                .absolute()
+                .inset_0()
+                .border_1()
+                .border_color(theme::primary()),
+        );
+    }
     if enemy && !enemy_drop {
         half = wire_enemy_drag(half, role, cx);
     }
@@ -1434,18 +1440,23 @@ fn player_half(
     if enemy_drop {
         return wire_enemy_drag(
             div()
+                .relative()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(row_h + drop_h))
-                .flex_shrink_0()
-                .bg(theme::drop_target_bg())
-                .border_1()
-                .border_dashed()
-                .border_color(theme::primary())
                 .overflow_hidden()
                 .cursor(CursorStyle::OpenHand)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(theme::drop_target_bg())
+                        .border_1()
+                        .border_dashed()
+                        .border_color(theme::primary()),
+                )
                 .child(swap_target_strip(lane, layout, drop_h))
                 .child(half),
             lane,
