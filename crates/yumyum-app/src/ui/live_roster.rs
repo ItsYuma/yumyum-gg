@@ -41,9 +41,9 @@ struct LiveVerticalDensity {
     drop_h: f32,
     legend_gap: f32,
     legend_min: f32,
-    /// Reserved legend block in the vertical budget. Compact keeps a 24px min
-    /// height and a 10.5px line, and still reserves 26px so that line cannot
-    /// push the footer past the window.
+    /// Reserved legend block in the vertical budget. Compact stacks two
+    /// ~15px lines with a 2px gap (32px of text) and reserves 34px so those
+    /// lines cannot push the footer past the window.
     legend_slot: f32,
     tab_pad_y: f32,
 }
@@ -65,8 +65,8 @@ fn live_vertical_density(viewport_h: f32) -> LiveVerticalDensity {
             row_h: 76.0,
             drop_h: 20.0,
             legend_gap: 4.0,
-            legend_min: 24.0,
-            legend_slot: 26.0,
+            legend_min: 32.0,
+            legend_slot: 34.0,
             tab_pad_y: 10.0,
         }
     } else {
@@ -2298,8 +2298,58 @@ fn drawer_center(row: &yumyum_core::LiveLaneRow) -> AnyElement {
         .into_any_element()
 }
 
+fn legend_mark() -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px(px(4.))
+        .h(px(16.))
+        .rounded(px(3.))
+        .border_1()
+        .border_dashed()
+        .border_color(theme::subtle_fg())
+        .font_family(theme::cjk())
+        .text_size(px(10.))
+        .flex()
+        .items_center()
+        .child(t("推定"))
+        .into_any_element()
+}
+
 fn legend(density: LiveVerticalDensity) -> AnyElement {
-    let compact = density.compact;
+    const INFERENCE: &str = "Enemy lane is inferred from Smite and recent role share. Dots show confidence: 3 high · 2 medium · 1 low.";
+    const DRAG: &str = "Drag an enemy row by its grip to fix a pairing, or right-click it.";
+
+    if density.compact {
+        // Two full lines at 10.5px (~15px each) plus a 2px gap. Each sentence
+        // fits on its own line at the 1020px content width, so nothing is
+        // ellipsized or clipped.
+        return div()
+            .min_h(px(density.legend_min))
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(2.))
+            .whitespace_normal()
+            .text_size(px(10.5))
+            .line_height(px(15.))
+            .text_color(theme::subtle_fg())
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(legend_mark())
+                    .child(div().min_w(px(0.)).flex_1().child(t(INFERENCE))),
+            )
+            .child(div().w_full().min_w(px(0.)).flex_shrink_0().child(t(DRAG)))
+            .into_any_element();
+    }
+
     div()
         .min_h(px(density.legend_min))
         .w_full()
@@ -2308,10 +2358,9 @@ fn legend(density: LiveVerticalDensity) -> AnyElement {
         .flex_shrink_0()
         .items_center()
         .overflow_hidden()
-        .when(!compact, |row| row.flex_wrap())
-        .gap(px(if compact { 8. } else { 12. }))
-        .text_size(px(if compact { 10.5 } else { 11.5 }))
-        .when(compact, |row| row.line_height(px(14.)))
+        .flex_wrap()
+        .gap(px(12.))
+        .text_size(px(11.5))
         .text_color(theme::subtle_fg())
         .child(
             div()
@@ -2320,46 +2369,11 @@ fn legend(density: LiveVerticalDensity) -> AnyElement {
                 .items_center()
                 .gap(px(6.))
                 .overflow_hidden()
-                .when(!compact, |row| row.flex_wrap())
-                .when(compact, |row| row.flex_shrink_1())
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(4.))
-                        .h(px(16.))
-                        .rounded(px(3.))
-                        .border_1()
-                        .border_dashed()
-                        .border_color(theme::subtle_fg())
-                        .font_family(theme::cjk())
-                        .text_size(px(10.))
-                        .flex()
-                        .items_center()
-                        .child(t("推定")),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .when(compact, |line| line.whitespace_nowrap().text_ellipsis())
-                        .child(t(
-                            "Enemy lane is inferred from Smite and recent role share. Dots show confidence: 3 high · 2 medium · 1 low.",
-                        )),
-                ),
+                .flex_wrap()
+                .child(legend_mark())
+                .child(div().min_w(px(0.)).overflow_hidden().child(t(INFERENCE))),
         )
-        .child(
-            div()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .when(compact, |line| {
-                    line.flex_shrink_1()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                })
-                .child(t(
-                    "Drag an enemy row by its grip to fix a pairing, or right-click it.",
-                )),
-        )
+        .child(div().min_w(px(0.)).overflow_hidden().child(t(DRAG)))
         .into_any_element()
 }
 
@@ -2713,14 +2727,15 @@ mod tests {
         assert_eq!(compact.row_h, 76.0);
         assert_eq!(compact.drop_h, 20.0);
         assert_eq!(compact.legend_gap, 4.0);
-        assert_eq!(compact.legend_min, 24.0);
-        assert_eq!(compact.legend_slot, 26.0);
+        // Two wrapped lines (~15px) plus a 2px gap. 32px of text, 34px reserved.
+        assert_eq!(compact.legend_min, 32.0);
+        assert_eq!(compact.legend_slot, 34.0);
         let available_660 = 660.0 - super::LIVE_TOP_BAR_H - compact.tab_pad_y * 2.0;
         assert_eq!(available_660, 596.0);
         let partial_660 = super::page_block_height(compact, true, false);
         let swap_660 = super::page_block_height(compact, false, true);
-        assert_eq!(partial_660, 560.0);
-        assert_eq!(swap_660, 546.0);
+        assert_eq!(partial_660, 568.0);
+        assert_eq!(swap_660, 554.0);
         assert!(
             partial_660 <= available_660,
             "{partial_660} > {available_660}"
