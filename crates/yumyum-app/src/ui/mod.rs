@@ -15,6 +15,7 @@ mod names;
 mod overlays;
 mod post_game_view;
 mod profile_view;
+pub mod role_icon;
 mod rune_editor;
 pub(crate) mod rune_matrix;
 mod settings_view;

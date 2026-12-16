@@ -24,6 +24,10 @@ use crate::ui::format::skill_priority;
 use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::main_window::MainWindowView;
 use crate::ui::names::summoner_spell_name;
+use crate::ui::role_icon::{
+    RoleIconSize, RoleTone, role_filter_chip, role_icon, role_icon_path, role_icon_with_tooltip,
+    role_name_tooltip,
+};
 use crate::ui::rune_matrix::{self, RuneMatrixMode};
 use crate::ui::shadcn::{self, ButtonVariant, SegmentTone};
 use crate::ui::t;
@@ -567,43 +571,16 @@ fn role_pills(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyElemen
     }
     shadcn::segmented(true)
         .children(Role::LANES.into_iter().enumerate().map(|(index, role)| {
-            let active = model.role == role;
-            let p = theme::palette();
-            div()
-                .id(("draft-role", index))
-                .h(px(24.))
-                .min_w(px(40.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .bg(if active {
-                    rgb(p.accent)
-                } else {
-                    theme::with_alpha(p.background, 0.0)
-                })
-                .text_color(if active {
-                    rgb(p.foreground)
-                } else {
-                    rgb(p.muted_foreground)
-                })
-                .hover(move |style| {
-                    if active {
-                        style
-                    } else {
-                        style.text_color(rgb(p.foreground))
-                    }
-                })
-                .cursor(CursorStyle::PointingHand)
-                .on_click(cx.listener(move |this, _, _, cx| {
+            role_filter_chip(
+                ("draft-role", index),
+                role,
+                role.short_label(),
+                model.role == role,
+                cx.listener(move |this, _, _, cx| {
                     this.state
                         .update(cx, |state, cx| state.set_draft_role(role, cx));
-                }))
-                .child(t(role.short_label()))
+                }),
+            )
         }))
         .into_any_element()
 }
@@ -1015,6 +992,17 @@ impl Render for DragSeatPreview {
     }
 }
 
+fn seat_role_tip_id(allies: bool, index: usize) -> gpui::ElementId {
+    gpui::ElementId::named_usize(
+        if allies {
+            "draft-seat-role-ally"
+        } else {
+            "draft-seat-role-enemy"
+        },
+        index,
+    )
+}
+
 fn draft_seat_id(allies: bool, role: Role, index: usize, aram: bool) -> gpui::ElementId {
     if aram {
         gpui::ElementId::named_usize("draft-seat", index + if allies { 0 } else { 8 })
@@ -1149,27 +1137,58 @@ fn seat_card(
             );
         }
     } else {
-        art_box = art_box.child(
+        let mark: AnyElement = if role_icon_path(role).is_some() {
+            role_icon(role, RoleIconSize::Lg, RoleTone::Ghost).into_any_element()
+        } else {
             div()
                 .text_size(px(20.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::subtle_fg())
-                .child(t("?")),
+                .child(t("?"))
+                .into_any_element()
+        };
+        art_box = art_box.child(
+            div()
+                .id(seat_role_tip_id(allies, index))
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(role_name_tooltip(role))
+                .child(mark),
         );
     }
 
+    let role_tone = if seat.is_local {
+        RoleTone::Active
+    } else {
+        RoleTone::Normal
+    };
     let role_row = div()
+        .w_full()
+        .min_w(px(0.))
         .flex()
+        .flex_shrink_0()
         .items_center()
         .justify_center()
-        .gap(px(3.))
-        .child(glyph(Glyph::for_role(role), 12., theme::muted_fg()))
+        .gap(px(6.))
+        .when(role_icon_path(role).is_some(), |row| {
+            row.child(role_icon_with_tooltip(
+                seat_role_tip_id(allies, index),
+                role,
+                RoleIconSize::Lg,
+                role_tone,
+            ))
+        })
         .when(show_role_text, |row| {
             row.child(
                 div()
+                    .min_w(px(0.))
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::muted_fg())
+                    .truncate()
                     .child(t(role_label)),
             )
         });
@@ -1177,6 +1196,7 @@ fn seat_card(
     let info_panel = div()
         .flex_1()
         .w_full()
+        .min_w(px(0.))
         .bg(theme::secondary())
         .px(px(6.))
         .flex()
@@ -1188,6 +1208,7 @@ fn seat_card(
             col.child(
                 div()
                     .w_full()
+                    .min_w(px(0.))
                     .text_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1212,23 +1233,17 @@ fn seat_card(
                     .child(t(wr_text)),
             )
         })
-        .when(!occupied, |col| {
+        .when(!occupied && show_role_text, |col| {
             col.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(3.))
-                    .child(glyph(Glyph::for_role(role), 12., theme::muted_fg()))
-                    .when(show_role_text, |row| {
-                        row.child(
-                            div()
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::muted_fg())
-                                .child(t(role_label)),
-                        )
-                    }),
+                    .w_full()
+                    .min_w(px(0.))
+                    .text_center()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::muted_fg())
+                    .truncate()
+                    .child(t(role_label)),
             )
         });
 
