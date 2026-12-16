@@ -1090,7 +1090,7 @@ fn half_labels(enemy: bool, layout: yumyum_core::LiveColumnLayout) -> AnyElement
         "This champion"
     };
     let mut row = div()
-        .flex_1()
+        .w_full()
         .min_w(px(0.))
         .px(px(8.))
         .flex()
@@ -1118,7 +1118,14 @@ fn half_labels(enemy: bool, layout: yumyum_core::LiveColumnLayout) -> AnyElement
     if layout.show_last10 {
         row = row.child(label_slot(layout.last10_col, "Last 10"));
     }
-    row.into_any_element()
+    // Padding stays on the inner row. Horizontal padding on this flex item
+    // is floored into the flex base and shifts the spine.
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(row)
+        .into_any_element()
 }
 
 fn label_slot(width: f32, text: &'static str) -> AnyElement {
@@ -1353,26 +1360,32 @@ fn player_half(
         drop_h,
     } = state;
     let Some(player) = player else {
-        return div().flex_1().min_w(px(0.)).into_any_element();
+        return div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .into_any_element();
     };
     let path = champion_art(view, cx, player.champion_id, &player.champion_name);
     let focused = enemy && view.live_focused_lane == Some(role) && !drop_target;
     let enemy_drop = enemy && drop_target;
+    // Outer flex item never carries horizontal padding or a border. Taffy
+    // floors flex-basis by padding+border, so 16px of padding on one half
+    // makes that half 16px wider and shifts the spine by 8px.
     let mut half = div()
+        .w_full()
+        .min_w(px(0.))
+        .h(px(row_h))
         .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(8.))
         .px(px(8.))
         .when(enemy, |half| half.flex_row_reverse())
-        .when(enemy_drop, |half| {
-            half.w_full().min_w(px(0.)).h(px(row_h)).flex_shrink_0()
-        })
+        .when(enemy_drop, |half| half.flex_shrink_0())
         .when(!enemy_drop, |half| {
-            half.flex_1()
-                .min_w(px(0.))
-                .h(px(row_h))
-                .when(drag_source, |half| half.opacity(0.38))
+            half.when(drag_source, |half| half.opacity(0.38))
                 .hover(|style| style.bg(theme::row_hover_bg()))
                 .cursor(if enemy {
                     CursorStyle::OpenHand
@@ -1482,18 +1495,23 @@ fn player_half(
             }),
         );
     }
-    half.on_mouse_down(
-        MouseButton::Right,
-        cx.listener(move |this, _, _, cx| {
-            if enemy {
-                this.live_focused_lane = Some(lane);
-                this.live_menu_lane = Some(lane);
-                this.live_menu_swap = false;
-                cx.notify();
-            }
-        }),
-    )
-    .into_any_element()
+    div()
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(half.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, _, _, cx| {
+                if enemy {
+                    this.live_focused_lane = Some(lane);
+                    this.live_menu_lane = Some(lane);
+                    this.live_menu_swap = false;
+                    cx.notify();
+                }
+            }),
+        ))
+        .into_any_element()
 }
 
 fn wire_enemy_drag(el: gpui::Div, lane: Role, cx: &mut Context<MainWindowView>) -> gpui::Div {
