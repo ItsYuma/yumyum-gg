@@ -13,6 +13,8 @@ pub use ddragon::{DataDragonClient, parse_champion_catalog_json, parse_item_cata
 pub use lcd::{LcdPoller, fingerprint_bytes, parse_allgamedata_bytes};
 pub use lcu::{
     LcuClient, LcuCredentials, build_item_set_document, connect_lcu_ws, discover_lcu_credentials,
-    league_install_roots_from_json, parse_lockfile, parse_ux_log_credentials, plan_summoner_spells,
+    discover_league_install_roots, league_install_roots_from_json, parse_lockfile,
+    parse_ux_log_credentials, plan_summoner_spells, read_league_window_mode,
+    read_league_window_mode_from_roots,
 };
 pub use runtime::spawn_riot_supervisor;

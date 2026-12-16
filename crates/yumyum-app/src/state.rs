@@ -14,17 +14,17 @@ use yumyum_core::{
     ChampionBuild, ChampionCatalog, ChampionMatchupIntel, ChampionPoolEntry, DataSourceMode,
     DraftMatrixIndex, DraftMetaTable, DraftQuestion, EditableRunePage, GameId, GameflowPhase,
     GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LaneGoldDiff,
-    LeagueWindowRect, LiveAbilityLevels, LiveBenchmark, LiveGameScouting, LiveGameState, LiveItem,
-    LiveObjectiveSummary, LivePlayer, LiveWinInput, LiveWinProbability, LocalMasteryEntry,
-    LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode,
-    PlayerProfile, PlayerTag, PostGameLpState, PostGameSummary, ProfileLossColor, ProfileProvider,
-    ProfileWinColor, QueueType, RankBucket, RankedEntry, Region, RiotId, Role, RuneTreeCatalog,
-    TagSentiment, TeamObjectives, TeamSide, ThemeId, TierGrade, TierListFilter, TierListRegion,
-    TierListSort, apply_sandbox_bench_swap, apply_sandbox_champion, build_tier_list,
-    compute_build_progress, compute_cs_per_min, compute_gold_diff, compute_player_inventory_gold,
-    default_draft_matrix_url, draft_stage, find_local_player, live_benchmark, live_win_input,
-    live_win_probability, next_lane, sample_draft_state, sample_post_game_summary,
-    skill_and_trinket_advice, strip_riot_tag,
+    LeagueWindowMode, LeagueWindowRect, LiveAbilityLevels, LiveBenchmark, LiveGameScouting,
+    LiveGameState, LiveItem, LiveObjectiveSummary, LivePlayer, LiveWinInput, LiveWinProbability,
+    LocalMasteryEntry, LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary,
+    OverlayDisplayMode, PlayerProfile, PlayerTag, PostGameLpState, PostGameSummary,
+    ProfileLossColor, ProfileProvider, ProfileWinColor, QueueType, RankBucket, RankedEntry, Region,
+    RiotId, Role, RuneTreeCatalog, TagSentiment, TeamObjectives, TeamSide, ThemeId, TierGrade,
+    TierListFilter, TierListRegion, TierListSort, apply_sandbox_bench_swap, apply_sandbox_champion,
+    build_tier_list, compute_build_progress, compute_cs_per_min, compute_gold_diff,
+    compute_player_inventory_gold, default_draft_matrix_url, draft_stage, find_local_player,
+    fullscreen_hint, live_benchmark, live_win_input, live_win_probability, next_lane,
+    sample_draft_state, sample_post_game_summary, skill_and_trinket_advice, strip_riot_tag,
 };
 use yumyum_providers::{HybridProvider, LiveFetchPlan, LiveFetchUpdate};
 use yumyum_riot::LcuClient;
@@ -345,6 +345,8 @@ pub(crate) enum AppEvent {
         request: u64,
         result: std::result::Result<PathBuf, String>,
     },
+    /// `Config/game.cfg` `WindowMode` read for the current game start.
+    LeagueWindowModeRead(Option<LeagueWindowMode>),
 }
 
 pub(crate) struct FetchedDraftMatrix {
@@ -482,6 +484,10 @@ pub(crate) struct AppState {
     pub trinket_overlay_visible: bool,
     pub tab_held: bool,
     pub league_window_rect: Option<LeagueWindowRect>,
+    /// Latest `Config/game.cfg` `WindowMode`. `None` until a game-start read, or when that read finds nothing usable.
+    pub league_window_mode: Option<LeagueWindowMode>,
+    /// Set once a read has been queued for the current live game.
+    league_window_mode_read: bool,
     pub overlay_repaint_count: u64,
 
     pub api_key_draft: String,
@@ -743,6 +749,8 @@ impl AppState {
             trinket_overlay_visible: false,
             tab_held: false,
             league_window_rect: None,
+            league_window_mode: None,
+            league_window_mode_read: false,
             overlay_repaint_count: 0,
             api_key_draft,
             yumyum_api_url_draft,
@@ -833,6 +841,7 @@ impl AppState {
                 quit = should_quit;
                 change
             }
+            AppEvent::LeagueWindowModeRead(mode) => self.apply_league_window_mode_read(mode),
         };
         self.finish(change, cx);
         if quit {
@@ -3050,6 +3059,61 @@ impl AppState {
             .ensure_batch(keys, &self.ddragon_patch, &self.rt, self.ui_tx.clone());
     }
 
+    /// Hint when the last game-start read found exclusive fullscreen.
+    pub fn league_fullscreen_hint(&self) -> Option<&'static str> {
+        self.league_window_watch().hint()
+    }
+
+    fn league_window_watch(&self) -> LeagueWindowModeWatch {
+        LeagueWindowModeWatch {
+            mode: self.league_window_mode,
+            read_for_game: self.league_window_mode_read,
+        }
+    }
+
+    fn set_league_window_watch(&mut self, watch: LeagueWindowModeWatch) {
+        self.league_window_mode = watch.mode;
+        self.league_window_mode_read = watch.read_for_game;
+    }
+
+    fn note_league_window_mode_gameflow(&mut self, phase: GameflowPhase, previous: GameflowPhase) {
+        let (watch, queue) = self.league_window_watch().on_gameflow(phase, previous);
+        self.set_league_window_watch(watch);
+        if queue {
+            self.spawn_league_window_mode_read();
+        }
+    }
+
+    fn note_league_window_mode_live_update(&mut self) {
+        let (watch, queue) = self.league_window_watch().on_live_update();
+        self.set_league_window_watch(watch);
+        if queue {
+            self.spawn_league_window_mode_read();
+        }
+    }
+
+    fn note_league_window_mode_live_ended(&mut self) {
+        self.set_league_window_watch(self.league_window_watch().on_live_ended());
+    }
+
+    fn apply_league_window_mode_read(&mut self, mode: Option<LeagueWindowMode>) -> Change {
+        let watch = self.league_window_watch().apply_read(mode);
+        if watch.mode == self.league_window_mode {
+            Change::Silent
+        } else {
+            self.set_league_window_watch(watch);
+            Change::Desktop
+        }
+    }
+
+    fn spawn_league_window_mode_read(&self) {
+        let tx = self.ui_tx.clone();
+        let _task = self.rt.spawn_blocking(move || {
+            let mode = yumyum_riot::read_league_window_mode();
+            let _ = tx.blocking_send(AppEvent::LeagueWindowModeRead(mode));
+        });
+    }
+
     fn apply_runtime(&mut self, event: AppRuntimeEvent) -> Change {
         match event {
             AppRuntimeEvent::LcuConnected(summoner) => {
@@ -3123,6 +3187,7 @@ impl AppState {
                     self.queue_draft_roster();
                 }
                 self.sync_live_phase(phase);
+                self.note_league_window_mode_gameflow(phase, previous);
                 Change::Overlay
             }
             AppRuntimeEvent::ChampSelectUpdated(champ_select) => {
@@ -3167,6 +3232,7 @@ impl AppState {
                 if self.live_board.demo.is_some() {
                     return Change::Silent;
                 }
+                self.note_league_window_mode_live_update();
                 if self.live.using_preview_samples() {
                     self.builds.clear_builds();
                 }
@@ -3183,6 +3249,7 @@ impl AppState {
                 if self.live_board.demo.is_some() {
                     return Change::Silent;
                 }
+                self.note_league_window_mode_live_ended();
                 match self.live.on_game_ended() {
                     LiveEnd::RestorePreview => self.install_preview_samples(),
                     LiveEnd::Cleared => {
@@ -5459,6 +5526,85 @@ fn demo_match_details(
     map
 }
 
+/// `game.cfg` read queued for the current live game, plus the mode that read returned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LeagueWindowModeWatch {
+    mode: Option<LeagueWindowMode>,
+    read_for_game: bool,
+}
+
+impl LeagueWindowModeWatch {
+    fn hint(self) -> Option<&'static str> {
+        fullscreen_hint(self.mode)
+    }
+
+    /// Queue on the transition into `GameStart` or `InProgress` from any other phase.
+    /// Leaving the live game clears the latch so the next start reads again.
+    fn on_gameflow(self, phase: GameflowPhase, previous: GameflowPhase) -> (Self, bool) {
+        if should_read_league_window_mode(phase, previous) && !self.read_for_game {
+            (
+                Self {
+                    read_for_game: true,
+                    ..self
+                },
+                true,
+            )
+        } else if !league_window_mode_latch_phase(phase) {
+            (
+                Self {
+                    read_for_game: false,
+                    ..self
+                },
+                false,
+            )
+        } else {
+            (self, false)
+        }
+    }
+
+    /// One read when the live client reports a game before gameflow does.
+    fn on_live_update(self) -> (Self, bool) {
+        if self.read_for_game {
+            (self, false)
+        } else {
+            (
+                Self {
+                    read_for_game: true,
+                    ..self
+                },
+                true,
+            )
+        }
+    }
+
+    fn on_live_ended(self) -> Self {
+        Self {
+            read_for_game: false,
+            ..self
+        }
+    }
+
+    fn apply_read(self, mode: Option<LeagueWindowMode>) -> Self {
+        Self { mode, ..self }
+    }
+}
+
+/// True when gameflow just entered `GameStart` or `InProgress`.
+fn should_read_league_window_mode(phase: GameflowPhase, previous: GameflowPhase) -> bool {
+    matches!(phase, GameflowPhase::GameStart | GameflowPhase::InProgress)
+        && !matches!(
+            previous,
+            GameflowPhase::GameStart | GameflowPhase::InProgress
+        )
+}
+
+fn league_window_mode_latch_phase(phase: GameflowPhase) -> bool {
+    matches!(
+        phase,
+        GameflowPhase::GameStart | GameflowPhase::InProgress | GameflowPhase::Reconnect
+    )
+}
+
 pub(crate) fn should_hibernate(
     phase: GameflowPhase,
     previous: GameflowPhase,
@@ -6208,6 +6354,94 @@ mod tests {
         assert!(should_restore_main(GameflowPhase::EndOfGame));
         assert!(should_restore_main(GameflowPhase::None));
         assert!(!should_restore_main(GameflowPhase::WaitingForStats));
+    }
+
+    #[test]
+    fn league_window_mode_reads_once_per_game_and_hint_tracks_mode() {
+        assert!(should_read_league_window_mode(
+            GameflowPhase::GameStart,
+            GameflowPhase::ChampSelect
+        ));
+        assert!(should_read_league_window_mode(
+            GameflowPhase::InProgress,
+            GameflowPhase::None
+        ));
+        assert!(should_read_league_window_mode(
+            GameflowPhase::InProgress,
+            GameflowPhase::Lobby
+        ));
+        assert!(should_read_league_window_mode(
+            GameflowPhase::GameStart,
+            GameflowPhase::Reconnect
+        ));
+        assert!(!should_read_league_window_mode(
+            GameflowPhase::InProgress,
+            GameflowPhase::GameStart
+        ));
+        assert!(!should_read_league_window_mode(
+            GameflowPhase::InProgress,
+            GameflowPhase::InProgress
+        ));
+        assert!(!should_read_league_window_mode(
+            GameflowPhase::GameStart,
+            GameflowPhase::InProgress
+        ));
+        assert!(!should_read_league_window_mode(
+            GameflowPhase::ChampSelect,
+            GameflowPhase::Lobby
+        ));
+        assert!(!should_read_league_window_mode(
+            GameflowPhase::Reconnect,
+            GameflowPhase::InProgress
+        ));
+        assert!(!should_read_league_window_mode(
+            GameflowPhase::EndOfGame,
+            GameflowPhase::InProgress
+        ));
+
+        let watch = LeagueWindowModeWatch::default();
+        assert_eq!(watch.hint(), None);
+
+        let (watch, queue) =
+            watch.on_gameflow(GameflowPhase::GameStart, GameflowPhase::ChampSelect);
+        assert!(queue);
+        let (watch, queue) = watch.on_live_update();
+        assert!(!queue);
+        let (watch, queue) = watch.on_live_update();
+        assert!(!queue);
+        let (watch, queue) = watch.on_gameflow(GameflowPhase::InProgress, GameflowPhase::GameStart);
+        assert!(!queue);
+        let watch = watch.apply_read(Some(LeagueWindowMode::Fullscreen));
+        assert_eq!(watch.hint(), Some(yumyum_core::LEAGUE_FULLSCREEN_HINT));
+
+        let (watch, queue) = watch.on_gameflow(GameflowPhase::EndOfGame, GameflowPhase::InProgress);
+        assert!(!queue);
+        assert!(!watch.read_for_game);
+        assert_eq!(watch.hint(), Some(yumyum_core::LEAGUE_FULLSCREEN_HINT));
+
+        let (watch, queue) = watch.on_gameflow(GameflowPhase::GameStart, GameflowPhase::Lobby);
+        assert!(queue);
+        let watch = watch.apply_read(Some(LeagueWindowMode::Borderless));
+        assert_eq!(watch.hint(), None);
+
+        let (watch, queue) = watch.on_gameflow(GameflowPhase::None, GameflowPhase::GameStart);
+        assert!(!queue);
+        let (watch, queue) = watch.on_gameflow(GameflowPhase::InProgress, GameflowPhase::None);
+        assert!(queue);
+        let watch = watch.apply_read(Some(LeagueWindowMode::Fullscreen));
+        assert_eq!(watch.hint(), Some(yumyum_core::LEAGUE_FULLSCREEN_HINT));
+
+        let watch = watch.apply_read(None);
+        assert_eq!(watch.hint(), None);
+        let watch = watch.apply_read(Some(LeagueWindowMode::Windowed));
+        assert_eq!(watch.hint(), None);
+
+        let ended = watch.on_live_ended();
+        assert!(!ended.read_for_game);
+        let (again, queue) = ended.on_live_update();
+        assert!(queue);
+        let (_, queue) = again.on_live_update();
+        assert!(!queue);
     }
 
     #[test]

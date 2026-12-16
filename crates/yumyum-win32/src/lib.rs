@@ -14,5 +14,10 @@ pub use hotkeys::{
     HotkeyHandle, HotkeyWake, chord_to_win32, publish_live_chord, spawn_hotkey_listener,
     spawn_hotkey_listener_with,
 };
-pub use league_window::{TrackerHandle, find_league_game_window, spawn_league_window_tracker};
-pub use overlay::{apply_click_through_overlay_styles, set_overlay_rect, set_overlay_visible};
+pub use league_window::{
+    TrackerHandle, find_league_game_window, is_league_window_topmost, spawn_league_window_tracker,
+};
+pub use overlay::{
+    apply_click_through_overlay_styles, reassert_overlay_topmost, set_overlay_rect,
+    set_overlay_visible,
+};

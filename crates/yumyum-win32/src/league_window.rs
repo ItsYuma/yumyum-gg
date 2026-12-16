@@ -14,7 +14,8 @@ use yumyum_core::LeagueWindowRect;
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{
-        FindWindowW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+        FindWindowW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
+        IsWindowVisible, WS_EX_TOPMOST,
     },
 };
 
@@ -84,6 +85,36 @@ pub fn find_league_game_window() -> Option<LeagueWindowRect> {
     {
         None
     }
+}
+
+/// Whether the League game window is visible, restored, and `WS_EX_TOPMOST`.
+///
+/// Borderless windowed League carries that extended style. A missing, hidden,
+/// minimized, or ordinary windowed client returns false. This only reads the
+/// window style; it does not activate or focus the game.
+pub fn is_league_window_topmost() -> bool {
+    #[cfg(windows)]
+    {
+        is_league_window_topmost_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Style-bit half of [`is_league_window_topmost`], with no Win32 calls.
+///
+/// `topmost_flag` is `WS_EX_TOPMOST` (`0x00000008`). The window must exist, be
+/// visible, and not be iconic.
+fn league_window_is_topmost(
+    present: bool,
+    visible: bool,
+    iconic: bool,
+    exstyle: isize,
+    topmost_flag: u32,
+) -> bool {
+    present && visible && !iconic && ((exstyle as u32) & topmost_flag) != 0
 }
 
 /// Polls the League window on a dedicated thread.
@@ -215,6 +246,23 @@ fn find_league_game_window_win32() -> Option<LeagueWindowRect> {
 }
 
 #[cfg(windows)]
+fn is_league_window_topmost_win32() -> bool {
+    unsafe {
+        let hwnd = find_league_hwnd();
+        if hwnd.is_null() {
+            return league_window_is_topmost(false, false, false, 0, WS_EX_TOPMOST);
+        }
+        league_window_is_topmost(
+            true,
+            IsWindowVisible(hwnd) != 0,
+            IsIconic(hwnd) != 0,
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
+            WS_EX_TOPMOST,
+        )
+    }
+}
+
+#[cfg(windows)]
 fn find_league_hwnd() -> HWND {
     unsafe {
         let titled = FindWindowW(RIOT_CLASS.as_ptr(), LEAGUE_TITLE.as_ptr());
@@ -237,7 +285,8 @@ mod tests {
 
     use super::{
         POLL_WHEN_ABSENT_MS, POLL_WHEN_PRESENT_MS, TrackerSampleState, find_league_game_window,
-        spawn_league_window_tracker, usable_league_rect,
+        is_league_window_topmost, league_window_is_topmost, spawn_league_window_tracker,
+        usable_league_rect,
     };
 
     struct ThreadExit(Arc<AtomicBool>);
@@ -245,6 +294,85 @@ mod tests {
     impl Drop for ThreadExit {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn league_window_is_topmost_requires_a_visible_restored_window_with_the_style_bit() {
+        const TOPMOST: u32 = 0x0000_0008;
+        const LAYERED: isize = 0x0008_0000;
+
+        assert!(league_window_is_topmost(
+            true,
+            true,
+            false,
+            TOPMOST as isize,
+            TOPMOST
+        ));
+        assert!(league_window_is_topmost(
+            true,
+            true,
+            false,
+            LAYERED | TOPMOST as isize,
+            TOPMOST
+        ));
+        assert!(!league_window_is_topmost(
+            false,
+            true,
+            false,
+            TOPMOST as isize,
+            TOPMOST
+        ));
+        assert!(!league_window_is_topmost(
+            true,
+            false,
+            false,
+            TOPMOST as isize,
+            TOPMOST
+        ));
+        assert!(!league_window_is_topmost(
+            true,
+            true,
+            true,
+            TOPMOST as isize,
+            TOPMOST
+        ));
+        assert!(!league_window_is_topmost(true, true, false, 0, TOPMOST));
+        assert!(!league_window_is_topmost(
+            true, true, false, LAYERED, TOPMOST
+        ));
+        assert!(!league_window_is_topmost(
+            true,
+            true,
+            false,
+            TOPMOST as isize,
+            0
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_topmost_flag_matches_the_style_bit() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
+
+        assert_eq!(WS_EX_TOPMOST, 0x0000_0008);
+        assert!(league_window_is_topmost(
+            true,
+            true,
+            false,
+            WS_EX_TOPMOST as isize,
+            WS_EX_TOPMOST,
+        ));
+    }
+
+    #[test]
+    fn is_league_window_topmost_handles_absent_window() {
+        let topmost = is_league_window_topmost();
+        if find_league_game_window().is_none() {
+            assert!(
+                !topmost,
+                "a missing, hidden, or minimized League window is not topmost"
+            );
         }
     }
 
