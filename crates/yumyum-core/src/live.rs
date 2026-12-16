@@ -285,6 +285,10 @@ pub struct LiveColumnLayout {
     pub show_mastery_chip: bool,
     pub show_last10: bool,
     pub compact_champ: bool,
+    pub max_stamps: usize,
+    pub short_rank: bool,
+    pub short_role: bool,
+    pub show_tag: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,88 +363,201 @@ pub fn format_mastery_points(points: u64) -> String {
 }
 
 pub fn format_short_rank(tier: &str, division: &str, lp: i32) -> String {
-    let letter = match tier.trim().to_ascii_uppercase().as_str() {
-        "IRON" => "I",
-        "BRONZE" => "B",
-        "SILVER" => "S",
-        "GOLD" => "G",
-        "PLATINUM" => "P",
-        "EMERALD" => "E",
-        "DIAMOND" => "D",
-        "MASTER" => "M",
-        "GRANDMASTER" => "GM",
-        "CHALLENGER" => "C",
-        _ => return "—".to_string(),
+    let Some(letter) = rank_letter(tier) else {
+        return "—".to_string();
     };
-    if matches!(letter, "M" | "GM" | "C") || division.trim().is_empty() {
+    if rank_omits_division(letter, division) {
         format!("{letter} {lp}")
     } else {
         format!("{letter} {} {lp}", division.trim())
     }
 }
 
+/// Medium and Compact rank line: `"E II · 42 LP"`, `"M · 120 LP"` on apex, `"—"` when unknown.
+pub fn format_compact_rank(tier: &str, division: &str, lp: i32) -> String {
+    let Some(letter) = rank_letter(tier) else {
+        return "—".to_string();
+    };
+    if rank_omits_division(letter, division) {
+        format!("{letter} · {lp} LP")
+    } else {
+        format!("{letter} {} · {lp} LP", division.trim())
+    }
+}
+
+fn rank_letter(tier: &str) -> Option<&'static str> {
+    match tier.trim().to_ascii_uppercase().as_str() {
+        "IRON" => Some("I"),
+        "BRONZE" => Some("B"),
+        "SILVER" => Some("S"),
+        "GOLD" => Some("G"),
+        "PLATINUM" => Some("P"),
+        "EMERALD" => Some("E"),
+        "DIAMOND" => Some("D"),
+        "MASTER" => Some("M"),
+        "GRANDMASTER" => Some("GM"),
+        "CHALLENGER" => Some("C"),
+        _ => None,
+    }
+}
+
+fn rank_omits_division(letter: &str, division: &str) -> bool {
+    matches!(letter, "M" | "GM" | "C") || division.trim().is_empty()
+}
+
 pub fn live_content_width(viewport_w: f32) -> f32 {
     (viewport_w - LIVE_CHROME_WIDTH).clamp(320.0, 1280.0)
 }
 
+struct ColumnBudget {
+    grip_w: f32,
+    champ_col: f32,
+    role_col: f32,
+    last10_col: f32,
+    identity_min: f32,
+}
+
+struct TierPlan {
+    tier: LiveLayoutTier,
+    show_last10: bool,
+    columns: ColumnBudget,
+    show_mastery_chip: bool,
+    compact_champ: bool,
+    max_stamps: usize,
+    short_rank: bool,
+    short_role: bool,
+    show_tag: bool,
+}
+
+/// Full is `content_w >= 1100`, Medium is `900..1100`, Compact is below that.
+///
+/// Preferred widths are the 1440 / 1280 / 1020 budgets. Those rows are wider than
+/// the tier floor (Full enemy row 524px vs half 504 at content 1100; Medium enemy
+/// row 444px vs half 404 at content 900), so a short half sheds identity down to
+/// 112, last-10 down to 68, grip down to 14, then champion, then role.
 pub fn live_column_layout(content_w: f32) -> LiveColumnLayout {
     let half_w = ((content_w - SPINE_WIDTH) * 0.5).max(0.0);
-    if content_w >= 1100.0 {
-        LiveColumnLayout {
+    let plan = if content_w >= 1100.0 {
+        TierPlan {
             tier: LiveLayoutTier::Full,
-            content_w,
-            spine_w: SPINE_WIDTH,
-            half_w,
-            icon_block: LIVE_ICON,
-            grip_w: 18.0,
-            champ_col: 104.0,
-            role_col: 80.0,
-            last10_col: 74.0,
-            identity_min: 120.0,
-            show_mastery_chip: true,
             show_last10: true,
+            columns: ColumnBudget {
+                grip_w: 18.0,
+                champ_col: 108.0,
+                role_col: 84.0,
+                last10_col: 74.0,
+                identity_min: 140.0,
+            },
+            show_mastery_chip: true,
             compact_champ: false,
+            max_stamps: 2,
+            short_rank: false,
+            short_role: false,
+            show_tag: true,
         }
     } else if content_w >= 900.0 {
-        LiveColumnLayout {
+        TierPlan {
             tier: LiveLayoutTier::Medium,
-            content_w,
-            spine_w: SPINE_WIDTH,
-            half_w,
-            icon_block: LIVE_ICON,
-            grip_w: 16.0,
-            champ_col: 72.0,
-            role_col: 60.0,
-            last10_col: 56.0,
-            identity_min: 72.0,
-            show_mastery_chip: false,
             show_last10: true,
+            columns: ColumnBudget {
+                grip_w: 16.0,
+                champ_col: 84.0,
+                role_col: 54.0,
+                last10_col: 70.0,
+                identity_min: 120.0,
+            },
+            show_mastery_chip: false,
             compact_champ: true,
+            max_stamps: 1,
+            short_rank: true,
+            short_role: true,
+            show_tag: true,
         }
     } else {
-        LiveColumnLayout {
+        TierPlan {
             tier: LiveLayoutTier::Compact,
-            content_w,
-            spine_w: SPINE_WIDTH,
-            half_w,
-            icon_block: LIVE_ICON,
-            grip_w: 14.0,
-            champ_col: 70.0,
-            role_col: 56.0,
-            last10_col: 0.0,
-            identity_min: 72.0,
-            show_mastery_chip: false,
             show_last10: false,
+            columns: ColumnBudget {
+                grip_w: 14.0,
+                champ_col: 74.0,
+                role_col: 48.0,
+                last10_col: 0.0,
+                identity_min: 112.0,
+            },
+            show_mastery_chip: false,
             compact_champ: true,
+            max_stamps: 1,
+            short_rank: true,
+            short_role: true,
+            show_tag: false,
         }
+    };
+    let columns = fit_live_columns(half_w, plan.show_last10, plan.columns);
+    LiveColumnLayout {
+        tier: plan.tier,
+        content_w,
+        spine_w: SPINE_WIDTH,
+        half_w,
+        icon_block: LIVE_ICON,
+        grip_w: columns.grip_w,
+        champ_col: columns.champ_col,
+        role_col: columns.role_col,
+        last10_col: columns.last10_col,
+        identity_min: columns.identity_min,
+        show_mastery_chip: plan.show_mastery_chip,
+        show_last10: plan.show_last10,
+        compact_champ: plan.compact_champ,
+        max_stamps: plan.max_stamps,
+        short_rank: plan.short_rank,
+        short_role: plan.short_role,
+        show_tag: plan.show_tag,
     }
 }
 
+fn fit_live_columns(half_w: f32, show_last10: bool, mut columns: ColumnBudget) -> ColumnBudget {
+    let limit = half_w + 0.5;
+    let mut overflow = (enemy_row_width(show_last10, &columns) - limit).max(0.0);
+    shed(&mut columns.identity_min, 112.0, &mut overflow);
+    if show_last10 {
+        shed(&mut columns.last10_col, 68.0, &mut overflow);
+    }
+    shed(&mut columns.grip_w, 14.0, &mut overflow);
+    shed(&mut columns.champ_col, 48.0, &mut overflow);
+    shed(&mut columns.role_col, 36.0, &mut overflow);
+    columns
+}
+
+fn shed(value: &mut f32, floor: f32, overflow: &mut f32) {
+    if *overflow <= 0.0 {
+        return;
+    }
+    let room = (*value - floor).max(0.0);
+    let cut = room.min(*overflow);
+    *value -= cut;
+    *overflow -= cut;
+}
+
 pub fn live_layout_fits(layout: &LiveColumnLayout) -> bool {
-    let stats = layout.champ_col + layout.role_col + layout.last10_col + layout.identity_min;
-    let ally = LIVE_ROW_PAD * 2.0 + LIVE_ROW_GAP * 4.0 + LIVE_ICON + stats;
-    let enemy = LIVE_ROW_PAD * 2.0 + LIVE_ROW_GAP * 5.0 + layout.grip_w + LIVE_ICON + stats;
+    let (ally, enemy) = row_widths(layout);
     ally <= layout.half_w + 0.5 && enemy <= layout.half_w + 0.5
+}
+
+fn row_widths(layout: &LiveColumnLayout) -> (f32, f32) {
+    let stats = layout.champ_col + layout.role_col + layout.last10_col + layout.identity_min;
+    let (ally_gaps, enemy_gaps) = if layout.show_last10 {
+        (4.0, 5.0)
+    } else {
+        (3.0, 4.0)
+    };
+    let ally = LIVE_ROW_PAD * 2.0 + LIVE_ROW_GAP * ally_gaps + LIVE_ICON + stats;
+    let enemy = LIVE_ROW_PAD * 2.0 + LIVE_ROW_GAP * enemy_gaps + layout.grip_w + LIVE_ICON + stats;
+    (ally, enemy)
+}
+
+fn enemy_row_width(show_last10: bool, columns: &ColumnBudget) -> f32 {
+    let gaps = if show_last10 { 5.0 } else { 4.0 };
+    let stats = columns.champ_col + columns.role_col + columns.last10_col + columns.identity_min;
+    LIVE_ROW_PAD * 2.0 + LIVE_ROW_GAP * gaps + columns.grip_w + LIVE_ICON + stats
 }
 
 /// Live-tab rank score. Tiers are 400 points apart so Platinum and Emerald do not overlap.
@@ -1980,20 +2097,137 @@ mod tests {
 
     #[test]
     fn column_budgets_fit_the_qa_widths() {
-        for window in [1020.0, 1280.0, 1440.0, 1920.0] {
+        let windows = [
+            (1020.0, LiveLayoutTier::Compact),
+            (1132.0, LiveLayoutTier::Medium),
+            (1280.0, LiveLayoutTier::Medium),
+            (1332.0, LiveLayoutTier::Full),
+            (1440.0, LiveLayoutTier::Full),
+            (1920.0, LiveLayoutTier::Full),
+        ];
+        for (window, tier) in windows {
             let content = live_content_width(window);
             let layout = live_column_layout(content);
+            assert_eq!(layout.tier, tier, "window {window} content {content}");
             assert!(
                 live_layout_fits(&layout),
-                "window {window} content {content} half {}",
-                layout.half_w
+                "window {window} content {content} half {} champ {} role {} last10 {} identity {}",
+                layout.half_w,
+                layout.champ_col,
+                layout.role_col,
+                layout.last10_col,
+                layout.identity_min
             );
             assert!((layout.half_w * 2.0 + layout.spine_w - content).abs() < 0.6);
+            assert!(
+                layout.identity_min >= 112.0,
+                "window {window} identity {}",
+                layout.identity_min
+            );
+            if layout.show_last10 {
+                assert!(
+                    layout.last10_col >= 68.0,
+                    "window {window} last10 {}",
+                    layout.last10_col
+                );
+            }
         }
+
+        let full = live_column_layout(live_content_width(1440.0));
+        assert_eq!(full.grip_w, 18.0);
+        assert_eq!(full.champ_col, 108.0);
+        assert_eq!(full.role_col, 84.0);
+        assert_eq!(full.last10_col, 74.0);
+        assert_eq!(full.identity_min, 140.0);
+        assert!(full.show_mastery_chip);
+        assert!(full.show_last10);
+        assert!(!full.compact_champ);
+        assert_eq!(full.max_stamps, 2);
+        assert!(!full.short_rank);
+        assert!(!full.short_role);
+        assert!(full.show_tag);
+
+        let wide = live_column_layout(live_content_width(1920.0));
+        assert_eq!(wide.tier, LiveLayoutTier::Full);
+        assert_eq!(wide.champ_col, 108.0);
+        assert_eq!(wide.role_col, 84.0);
+        assert_eq!(wide.last10_col, 74.0);
+        assert_eq!(wide.identity_min, 140.0);
+        assert_eq!(wide.max_stamps, 2);
+        assert!(wide.show_tag);
+
+        let medium = live_column_layout(live_content_width(1280.0));
+        assert_eq!(medium.grip_w, 16.0);
+        assert_eq!(medium.champ_col, 84.0);
+        assert_eq!(medium.role_col, 54.0);
+        assert_eq!(medium.last10_col, 70.0);
+        assert_eq!(medium.identity_min, 120.0);
+        assert!(!medium.show_mastery_chip);
+        assert!(medium.show_last10);
+        assert!(medium.compact_champ);
+        assert_eq!(medium.max_stamps, 1);
+        assert!(medium.short_rank);
+        assert!(medium.short_role);
+        assert!(medium.show_tag);
+
+        let compact = live_column_layout(live_content_width(1020.0));
+        assert_eq!(compact.grip_w, 14.0);
+        assert_eq!(compact.champ_col, 74.0);
+        assert_eq!(compact.role_col, 48.0);
+        assert_eq!(compact.last10_col, 0.0);
+        assert_eq!(compact.identity_min, 112.0);
+        assert!(!compact.show_mastery_chip);
+        assert!(!compact.show_last10);
+        assert!(compact.compact_champ);
+        assert_eq!(compact.max_stamps, 1);
+        assert!(compact.short_rank);
+        assert!(compact.short_role);
+        assert!(!compact.show_tag);
+
+        let full_floor = live_column_layout(1100.0);
+        assert_eq!(full_floor.tier, LiveLayoutTier::Full);
+        assert_eq!(full_floor.grip_w, 18.0);
+        assert_eq!(full_floor.champ_col, 108.0);
+        assert_eq!(full_floor.role_col, 84.0);
+        assert_eq!(full_floor.last10_col, 74.0);
+        assert!(full_floor.identity_min >= 112.0 && full_floor.identity_min < 140.0);
+        assert!(live_layout_fits(&full_floor));
+
+        let medium_floor = live_column_layout(900.0);
+        assert_eq!(medium_floor.tier, LiveLayoutTier::Medium);
+        assert!(medium_floor.show_last10);
+        assert!(medium_floor.last10_col >= 68.0);
+        assert!(medium_floor.identity_min >= 112.0);
+        assert!(live_layout_fits(&medium_floor));
+
         assert_eq!(live_column_layout(1208.0).tier, LiveLayoutTier::Full);
         assert_eq!(live_column_layout(1048.0).tier, LiveLayoutTier::Medium);
         assert_eq!(live_column_layout(788.0).tier, LiveLayoutTier::Compact);
         assert!(!live_column_layout(788.0).show_last10);
+
+        let mut tight = live_column_layout(788.0);
+        tight.half_w = 344.0;
+        assert!(live_layout_fits(&tight));
+        tight.show_last10 = true;
+        assert!(!live_layout_fits(&tight));
+    }
+
+    #[test]
+    fn compact_rank_formats_letter_division_and_lp() {
+        assert_eq!(format_compact_rank("EMERALD", "II", 42), "E II · 42 LP");
+        assert_eq!(
+            format_compact_rank("  emerald ", " II ", 42),
+            "E II · 42 LP"
+        );
+        assert_eq!(format_compact_rank("MASTER", "", 120), "M · 120 LP");
+        assert_eq!(format_compact_rank("MASTER", "I", 120), "M · 120 LP");
+        assert_eq!(format_compact_rank("GRANDMASTER", "", 12), "GM · 12 LP");
+        assert_eq!(format_compact_rank("CHALLENGER", "I", 400), "C · 400 LP");
+        assert_eq!(format_compact_rank("IRON", "IV", 0), "I IV · 0 LP");
+        assert_eq!(format_compact_rank("DIAMOND", "", 50), "D · 50 LP");
+        assert_eq!(format_compact_rank("UNRANKED", "", 0), "—");
+        assert_eq!(format_compact_rank("", "II", 10), "—");
+        assert_eq!(format_compact_rank("bronze", "iii", 7), "B iii · 7 LP");
     }
 
     #[test]
