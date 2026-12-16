@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{Rgba, rgb};
-use yumyum_core::{ProfileLossColor, ProfileWinColor, TagSentiment, ThemeId, TierGrade};
+use yumyum_core::{ProfileLossColor, ProfileWinColor, ThemeId, TierGrade};
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static PROFILE_WIN_COLOR: AtomicU8 = AtomicU8::new(0);
@@ -489,8 +489,12 @@ pub fn gold_accent() -> Rgba {
     gold()
 }
 
-pub fn green_win() -> Rgba {
+pub fn positive() -> Rgba {
     rgb(palette().positive)
+}
+
+pub fn green_win() -> Rgba {
+    positive()
 }
 
 pub fn amber_warn() -> Rgba {
@@ -528,14 +532,6 @@ pub fn outcome_ink(win: bool, remake: bool) -> Rgba {
         profile_win()
     } else {
         profile_loss()
-    }
-}
-
-pub fn sentiment_ink(sentiment: &TagSentiment) -> Rgba {
-    match sentiment {
-        TagSentiment::Positive => green_win(),
-        TagSentiment::Warning => amber_warn(),
-        TagSentiment::Neutral => muted_fg(),
     }
 }
 

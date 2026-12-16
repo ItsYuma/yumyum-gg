@@ -405,8 +405,8 @@ impl AppShell {
         let gold_hwnd = self.gold_hwnd.load(Ordering::Acquire);
         let build_hwnd = self.build_hwnd.load(Ordering::Acquire);
         let live_hwnd = self.live_hwnd.load(Ordering::Acquire);
-        let key = rect_key(
-            plan.anchor,
+        let key = rect_key(RectKeyInput {
+            anchor: plan.anchor,
             gold_hwnd,
             build_hwnd,
             live_hwnd,
@@ -414,7 +414,7 @@ impl AppShell {
             live_scale,
             scoreboard_offset_x,
             scoreboard_offset_y,
-        );
+        });
         let mut ops: Vec<Win32OverlayOp> = Vec::new();
         if self.rect_key != Some(key) {
             self.rect_key = Some(key);
@@ -557,7 +557,7 @@ impl Win32OverlayOp {
     }
 }
 
-fn rect_key(
+struct RectKeyInput {
     anchor: Option<yumyum_core::LeagueWindowRect>,
     gold_hwnd: isize,
     build_hwnd: isize,
@@ -566,7 +566,19 @@ fn rect_key(
     live_scale: f32,
     scoreboard_offset_x: i32,
     scoreboard_offset_y: i32,
-) -> RectKey {
+}
+
+fn rect_key(input: RectKeyInput) -> RectKey {
+    let RectKeyInput {
+        anchor,
+        gold_hwnd,
+        build_hwnd,
+        live_hwnd,
+        scoreboard_scale,
+        live_scale,
+        scoreboard_offset_x,
+        scoreboard_offset_y,
+    } = input;
     let scoreboard_scale_bits = scoreboard_scale.to_bits();
     let live_scale_bits = live_scale.to_bits();
     match anchor {

@@ -347,7 +347,7 @@ fn parse_theme(value: &str) -> Option<ThemeId> {
 }
 
 fn parse_window(value: &str) -> Option<(f32, f32)> {
-    let (width, height) = value.split_once(['x', 'X'])?;
+    let (width, height) = value.split_once(['x', 'X', '×'])?;
     Some((width.parse().ok()?, height.parse().ok()?))
 }
 

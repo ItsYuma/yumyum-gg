@@ -65,10 +65,12 @@ pub fn menu_surface() -> gpui::Div {
         .rounded(px(10.))
 }
 
+#[allow(dead_code)]
 pub fn card_header() -> gpui::Div {
     div().p(px(16.)).flex().flex_col().gap(px(4.))
 }
 
+#[allow(dead_code)]
 pub fn card_title(text: impl Into<SharedString>) -> AnyElement {
     div()
         .text_base()

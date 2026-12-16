@@ -15,16 +15,17 @@ use yumyum_core::{
     DraftMatrixIndex, DraftMetaTable, DraftQuestion, EditableRunePage, GameId, GameflowPhase,
     GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect,
     LiveAbilityLevels, LiveBenchmark, LiveGameScouting, LiveGameState, LiveItem,
-    LiveObjectiveSummary, LivePlayer, LiveWinProbability, LocalMasteryEntry, LocalSummoner,
-    LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode,
-    PlayerProfile, PlayerTag, PostGameSummary, ProfileLossColor, ProfileProvider, ProfileWinColor,
-    QueueType, RankBucket, RankedEntry, Region, RiotId, Role, RuneTreeCatalog,
-    SkillAndTrinketAdvice, TagSentiment, TeamObjectives, TeamSide, ThemeId, TierGrade,
-    TierListFilter, TierListRegion, TierListSort, apply_sandbox_bench_swap, apply_sandbox_champion,
-    build_tier_list, compute_build_progress, compute_cs_per_min, compute_gold_diff,
-    compute_player_inventory_gold, default_draft_matrix_url, draft_stage, find_local_player,
-    live_benchmark, live_win_input, live_win_probability, next_lane, patch_family, same_patch,
-    sample_draft_state, sample_post_game_summary, skill_and_trinket_advice, strip_riot_tag,
+    LiveObjectiveSummary, LivePlayer, LiveWinInput, LiveWinProbability, LocalMasteryEntry,
+    LocalSummoner, LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary,
+    OverlayDisplayMode, PlayerProfile, PlayerTag, PostGameSummary, ProfileLossColor,
+    ProfileProvider, ProfileWinColor, QueueType, RankBucket, RankedEntry, Region, RiotId, Role,
+    RuneTreeCatalog, SkillAndTrinketAdvice, TagSentiment, TeamObjectives, TeamSide, ThemeId,
+    TierGrade, TierListFilter, TierListRegion, TierListSort, apply_sandbox_bench_swap,
+    apply_sandbox_champion, build_tier_list, compute_build_progress, compute_cs_per_min,
+    compute_gold_diff, compute_player_inventory_gold, default_draft_matrix_url, draft_stage,
+    find_local_player, live_benchmark, live_win_input, live_win_probability, next_lane,
+    patch_family, same_patch, sample_draft_state, sample_post_game_summary,
+    skill_and_trinket_advice, strip_riot_tag,
 };
 use yumyum_providers::{HybridProvider, LiveFetchPlan, LiveFetchUpdate};
 use yumyum_riot::LcuClient;
@@ -280,10 +281,6 @@ pub(crate) enum AppEvent {
         match_id: String,
         result: std::result::Result<MatchDetail, String>,
     },
-    ScoutingReady {
-        request: u64,
-        result: std::result::Result<Option<LiveGameScouting>, String>,
-    },
     LiveFetch {
         request: u64,
         local_puuid: String,
@@ -464,8 +461,6 @@ pub(crate) struct AppState {
     /// Draft win share captured when champ select becomes a live game.
     pub draft_win_prob_for_match: Option<f32>,
     pub live_scouting: Option<LiveGameScouting>,
-    pub scouting_loading: bool,
-    pub scouting_error: Option<String>,
     pub live: crate::live_demo::LiveSession,
     pub preview_overlay_mode: bool,
 
@@ -515,7 +510,6 @@ pub(crate) struct AppState {
     main_toggle_generation: u64,
     hibernate_request: u64,
     profile_request: u64,
-    scouting_request: u64,
     build_request: u64,
     tier_list_request: u64,
     builds_matchup_request: u64,
@@ -528,6 +522,20 @@ pub(crate) struct AppState {
     draft_matchup_inflight: FxHashSet<(u32, Role)>,
     draft_matchup_failed: FxHashSet<(u32, Role)>,
     draft_matrix_request: u64,
+}
+
+/// Offline stand-in for `--expand-live-read`. The clock matches the loaded demo roster.
+fn demo_live_win_probability() -> LiveWinProbability {
+    live_win_probability(LiveWinInput {
+        ally_gold_diff: 1_280,
+        ally_kill_diff: 4,
+        ally_turret_diff: 1,
+        ally_dragon_diff: 2,
+        ally_baron_diff: 0,
+        ally_grub_diff: 1,
+        game_time_secs: (12 * 60 + 34) as f64,
+        draft_win_prob: Some(0.56),
+    })
 }
 
 impl AppState {
@@ -638,8 +646,6 @@ impl AppState {
             live_win_prob: None,
             draft_win_prob_for_match: None,
             live_scouting: None,
-            scouting_loading: false,
-            scouting_error: None,
             live: crate::live_demo::LiveSession::idle(),
             preview_overlay_mode: false,
             available_builds: Vec::new(),
@@ -684,7 +690,6 @@ impl AppState {
             main_toggle_generation: 0,
             hibernate_request: 0,
             profile_request: 0,
-            scouting_request: 0,
             build_request: 0,
             tier_list_request: 0,
             builds_matchup_request: 0,
@@ -703,6 +708,9 @@ impl AppState {
         if let Some(launch) = crate::live_demo::live_demo() {
             state.live = crate::live_demo::LiveSession::from_demo(launch);
             state.live.read_expanded = launch.expand_live_read;
+            if launch.expand_live_read {
+                state.live_win_prob = Some(demo_live_win_probability());
+            }
             state.active_tab = AppTab::LiveGame;
             if launch.kind == crate::live_demo::LiveDemoKind::Overlay {
                 state.live.overlay_held = true;
@@ -719,7 +727,6 @@ impl AppState {
             AppEvent::MatchDetailReady { match_id, result } => {
                 self.apply_match_detail(match_id, result)
             }
-            AppEvent::ScoutingReady { request, result } => self.apply_scouting(request, result),
             AppEvent::LiveFetch {
                 request,
                 local_puuid,
@@ -1397,27 +1404,6 @@ impl AppState {
             return;
         }
         self.open_profile_dashboard(RiotId::new(name, tag, region), cx);
-    }
-
-    pub fn fetch_live_scouting(&mut self, cx: &mut Context<Self>) {
-        let target = self
-            .local_summoner
-            .as_ref()
-            .map(|summoner| summoner.riot_id.clone())
-            .or_else(|| {
-                self.current_profile
-                    .as_ref()
-                    .map(|profile| profile.riot_id.clone())
-            })
-            .or_else(|| RiotId::parse(&self.search_text, self.search_region));
-        let Some(riot_id) = target else {
-            self.scouting_error =
-                Some("Search a player or connect to the League client first.".into());
-            self.finish(Change::Desktop, cx);
-            return;
-        };
-        self.queue_scouting(riot_id);
-        self.finish(Change::Desktop, cx);
     }
 
     pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
@@ -3448,28 +3434,6 @@ impl AppState {
         }
     }
 
-    fn apply_scouting(
-        &mut self,
-        request: u64,
-        result: std::result::Result<Option<LiveGameScouting>, String>,
-    ) -> Change {
-        if request != self.scouting_request {
-            return Change::Silent;
-        }
-        self.scouting_loading = false;
-        match result {
-            Ok(scouting) => {
-                self.live_scouting = scouting;
-                self.scouting_error = None;
-                Change::Desktop
-            }
-            Err(err) => {
-                self.scouting_error = Some(err);
-                Change::Desktop
-            }
-        }
-    }
-
     fn apply_builds(
         &mut self,
         request: u64,
@@ -3616,22 +3580,6 @@ impl AppState {
         self.rt.spawn(async move {
             let result = fetch_profile_bundle(provider, storage, game, riot_id).await;
             let _ = tx.send(AppEvent::ProfileReady { request, result }).await;
-        });
-    }
-
-    fn queue_scouting(&mut self, riot_id: RiotId) {
-        self.scouting_request = self.scouting_request.wrapping_add(1);
-        let request = self.scouting_request;
-        self.scouting_loading = true;
-        self.scouting_error = None;
-        let provider = Arc::clone(&self.provider);
-        let tx = self.ui_tx.clone();
-        self.rt.spawn(async move {
-            let result = provider
-                .fetch_live_scouting(&riot_id)
-                .await
-                .map_err(|err| err.to_string());
-            let _ = tx.send(AppEvent::ScoutingReady { request, result }).await;
         });
     }
 
@@ -4693,14 +4641,12 @@ pub(crate) fn scouting_seat_for_profile(
         .find(|player| riot_ids_match(&player.riot_id, profile))
     {
         (player, "Blue")
-    } else if let Some(player) = scouting
-        .team_chaos
-        .iter()
-        .find(|player| riot_ids_match(&player.riot_id, profile))
-    {
-        (player, "Red")
     } else {
-        return None;
+        let player = scouting
+            .team_chaos
+            .iter()
+            .find(|player| riot_ids_match(&player.riot_id, profile))?;
+        (player, "Red")
     };
     if player.is_anonymous {
         return None;
@@ -5694,6 +5640,7 @@ async fn run_import(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_item(
     id: u32,
     name: &str,
@@ -5801,6 +5748,7 @@ pub(crate) fn preview_item_catalog() -> ItemCatalog {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_player(
     riot_id: &str,
     champion: &str,

@@ -33,7 +33,8 @@ pub fn live_view(
         }
     };
 
-    let show_telemetry = model.in_game || model.win.is_some() || model.gold.is_some();
+    let show_gold = model.in_game || model.gold.is_some();
+    let show_read = show_gold || model.win.is_some() || model.read_open;
     div()
         .id("live-scroll")
         .overflow_y_scroll()
@@ -56,14 +57,18 @@ pub fn live_view(
         .on_mouse_up(
             gpui::MouseButton::Left,
             cx.listener(|this, _, _, cx| {
-                if this.live_drag_active
-                    && let (Some(source), Some(target)) =
+                if this.live_drag_active {
+                    if let (Some(source), Some(target)) =
                         (this.live_drag_lane, this.live_drag_hover)
-                    && source != target
-                {
-                    this.state.update(cx, |state, cx| {
-                        state.swap_live_lanes(source, target, cx);
-                    });
+                        && source != target
+                    {
+                        this.state.update(cx, |state, cx| {
+                            state.swap_live_lanes(source, target, cx);
+                        });
+                    }
+                } else if let Some(lane) = this.live_drag_lane {
+                    this.state
+                        .update(cx, |state, cx| state.toggle_live_drawer(lane, cx));
                 }
                 this.live_drag_lane = None;
                 this.live_drag_hover = None;
@@ -72,24 +77,23 @@ pub fn live_view(
             }),
         )
         .child(crate::ui::live_roster::page(view, window, cx))
-        .when(show_telemetry, |column| {
-            column
-                .child(live_read(&model, cx))
-                .child(match model.gold.clone() {
-                    Some(snapshot) => gold_panel(snapshot, &model.players, cx),
-                    None => shadcn::card()
-                        .p(px(16.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(section_title("Team gold"))
-                        .child(shadcn::empty_state(
-                            "No live match",
-                            "Team gold appears once the live client reports a scoreboard.",
-                            None,
-                        ))
-                        .into_any_element(),
-                })
+        .when(show_read, |column| column.child(live_read(&model, cx)))
+        .when(show_gold, |column| {
+            column.child(match model.gold.clone() {
+                Some(snapshot) => gold_panel(snapshot, &model.players, cx),
+                None => shadcn::card()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(section_title("Team gold"))
+                    .child(shadcn::empty_state(
+                        "No live match",
+                        "Team gold appears once the live client reports a scoreboard.",
+                        None,
+                    ))
+                    .into_any_element(),
+            })
         })
         .into_any_element()
 }

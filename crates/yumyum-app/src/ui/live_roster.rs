@@ -7,10 +7,10 @@ use gpui::{
     div, img, prelude::*, px,
 };
 use yumyum_core::{
-    FetchCellStatus, HankoTone, LiveLayoutTier, LiveParticipant, LiveRoster, LiveScreen, Role,
-    TeamSide, compute_team_avg_rank, compute_team_season_wr, format_game_clock,
-    format_mastery_points, lane_glyph, lane_label, live_column_layout, live_content_width,
-    queue_live_label, role_readout, team_damage_for,
+    FetchCellStatus, HankoTone, LiveParticipant, LiveRoster, LiveScreen, Role, TeamSide,
+    compute_team_avg_rank, compute_team_season_wr, format_game_clock, format_mastery_points,
+    lane_glyph, lane_label, live_column_layout, live_content_width, queue_live_label, role_readout,
+    team_damage_for,
 };
 
 use crate::state::AppTab;
@@ -33,7 +33,7 @@ pub fn page(
     let layout = live_column_layout(live_content_width(width));
     let model = {
         let state = view.state.read(cx);
-        PageModel::from_state(&state, layout.tier)
+        PageModel::from_state(state)
     };
     div()
         .flex()
@@ -49,8 +49,6 @@ pub fn page(
 
 struct PageModel {
     screen: LiveScreen,
-    tier: LiveLayoutTier,
-    title_meta: String,
     live_dot: bool,
     queue_clock: String,
     hotkey: String,
@@ -81,7 +79,7 @@ struct Banner {
 }
 
 impl PageModel {
-    fn from_state(state: &AppState, tier: LiveLayoutTier) -> Self {
+    fn from_state(state: &AppState) -> Self {
         let session = &state.live;
         let roster = session.roster.clone();
         let (ad_ally, ap_ally, ally_rank, ally_wr) = team_bits(
@@ -163,8 +161,6 @@ impl PageModel {
         });
         Self {
             screen: session.screen,
-            tier,
-            title_meta: queue_clock.clone(),
             live_dot: matches!(
                 session.screen,
                 LiveScreen::Loading | LiveScreen::Loaded | LiveScreen::Partial
@@ -808,10 +804,12 @@ fn rows(
             roster,
             &row,
             layout,
-            open,
-            drag_source,
-            drag_hover,
-            model.screen == LiveScreen::Loading,
+            RowState {
+                open,
+                drag_source,
+                drag_hover,
+                loading: model.screen == LiveScreen::Loading,
+            },
             view,
             cx,
         ));
@@ -827,17 +825,33 @@ fn rows(
     column.into_any_element()
 }
 
-fn lane_row(
-    roster: &LiveRoster,
-    row: &yumyum_core::LiveLaneRow,
-    layout: yumyum_core::LiveColumnLayout,
+struct RowState {
     open: bool,
     drag_source: Option<Role>,
     drag_hover: Option<Role>,
     loading: bool,
+}
+
+struct HalfState {
+    loading: bool,
+    drag_source: bool,
+    drop_target: bool,
+}
+
+fn lane_row(
+    roster: &LiveRoster,
+    row: &yumyum_core::LiveLaneRow,
+    layout: yumyum_core::LiveColumnLayout,
+    flags: RowState,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
+    let RowState {
+        open,
+        drag_source,
+        drag_hover,
+        loading,
+    } = flags;
     let ally = roster.allies.get(row.ally_index);
     let enemy = roster.enemies.get(row.enemy_index);
     let source = drag_source == Some(row.role);
@@ -853,11 +867,31 @@ fn lane_row(
         .border_color(theme::border_subtle())
         .when(open, |row_el| row_el.bg(theme::drawer_active_row_bg()))
         .child(player_half(
-            ally, role, false, layout, loading, false, false, view, cx,
+            ally,
+            role,
+            false,
+            layout,
+            HalfState {
+                loading,
+                drag_source: false,
+                drop_target: false,
+            },
+            view,
+            cx,
         ))
         .child(spine(row, target))
         .child(player_half(
-            enemy, role, true, layout, loading, source, target, view, cx,
+            enemy,
+            role,
+            true,
+            layout,
+            HalfState {
+                loading,
+                drag_source: source,
+                drop_target: target,
+            },
+            view,
+            cx,
         ))
         .into_any_element()
 }
@@ -867,16 +901,20 @@ fn player_half(
     role: Role,
     enemy: bool,
     layout: yumyum_core::LiveColumnLayout,
-    loading: bool,
-    drag_source: bool,
-    drop_target: bool,
+    state: HalfState,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
+    let HalfState {
+        loading,
+        drag_source,
+        drop_target,
+    } = state;
     let Some(player) = player else {
         return div().flex_1().min_w(px(0.)).into_any_element();
     };
     let path = champion_art(view, cx, player.champion_id, &player.champion_name);
+    let focused = enemy && view.live_focused_lane == Some(role) && !drop_target;
     let mut half = div()
         .flex_1()
         .min_w(px(0.))
@@ -893,6 +931,10 @@ fn player_half(
                 .border_dashed()
                 .border_color(theme::primary())
         })
+        .when(focused, |half| {
+            half.border_1().border_color(theme::primary())
+        })
+        .hover(|style| style.bg(theme::row_hover_bg()))
         .cursor(if enemy {
             CursorStyle::OpenHand
         } else {
@@ -914,6 +956,7 @@ fn player_half(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     this.live_drag_lane = Some(lane);
+                    this.live_focused_lane = Some(lane);
                     this.live_drag_hover = None;
                     this.live_drag_active = false;
                     this.live_drag_origin =
@@ -946,20 +989,20 @@ fn player_half(
         }
     }
     let lane = role;
+    if !enemy && !player.is_hidden {
+        half = half.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.state
+                    .update(cx, |state, cx| state.toggle_live_drawer(lane, cx));
+            }),
+        );
+    }
     half.on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |this, _, _, cx| {
-            if this.live_drag_active {
-                return;
-            }
-            this.state
-                .update(cx, |state, cx| state.toggle_live_drawer(lane, cx));
-        }),
-    )
-    .on_mouse_down(
         MouseButton::Right,
         cx.listener(move |this, _, _, cx| {
             if enemy {
+                this.live_focused_lane = Some(lane);
                 this.live_menu_lane = Some(lane);
                 this.live_menu_swap = false;
                 cx.notify();

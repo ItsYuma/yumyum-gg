@@ -144,6 +144,16 @@ pub(crate) fn build_omni_items(
     items
 }
 
+fn step_live_lane(current: Option<Role>, delta: i32) -> Role {
+    let lanes = Role::LANES;
+    let Some(index) = current.and_then(|role| lanes.iter().position(|lane| *lane == role)) else {
+        return if delta < 0 { Role::Support } else { Role::Top };
+    };
+    let last = lanes.len() as i32 - 1;
+    let next = (index as i32 + delta).clamp(0, last) as usize;
+    lanes[next]
+}
+
 fn chord_from_keystroke(stroke: &gpui::Keystroke) -> Option<yumyum_core::HotkeyChord> {
     let token = stroke
         .key_char
@@ -189,6 +199,7 @@ pub struct MainWindowView {
     pub live_drag_hover: Option<Role>,
     pub live_drag_active: bool,
     pub live_drag_origin: (f32, f32),
+    pub live_focused_lane: Option<Role>,
     pub live_menu_lane: Option<Role>,
     pub live_menu_swap: bool,
     pub live_hotkey_capture: bool,
@@ -367,6 +378,7 @@ impl MainWindowView {
             live_drag_hover: None,
             live_drag_active: false,
             live_drag_origin: (0.0, 0.0),
+            live_focused_lane: None,
             live_menu_lane: None,
             live_menu_swap: false,
             live_hotkey_capture: false,
@@ -380,7 +392,12 @@ impl MainWindowView {
         view
     }
 
-    fn on_app_key(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_app_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = event.keystroke.key.as_str();
         if self.live_hotkey_capture {
             if key == "escape" {
@@ -396,11 +413,13 @@ impl MainWindowView {
             return;
         }
         let on_live = self.state.read(cx).active_tab == AppTab::LiveGame;
-        if !on_live {
+        if !on_live || self.live_text_focused(window, cx) {
             return;
         }
+        let mods = event.keystroke.modifiers;
         if key == "escape" {
             self.live_menu_lane = None;
+            self.live_focused_lane = None;
             self.live_drag_lane = None;
             self.live_drag_hover = None;
             self.live_drag_active = false;
@@ -409,16 +428,47 @@ impl MainWindowView {
             cx.notify();
             return;
         }
-        if event.keystroke.modifiers.alt && (key == "up" || key == "down") {
+        if mods.alt && (key == "up" || key == "down") {
             let lane = self
-                .live_menu_lane
+                .live_focused_lane
+                .or(self.live_menu_lane)
                 .or_else(|| self.state.read(cx).live.open_lane);
             if let Some(lane) = lane {
                 let delta = if key == "up" { -1 } else { 1 };
                 self.state
                     .update(cx, |state, cx| state.nudge_live_lane(lane, delta, cx));
+                self.live_focused_lane = Some(step_live_lane(Some(lane), delta));
+                cx.notify();
             }
+            return;
         }
+        if !mods.alt && !mods.control && !mods.platform && (key == "up" || key == "down") {
+            let delta = if key == "up" { -1 } else { 1 };
+            self.live_focused_lane = Some(step_live_lane(self.live_focused_lane, delta));
+            cx.notify();
+            return;
+        }
+        if key == "contextmenu" || key == "menu" || (key == "f10" && mods.shift) {
+            if let Some(lane) = self.live_focused_lane.or(self.live_menu_lane) {
+                self.live_menu_lane = Some(lane);
+                self.live_menu_swap = false;
+                cx.notify();
+            }
+            return;
+        }
+        if key == "enter"
+            && let Some(lane) = self.live_focused_lane
+        {
+            self.state
+                .update(cx, |state, cx| state.toggle_live_drawer(lane, cx));
+        }
+    }
+
+    fn live_text_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.search_input.read(cx).is_focused(window)
+            || self.champion_input.read(cx).is_focused(window)
+            || self.opponent_input.read(cx).is_focused(window)
+            || self.draft_search_input.read(cx).is_focused(window)
     }
 
     fn install_sync(&mut self, cx: &mut Context<Self>) {
