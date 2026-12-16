@@ -72,22 +72,18 @@ struct ListenerState {
 /// The handle is `Sync`, so [`notify`](HotkeyHandle::notify) can run from the
 /// thread that flips `is_league_focused` or `hold_enabled`.
 #[must_use = "dropping the handle unregisters hotkeys and joins the listener"]
-pub struct HotkeyHandle {
+#[derive(Clone)]
+pub struct HotkeyWake {
     state: Arc<ListenerState>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: thread::Thread,
 }
 
-impl HotkeyHandle {
-    /// Wakes an idle listener so it re-reads the focus and hold flags.
-    ///
-    /// While tab sampling is off the thread waits with `INFINITE` (~0% CPU).
-    /// Call this after storing either flag. A registered hotkey also wakes it.
+impl HotkeyWake {
     pub fn notify(&self) {
         if self.state.stop.load(Ordering::Acquire) {
             return;
         }
         let tid = self.state.thread_id.load(Ordering::Acquire);
-        // Only the live listener may be poked. A quit thread id can be reused.
         #[cfg(windows)]
         if tid != 0 && !self.state.stop.load(Ordering::Acquire) {
             unsafe {
@@ -96,9 +92,27 @@ impl HotkeyHandle {
         }
         #[cfg(not(windows))]
         let _ = tid;
-        if let Some(handle) = self.thread.lock().unwrap().as_ref() {
-            handle.thread().unpark();
-        }
+        self.thread.unpark();
+    }
+}
+
+pub struct HotkeyHandle {
+    state: Arc<ListenerState>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    wake: HotkeyWake,
+}
+
+impl HotkeyHandle {
+    /// Wakes an idle listener so it re-reads the focus and hold flags.
+    ///
+    /// While tab sampling is off the thread waits with `INFINITE` (~0% CPU).
+    /// Call this after storing either flag. A registered hotkey also wakes it.
+    pub fn notify(&self) {
+        self.wake.notify();
+    }
+
+    pub fn wake(&self) -> HotkeyWake {
+        self.wake.clone()
     }
 
     /// Unregisters hotkeys, posts `WM_QUIT`, and joins the listener.
@@ -193,10 +207,25 @@ pub fn spawn_hotkey_listener_with(
             )
         })
         .expect("spawn hotkey listener");
+    let wake = HotkeyWake {
+        state: Arc::clone(&state),
+        thread: thread.thread().clone(),
+    };
     HotkeyHandle {
         state,
         thread: Mutex::new(Some(thread)),
+        wake,
     }
+}
+
+/// Stores a validated chord where the listener will read it on the next wake.
+pub fn publish_live_chord(
+    slot: &Mutex<HotkeyChord>,
+    chord: HotkeyChord,
+) -> Result<HotkeyChord, yumyum_core::HotkeyReject> {
+    let chord = chord.validate()?;
+    *slot.lock().unwrap_or_else(|error| error.into_inner()) = chord.clone();
+    Ok(chord)
 }
 
 #[cfg(windows)]
@@ -495,6 +524,28 @@ mod tests {
         assert_eq!(tab_transition(true, true), None);
         assert_eq!(tab_transition(false, true), Some(AppHotkey::HoldTabDown));
         assert_eq!(tab_transition(true, false), Some(AppHotkey::HoldTabUp));
+    }
+
+    #[test]
+    fn rebound_chord_passes_through_the_shared_slot() {
+        let slot = Mutex::new(yumyum_core::HotkeyChord::default());
+        let stored = super::publish_live_chord(
+            &slot,
+            yumyum_core::HotkeyChord {
+                ctrl: true,
+                shift: false,
+                alt: true,
+                key: 'p',
+            },
+        )
+        .expect("chord");
+        let (modifiers, vk) = super::chord_to_win32(&stored);
+        let (defaults, _) = super::chord_to_win32(&yumyum_core::HotkeyChord::default());
+        assert_ne!(modifiers, defaults);
+        assert_eq!(vk, u32::from(b'P'));
+        assert_ne!(modifiers & 0x0001, 0);
+        assert_eq!(modifiers & 0x0004, 0);
+        assert_eq!(slot.lock().unwrap().key, 'P');
     }
 
     #[test]
