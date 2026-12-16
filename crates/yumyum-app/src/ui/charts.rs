@@ -1989,9 +1989,14 @@ fn paint_circle(window: &mut gpui::Window, cx: f32, cy: f32, radius: f32, color:
     }
 }
 
+/// Finite share in `0..=1`. Non-finite values sit on the even ring before clamping.
+fn unit_share(share: f32) -> f32 {
+    (if share.is_finite() { share } else { 0.5 }).clamp(0.0, 1.0)
+}
+
 /// Vertex radius on DPM's 100×100 radar: `14 + 26 * share`.
 pub fn radar_vertex_radius(share: f32) -> f32 {
-    14.0 + 26.0 * share.clamp(0.0, 1.0)
+    14.0 + 26.0 * unit_share(share)
 }
 
 /// Point in a 100×100 radar. Index 0 is the top axis.
@@ -2071,10 +2076,7 @@ fn radar_frame(size: f32, count: usize) -> RadarFrame {
 /// Six-axis team radar. Each value is Blue's share of that axis, in `0..=1`.
 pub fn draft_radar_chart(axes: Vec<(&'static str, f32)>, size: f32) -> AnyElement {
     let count = axes.len().max(3);
-    let blue: Vec<f32> = axes
-        .iter()
-        .map(|(_, share)| share.clamp(0.0, 1.0))
-        .collect();
+    let blue: Vec<f32> = axes.iter().map(|(_, share)| unit_share(*share)).collect();
     let red: Vec<f32> = blue.iter().copied().map(|share| 1.0 - share).collect();
     let grid = theme::with_alpha(theme::palette().border, 0.9);
     let blue_fill = theme::with_alpha(theme::blue_order_hex(), 0.24);
@@ -2132,7 +2134,7 @@ pub fn draft_radar_chart(axes: Vec<(&'static str, f32)>, size: f32) -> AnyElemen
                 .into_iter()
                 .zip(axes.iter())
                 .map(|((left, top), (label, share))| {
-                    let share = share.clamp(0.0, 1.0);
+                    let share = unit_share(*share);
                     div()
                         .absolute()
                         .left(px(left))
@@ -2167,7 +2169,7 @@ pub fn draft_radar_chart(axes: Vec<(&'static str, f32)>, size: f32) -> AnyElemen
 
 /// Ally-versus-enemy win share bar with configurable height. Blue is always the local side.
 pub fn win_probability_track_h(blue_share: f32, height: f32) -> AnyElement {
-    let share = blue_share.clamp(0.0, 1.0);
+    let share = unit_share(blue_share);
     div()
         .h(px(height))
         .w_full()
@@ -2437,6 +2439,29 @@ mod tests {
         let share = yumyum_core::axis_share(shifted_blue, shifted_red);
         assert!(share < 0.5);
         assert!(super::radar_vertex_radius(share) < super::radar_vertex_radius(1.0 - share));
+    }
+
+    #[test]
+    fn non_finite_shares_use_the_even_radius_without_reshaping() {
+        assert!(
+            (super::radar_vertex_radius(f32::NAN) - super::radar_vertex_radius(0.5)).abs() < 1e-4
+        );
+        assert!((super::radar_vertex_radius(f32::INFINITY) - 27.0).abs() < 1e-4);
+        assert!((super::radar_vertex_radius(f32::NEG_INFINITY) - 27.0).abs() < 1e-4);
+        assert!((super::radar_vertex_radius(-0.25) - 14.0).abs() < 1e-4);
+        assert!((super::radar_vertex_radius(1.0) - 40.0).abs() < 1e-4);
+        let _track = super::win_probability_track_h(f32::NAN, 8.0);
+        let _radar = super::draft_radar_chart(
+            vec![
+                ("Early", f32::NAN),
+                ("Mid", f32::INFINITY),
+                ("Late", 0.4),
+                ("Damage", 0.6),
+                ("Frontline", -0.2),
+                ("Synergy", 0.5),
+            ],
+            158.0,
+        );
     }
 
     #[test]

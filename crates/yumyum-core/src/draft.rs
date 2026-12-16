@@ -14,6 +14,10 @@ use crate::{
 
 const SHRINK_PRIOR: f32 = 40.0;
 const SUGGESTION_LIMIT: usize = 8;
+/// Logistic scale for draft win share. Wider than `0.04`, so a noisy gap stays near 50%.
+const VERDICT_LOGISTIC_SCALE: f32 = 0.065;
+/// A favored side needs one term at least this large, in gap units, before we name it.
+const VERDICT_REASON_FLOOR: f32 = 0.008;
 
 /// OP.GG damage profile, blended with Data Dragon when the tool omits it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -200,6 +204,8 @@ pub struct PairSynergy {
     pub left: Role,
     pub right: Role,
     pub value: f32,
+    /// Real pairwise sample (OP.GG duo or the draft matrix). Tag guesses are `false`,
+    /// so insights can ignore them. The name stays `from_opgg` for existing callers.
     pub from_opgg: bool,
 }
 
@@ -248,6 +254,9 @@ pub struct DraftAnalysis {
     pub enemies: TeamDraftModel,
     pub axes: Vec<RadarAxis>,
     pub win_probability: f32,
+    /// Why the favored side is ahead, in gap units from the decomposed verdict.
+    /// `None` when the draft is even, or when no single term is large enough to name.
+    pub verdict_reason: Option<String>,
     pub insights: Vec<String>,
     pub spotlight: LaneSpotlight,
 }
@@ -305,15 +314,21 @@ pub fn normalize_rate(value: f32) -> f32 {
 }
 
 /// `blue / (blue + red)`, or `0.5` when both sides are zero.
+/// Non-finite and negative inputs are treated as zero before the ratio, so a
+/// negative side cannot push the share above 1.
 pub fn axis_share(blue: f32, red: f32) -> f32 {
-    let blue = if blue.is_finite() { blue } else { 0.0 };
-    let red = if red.is_finite() { red } else { 0.0 };
-    let sum = blue + red;
-    if sum > 0.0 {
-        (blue / sum).clamp(0.0, 1.0)
+    let blue = if blue.is_finite() && blue > 0.0 {
+        blue
     } else {
-        0.5
-    }
+        0.0
+    };
+    let red = if red.is_finite() && red > 0.0 {
+        red
+    } else {
+        0.0
+    };
+    let sum = blue + red;
+    if sum > 0.0 { blue / sum } else { 0.5 }
 }
 
 /// Lifts negative synergy so the radar ratio stays defined. A 0–0 tie becomes 0.05 / 0.05.
@@ -427,11 +442,7 @@ pub fn analyze_draft(input: &DraftInput<'_>) -> DraftAnalysis {
         aram,
     );
     let spotlight = spotlight(input, &allies, &enemies, role);
-    let (matchup_edge, _) = lane_matchup(input, spotlight.local_id, spotlight.enemy_id, role);
-    let local_pool = local_pool_term(input, spotlight.local_id);
-    let matrix_gap = matrix_matchup_gap(input, &allies, &enemies);
-    let win_probability =
-        team_win_probability(&allies, &enemies, matchup_edge, local_pool, matrix_gap);
+    let (win_probability, verdict_reason) = evaluate_verdict(input, &allies, &enemies);
     let axes = radar_axes(&allies, &enemies);
     let insights = draft_insights(&allies, &enemies, &spotlight, &axes);
     let suggestions = if input.question == DraftQuestion::Build {
@@ -448,6 +459,7 @@ pub fn analyze_draft(input: &DraftInput<'_>) -> DraftAnalysis {
         enemies,
         axes,
         win_probability,
+        verdict_reason,
         insights,
         spotlight,
     }
@@ -539,9 +551,7 @@ fn assemble_team(
     let mut mid = 0.0;
     let mut late = 0.0;
     let mut damage_sum = 0.0;
-    let mut damage_count = 0.0;
     let mut front_sum = 0.0;
-    let mut front_count = 0.0;
     let mut physical_sum = 0.0;
     for seat in &picked_views {
         let info = input.catalog.by_id.get(&seat.champion_id);
@@ -556,11 +566,9 @@ fn assemble_team(
         physical_sum += physical;
         if !has_tag(info, "tank") {
             damage_sum += meta;
-            damage_count += 1.0;
         }
         if has_tag(info, "tank") || has_tag(info, "fighter") {
             front_sum += meta;
-            front_count += 1.0;
         }
     }
     let denom = (picked as f32).max(1.0);
@@ -587,16 +595,8 @@ fn assemble_team(
         early: if picked == 0 { 0.0 } else { early / denom },
         mid: if picked == 0 { 0.0 } else { mid / denom },
         late: if picked == 0 { 0.0 } else { late / denom },
-        damage: if damage_count == 0.0 {
-            0.0
-        } else {
-            damage_sum / damage_count
-        },
-        frontline: if front_count == 0.0 {
-            0.0
-        } else {
-            front_sum / front_count
-        },
+        damage: if picked == 0 { 0.0 } else { damage_sum / denom },
+        frontline: if picked == 0 { 0.0 } else { front_sum / denom },
         synergy,
         physical_share: if picked == 0 {
             0.5
@@ -823,8 +823,17 @@ fn synergy_between(
     right_role: Role,
     input: &DraftInput<'_>,
 ) -> (f32, bool) {
-    if let Some(delta) = opgg_synergy_delta(input.matchups, left_id, right_id)
-        .or_else(|| opgg_synergy_delta(input.matchups, right_id, left_id))
+    if let Some(delta) =
+        opgg_synergy_delta(input.matchups, left_id, left_role, right_id, right_role).or_else(|| {
+            opgg_synergy_delta(input.matchups, right_id, right_role, left_id, left_role)
+        })
+    {
+        return (delta.clamp(-0.08, 0.08), true);
+    }
+    if let Some(matrix) = input.matrix
+        && let Some((delta, games)) = matrix.ally_synergy_delta(left_id, right_id)
+        && games >= 30
+        && delta.is_finite()
     {
         return (delta.clamp(-0.08, 0.08), true);
     }
@@ -836,18 +845,62 @@ fn synergy_between(
     )
 }
 
-fn opgg_synergy_delta(matchups: &[ChampionMatchupIntel], owner: u32, partner: u32) -> Option<f32> {
-    let intel = matchups.iter().find(|intel| intel.champion_id == owner)?;
-    let entry = intel
+fn opgg_synergy_delta(
+    matchups: &[ChampionMatchupIntel],
+    owner: u32,
+    owner_role: Role,
+    partner: u32,
+    partner_role: Role,
+) -> Option<f32> {
+    let mut fallback = None;
+    for intel in matchups.iter().filter(|intel| intel.champion_id == owner) {
+        let Some(delta) = synergy_delta_in(intel, partner, partner_role) else {
+            continue;
+        };
+        if role_compatible(intel.role, owner_role) {
+            return Some(delta);
+        }
+        if fallback.is_none() {
+            fallback = Some(delta);
+        }
+    }
+    fallback
+}
+
+fn synergy_delta_in(intel: &ChampionMatchupIntel, partner: u32, partner_role: Role) -> Option<f32> {
+    let mut fallback = None;
+    for entry in intel
         .synergies
         .iter()
-        .find(|entry| entry.champion_id == partner)?;
+        .filter(|entry| entry.champion_id == partner)
+    {
+        let Some(delta) = entry_synergy_delta(entry) else {
+            continue;
+        };
+        if role_compatible(entry.position, partner_role) {
+            return Some(delta);
+        }
+        if fallback.is_none() {
+            fallback = Some(delta);
+        }
+    }
+    fallback
+}
+
+fn entry_synergy_delta(entry: &DraftSynergyEntry) -> Option<f32> {
     let win_rate = normalize_rate(entry.win_rate);
     if win_rate <= 0.0 {
-        None
-    } else {
-        Some(win_rate - 0.5)
+        return None;
     }
+    Some(if entry.play > 0 {
+        shrunk_win_rate(win_rate, entry.play as f32) - 0.5
+    } else {
+        win_rate - 0.5
+    })
+}
+
+fn role_compatible(left: Role, right: Role) -> bool {
+    left == right || left == Role::All || right == Role::All
 }
 
 fn tag_synergy(
@@ -858,7 +911,8 @@ fn tag_synergy(
     let marksman_support = (has_tag(left, "marksman") && has_tag(right, "support"))
         || (has_tag(right, "marksman") && has_tag(left, "support"));
     if marksman_support {
-        return 0.015;
+        // Stay under the 0.012 insight floor. Tag guesses are not real pair data.
+        return 0.008;
     }
     if has_tag(left, "marksman") && has_tag(right, "marksman") {
         return -0.01;
@@ -986,13 +1040,19 @@ fn meta_row(
 }
 
 /// OP.GG win rate, blended with the matrix role rate when both exist.
+/// A missing or non-positive win rate is absent, not a 0% sample.
 fn champion_strength(input: &DraftInput<'_>, champion_id: u32, role: Role) -> f32 {
-    let opgg = meta_row(input.meta, champion_id, role)
-        .map(|row| shrunk_win_rate(normalize_rate(row.win_rate), row.play as f32));
+    let opgg = meta_row(input.meta, champion_id, role).and_then(|row| {
+        let rate = normalize_rate(row.win_rate);
+        (rate > 0.0).then(|| shrunk_win_rate(rate, row.play as f32))
+    });
     let matrix = input.matrix.and_then(|matrix| {
-        matrix
-            .champion_role_win_rate(champion_id, role)
-            .map(|(rate, games)| shrunk_win_rate(rate, games as f32))
+        let (rate, games) = matrix.champion_role_win_rate(champion_id, role)?;
+        if !rate.is_finite() || rate <= 0.0 || games == 0 {
+            None
+        } else {
+            Some(shrunk_win_rate(rate, games as f32))
+        }
     });
     match (opgg, matrix) {
         (Some(opgg), Some(matrix)) => 0.55 * opgg + 0.45 * matrix,
@@ -1153,39 +1213,6 @@ fn lane_matchup(input: &DraftInput<'_>, local_id: u32, enemy_id: u32, role: Role
     }
 }
 
-fn local_pool_term(input: &DraftInput<'_>, champion_id: u32) -> f32 {
-    if champion_id == 0 {
-        return 0.0;
-    }
-    pool_term(input, champion_id).0
-}
-
-fn pool_term(input: &DraftInput<'_>, champion_id: u32) -> (f32, u32, bool) {
-    let mastery = input
-        .mastery
-        .iter()
-        .find(|entry| entry.champion_id == champion_id)
-        .map(|entry| entry.level)
-        .unwrap_or(0);
-    let personal = input
-        .personal
-        .iter()
-        .find(|entry| entry.champion_id == champion_id && entry.games > 0);
-    if mastery == 0 && personal.is_none() && !input.champion_pool.contains(&champion_id) {
-        return (0.0, 0, false);
-    }
-    let mastery_term = (mastery as f32 / 7.0).clamp(0.0, 1.0);
-    let form = personal
-        .map(|entry| ((entry.wins as f32 / entry.games as f32) - 0.5) * 2.0)
-        .unwrap_or(0.0);
-    let mut score = 0.6 * mastery_term + 0.4 * form;
-    let in_pool = input.champion_pool.contains(&champion_id);
-    if in_pool {
-        score += 0.05;
-    }
-    (score, mastery, in_pool)
-}
-
 /// Which side the draft win share favors. A rounded gap under 3 points stays even.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraftEdge {
@@ -1197,8 +1224,8 @@ pub enum DraftEdge {
 impl DraftEdge {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Blue => "Blue favored",
-            Self::Red => "Red favored",
+            Self::Blue => "Your team favored",
+            Self::Red => "Enemy favored",
             Self::Even => "Even",
         }
     }
@@ -1220,31 +1247,267 @@ pub fn draft_edge(blue_share: f32) -> DraftEdge {
     }
 }
 
-fn team_win_probability(
+#[derive(Clone, Copy)]
+struct VerdictTerms {
+    meta: f32,
+    synergy: f32,
+    matchup: f32,
+    frontline: f32,
+    damage_mix: f32,
+    matrix: f32,
+}
+
+impl VerdictTerms {
+    fn sum(self) -> f32 {
+        self.meta + self.synergy + self.matchup + self.frontline + self.damage_mix + self.matrix
+    }
+
+    fn negated(self) -> Self {
+        Self {
+            meta: -self.meta,
+            synergy: -self.synergy,
+            matchup: -self.matchup,
+            frontline: -self.frontline,
+            damage_mix: -self.damage_mix,
+            matrix: -self.matrix,
+        }
+    }
+}
+
+/// Team win share and the single sentence that explains a non-even edge.
+///
+/// Swapping the two teams complements the share exactly. A mirror (same
+/// champions in the same seats) is `0.5`. Mastery and champion-pool comfort
+/// stay out of this curve; they only affect pick suggestions.
+fn evaluate_verdict(
+    input: &DraftInput<'_>,
     allies: &TeamDraftModel,
     enemies: &TeamDraftModel,
-    matchup_edge: f32,
-    local_pool: f32,
-    matrix_gap: f32,
-) -> f32 {
-    if allies.picked == 0 && enemies.picked == 0 {
-        return 0.5;
+) -> (f32, Option<String>) {
+    let ally_key = team_key(allies);
+    let enemy_key = team_key(enemies);
+    if ally_key == enemy_key {
+        return (0.5, None);
     }
-    let ally =
-        0.65 * allies.meta_mean + 0.20 * allies.synergy + 0.10 * matchup_edge + 0.05 * local_pool;
-    let enemy = 0.65 * enemies.meta_mean + 0.20 * enemies.synergy;
-    // Frontline and damage mix nudge the same curve. A one-champion hover
-    // only gets part of that gap; a full board gets all of it.
-    // `matrix_gap` is zero until a pairwise matrix is loaded.
-    let gap = ally - enemy + 0.06 * composition_edge(allies, enemies) + matrix_gap;
+    let canonical = ally_key < enemy_key;
+    let (first, second) = if canonical {
+        (allies, enemies)
+    } else {
+        (enemies, allies)
+    };
+    let terms = verdict_terms(input, first, second);
+    let share = logistic_share(terms.sum(), verdict_confidence(first, second));
+    let (share, terms) = if canonical {
+        (share, terms)
+    } else {
+        (1.0 - share, terms.negated())
+    };
+    (share, verdict_reason(share, terms))
+}
+
+fn team_key(team: &TeamDraftModel) -> Vec<(u8, u32)> {
+    team.seats
+        .iter()
+        .map(|seat| (role_key(seat.role), seat.champion_id))
+        .collect()
+}
+
+fn role_key(role: Role) -> u8 {
+    match role {
+        Role::Top => 0,
+        Role::Jungle => 1,
+        Role::Mid => 2,
+        Role::Adc => 3,
+        Role::Support => 4,
+        Role::None => 5,
+        Role::All => 6,
+    }
+}
+
+fn verdict_confidence(allies: &TeamDraftModel, enemies: &TeamDraftModel) -> f32 {
     let filled = ((allies.picked.min(5) + enemies.picked.min(5)) as f32 / 10.0).clamp(0.0, 1.0);
-    let confidence = 0.50 + 0.50 * filled;
-    let share = 1.0 / (1.0 + (-(gap * confidence) / 0.04).exp());
+    0.50 + 0.50 * filled
+}
+
+fn logistic_share(gap: f32, confidence: f32) -> f32 {
+    let x = gap * confidence / VERDICT_LOGISTIC_SCALE;
+    if !x.is_finite() {
+        return if gap > 0.0 {
+            1.0
+        } else if gap < 0.0 {
+            0.0
+        } else {
+            0.5
+        };
+    }
+    let share = 1.0 / (1.0 + (-x).exp());
     if share.is_finite() {
         share.clamp(0.0, 1.0)
+    } else if gap > 0.0 {
+        1.0
+    } else if gap < 0.0 {
+        0.0
     } else {
         0.5
     }
+}
+
+fn verdict_terms(
+    input: &DraftInput<'_>,
+    allies: &TeamDraftModel,
+    enemies: &TeamDraftModel,
+) -> VerdictTerms {
+    if allies.picked == 0 && enemies.picked == 0 {
+        return VerdictTerms {
+            meta: 0.0,
+            synergy: 0.0,
+            matchup: 0.0,
+            frontline: 0.0,
+            damage_mix: 0.0,
+            matrix: 0.0,
+        };
+    }
+    let (frontline, damage_mix) = composition_terms(allies, enemies);
+    VerdictTerms {
+        meta: 0.65 * allies.meta_mean - 0.65 * enemies.meta_mean,
+        synergy: 0.20 * allies.synergy - 0.20 * enemies.synergy,
+        matchup: 0.10 * symmetric_matchup_edge(input, allies, enemies),
+        frontline,
+        damage_mix,
+        matrix: matrix_matchup_gap(input, allies, enemies),
+    }
+}
+
+fn verdict_reason(share: f32, terms: VerdictTerms) -> Option<String> {
+    if draft_edge(share) == DraftEdge::Even {
+        return None;
+    }
+    let favored_positive = draft_edge(share) == DraftEdge::Blue;
+    let candidates = [
+        (terms.meta, "Stronger meta picks"),
+        (terms.synergy, "Stronger pair synergy"),
+        (terms.matchup, "Favorable lane matchups"),
+        (terms.frontline, "Stronger frontline"),
+        (terms.damage_mix, "Better damage mix"),
+        (terms.matrix, "Stronger matchup data"),
+    ];
+    let mut best_value = f32::NEG_INFINITY;
+    let mut best_label: Option<&str> = None;
+    for (value, label) in candidates {
+        if !value.is_finite() {
+            continue;
+        }
+        let directed = if favored_positive { value } else { -value };
+        if directed > best_value {
+            best_value = directed;
+            best_label = Some(label);
+        }
+    }
+    if best_value < VERDICT_REASON_FLOOR {
+        None
+    } else {
+        best_label.map(str::to_string)
+    }
+}
+
+/// Mean lane edge from real counter samples. Positive means `allies` win the lanes.
+/// Missing lanes are skipped. There is no meta-rate fallback.
+fn symmetric_matchup_edge(
+    input: &DraftInput<'_>,
+    allies: &TeamDraftModel,
+    enemies: &TeamDraftModel,
+) -> f32 {
+    let mut sum = 0.0;
+    let mut count = 0.0;
+    let use_lanes = allies
+        .seats
+        .iter()
+        .chain(enemies.seats.iter())
+        .any(|seat| is_lane(seat.role));
+    if use_lanes {
+        for role in Role::LANES {
+            let Some(ally) = allies
+                .seats
+                .iter()
+                .find(|seat| seat.role == role && seat.champion_id != 0)
+            else {
+                continue;
+            };
+            let Some(enemy) = enemies
+                .seats
+                .iter()
+                .find(|seat| seat.role == role && seat.champion_id != 0)
+            else {
+                continue;
+            };
+            if let Some(edge) =
+                lane_counter_edge(input.matchups, ally.champion_id, enemy.champion_id, role)
+            {
+                sum += edge;
+                count += 1.0;
+            }
+        }
+    } else {
+        for (ally, enemy) in allies.seats.iter().zip(enemies.seats.iter()) {
+            if ally.champion_id == 0 || enemy.champion_id == 0 {
+                continue;
+            }
+            if let Some(edge) = lane_counter_edge(
+                input.matchups,
+                ally.champion_id,
+                enemy.champion_id,
+                Role::All,
+            ) {
+                sum += edge;
+                count += 1.0;
+            }
+        }
+    }
+    if count == 0.0 { 0.0 } else { sum / count }
+}
+
+/// Ally win-rate edge in one lane. Both counter sheets are averaged when present,
+/// and a single sheet is read in the direction that stays antisymmetric after a swap.
+fn lane_counter_edge(
+    matchups: &[ChampionMatchupIntel],
+    ally_id: u32,
+    enemy_id: u32,
+    role: Role,
+) -> Option<f32> {
+    if ally_id == 0 || enemy_id == 0 || ally_id == enemy_id {
+        return None;
+    }
+    let (rate, play) = symmetric_ally_win_rate(matchups, ally_id, enemy_id, role)?;
+    Some(shrunk_win_rate(rate, play) - 0.5)
+}
+
+fn symmetric_ally_win_rate(
+    matchups: &[ChampionMatchupIntel],
+    ally_id: u32,
+    enemy_id: u32,
+    role: Role,
+) -> Option<(f32, f32)> {
+    let from_enemy = counter_observation(matchups, enemy_id, role, ally_id);
+    let from_ally = counter_observation(matchups, ally_id, role, enemy_id)
+        .map(|(enemy_rate, play)| (1.0 - enemy_rate, play));
+    match (from_enemy, from_ally) {
+        (Some((left, left_play)), Some((right, right_play))) => {
+            Some(((left + right) * 0.5, (left_play + right_play) * 0.5))
+        }
+        (Some(rate), None) | (None, Some(rate)) => Some(rate),
+        (None, None) => None,
+    }
+}
+
+fn counter_observation(
+    matchups: &[ChampionMatchupIntel],
+    subject_id: u32,
+    role: Role,
+    other_id: u32,
+) -> Option<(f32, f32)> {
+    let entry = counter_entry(matchups, subject_id, role, other_id)?;
+    let rate = counter_win_rate(matchups, subject_id, role, other_id)?;
+    Some((rate, entry.play as f32))
 }
 
 fn matrix_matchup_gap(
@@ -1321,14 +1584,14 @@ fn adjacent_lane(left: Role, right: Role) -> bool {
     )
 }
 
-fn composition_edge(allies: &TeamDraftModel, enemies: &TeamDraftModel) -> f32 {
+fn composition_terms(allies: &TeamDraftModel, enemies: &TeamDraftModel) -> (f32, f32) {
     if allies.picked == 0 || enemies.picked == 0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let front = (allies.frontline - enemies.frontline).clamp(-0.35, 0.35);
     let mix = (damage_stack(enemies.physical_share) - damage_stack(allies.physical_share))
         .clamp(-0.35, 0.35);
-    (0.6 * front + 0.4 * mix).clamp(-0.35, 0.35)
+    (0.06 * 0.6 * front, 0.06 * 0.4 * mix)
 }
 
 fn damage_stack(physical_share: f32) -> f32 {
@@ -1404,7 +1667,7 @@ fn draft_insights(
     if let Some(pair) = allies
         .pairs
         .iter()
-        .filter(|pair| pair.value >= 0.012)
+        .filter(|pair| pair.from_opgg && pair.value >= 0.012)
         .max_by(|left, right| {
             left.value
                 .partial_cmp(&right.value)
@@ -1624,9 +1887,9 @@ fn score_pick(
         mastery,
         in_list: in_pool,
     } = candidate;
-    let current = comp_win_probability(input, allies, enemies, role);
+    let current = comp_win_probability(input, allies, enemies);
     let seated = seat_with_candidate(allies, input, role, id, name);
-    let next = comp_win_probability(input, &seated, enemies, role);
+    let next = comp_win_probability(input, &seated, enemies);
     let win_prob_delta_pp = if current.is_finite() && next.is_finite() {
         100.0 * (next - current)
     } else {
@@ -1747,32 +2010,8 @@ fn comp_win_probability(
     input: &DraftInput<'_>,
     allies: &TeamDraftModel,
     enemies: &TeamDraftModel,
-    role: Role,
 ) -> f32 {
-    let local_id = allies
-        .seats
-        .iter()
-        .find(|seat| seat.is_local && seat.champion_id != 0)
-        .map(|seat| seat.champion_id)
-        .unwrap_or(0);
-    let enemy_id = enemies
-        .seats
-        .iter()
-        .find(|seat| seat.champion_id != 0 && (seat.role == role || !is_lane(role)))
-        .map(|seat| seat.champion_id)
-        .unwrap_or(0);
-    let (matchup_edge, _) = if local_id == 0 || enemy_id == 0 {
-        (0.0, false)
-    } else {
-        lane_matchup(input, local_id, enemy_id, role)
-    };
-    team_win_probability(
-        allies,
-        enemies,
-        matchup_edge,
-        0.0,
-        matrix_matchup_gap(input, allies, enemies),
-    )
+    evaluate_verdict(input, allies, enemies).0
 }
 
 fn seat_with_candidate(
@@ -1938,7 +2177,7 @@ fn enemy_threat_delta(
     allies: &TeamDraftModel,
     enemies: &TeamDraftModel,
 ) -> f32 {
-    let current = comp_win_probability(input, allies, enemies, role);
+    let current = comp_win_probability(input, allies, enemies);
     let mut seats = enemies.seats.clone();
     let Some(index) = seats
         .iter()
@@ -1963,7 +2202,7 @@ fn enemy_threat_delta(
         input,
         input.state.queue.is_aram(),
     );
-    let next = comp_win_probability(input, allies, &threatened, role);
+    let next = comp_win_probability(input, allies, &threatened);
     if current.is_finite() && next.is_finite() {
         100.0 * (current - next)
     } else {
@@ -2425,6 +2664,14 @@ mod tests {
         assert!((blue - 0.05).abs() < 1e-6, "blue {blue}");
         assert!((red - 0.08).abs() < 1e-6, "red {red}");
         assert!((axis_share(blue, red) - (0.05 / 0.13)).abs() < 1e-5);
+        assert!(
+            (axis_share(0.2, -0.1) - 1.0).abs() < 1e-5,
+            "a negative side is zero, not an invalid ratio"
+        );
+        assert!((axis_share(-0.2, 0.1) - 0.0).abs() < 1e-5);
+        assert!((axis_share(-0.4, -0.2) - 0.5).abs() < 1e-5);
+        assert!((axis_share(f32::NAN, 1.0) - 0.0).abs() < 1e-5);
+        assert!((axis_share(f32::INFINITY, f32::NEG_INFINITY) - 0.5).abs() < 1e-5);
     }
 
     #[test]
@@ -2666,7 +2913,9 @@ mod tests {
         assert_eq!(draft_edge(0.52), DraftEdge::Even);
         assert_eq!(draft_edge(0.54), DraftEdge::Blue);
         assert_eq!(draft_edge(0.46), DraftEdge::Red);
-        assert_eq!(DraftEdge::Blue.label(), "Blue favored");
+        assert_eq!(DraftEdge::Blue.label(), "Your team favored");
+        assert_eq!(DraftEdge::Red.label(), "Enemy favored");
+        assert_eq!(DraftEdge::Even.label(), "Even");
     }
 
     #[test]
@@ -2800,7 +3049,14 @@ mod tests {
             comp.win_probability
         );
         assert_eq!(draft_edge(comp.win_probability), DraftEdge::Blue);
-        assert!(comp.insights.iter().any(|line| !line.is_empty()));
+        assert_eq!(comp.verdict_reason.as_deref(), Some("Stronger frontline"));
+        assert!(
+            comp.insights
+                .iter()
+                .all(|line| line != "Strong bot synergy"),
+            "tag guesses are not pair data: {:?}",
+            comp.insights
+        );
     }
 
     #[test]
@@ -3143,7 +3399,9 @@ mod tests {
                     role: Role::Support,
                 },
             ],
-            enemies: vec![locked_seat(5, 122, Role::Top, false)],
+            // A solo tank used to saturate the frontline clamp, so one added
+            // tank could not move the team average. A squishy enemy leaves room.
+            enemies: vec![locked_seat(5, 134, Role::Mid, false)],
             ..ChampSelectState::default()
         };
         let front = analyze_draft(&input(
@@ -3377,5 +3635,811 @@ mod tests {
         assert_eq!(classify_reason_tag(false, true, false), ReasonTag::Synergy);
         assert_eq!(classify_reason_tag(false, false, true), ReasonTag::Comfort);
         assert_eq!(classify_reason_tag(false, false, false), ReasonTag::Meta);
+    }
+
+    fn balanced(id: u32, name: &str, tags: &[&str]) -> ChampionInfo {
+        info(id, name, tags, 5, 5)
+    }
+
+    fn lineup(ids: [u32; 5]) -> Vec<ChampSelectSeat> {
+        let roles = [Role::Top, Role::Jungle, Role::Mid, Role::Adc, Role::Support];
+        ids.into_iter()
+            .zip(roles)
+            .enumerate()
+            .map(|(index, (id, role))| locked_seat(index as i64, id, role, index == 2))
+            .collect()
+    }
+
+    fn flat_meta(specs: &[(u32, Role, f32)]) -> DraftMetaTable {
+        DraftMetaTable {
+            patch: "test".into(),
+            updated_at_epoch: 1,
+            lanes: specs
+                .iter()
+                .copied()
+                .map(|(id, role, win_rate)| row(id, "c", role, win_rate, 20_000, 3))
+                .collect(),
+        }
+    }
+
+    fn swapped_sides(state: &ChampSelectState) -> ChampSelectState {
+        let mut next = state.clone();
+        std::mem::swap(&mut next.allies, &mut next.enemies);
+        std::mem::swap(&mut next.ally_bans, &mut next.enemy_bans);
+        next
+    }
+
+    fn assert_complement(left: f32, right: f32) {
+        assert!(
+            left == 1.0 - right || right == 1.0 - left,
+            "win shares {left} and {right} are not complements"
+        );
+    }
+
+    fn synergy_intel(
+        owner: u32,
+        role: Role,
+        partner: u32,
+        partner_role: Role,
+        win_rate: f32,
+        play: u32,
+    ) -> ChampionMatchupIntel {
+        ChampionMatchupIntel {
+            champion_id: owner,
+            role,
+            damage_type: DamageType::Unknown,
+            weak_counters: Vec::new(),
+            strong_counters: Vec::new(),
+            synergies: vec![DraftSynergyEntry {
+                champion_id: partner,
+                champion_name: String::new(),
+                position: partner_role,
+                win_rate,
+                score: 0.0,
+                play,
+            }],
+        }
+    }
+
+    fn bot_pair_state() -> ChampSelectState {
+        ChampSelectState {
+            local_role: Role::Adc,
+            local_champion_id: Some(222),
+            allies: vec![
+                locked_seat(3, 222, Role::Adc, true),
+                locked_seat(4, 412, Role::Support, false),
+            ],
+            ..ChampSelectState::default()
+        }
+    }
+
+    #[test]
+    fn different_drafts_name_the_term_that_actually_decides_them() {
+        let catalog = ChampionCatalog::from_entries(vec![
+            balanced(1, "AllyMage", &["Mage"]),
+            balanced(2, "EnemyMage", &["Mage"]),
+            balanced(11, "A1", &["Mage"]),
+            balanced(12, "A2", &["Mage"]),
+            balanced(13, "A3", &["Mage"]),
+            balanced(14, "A4", &["Mage"]),
+            balanced(15, "A5", &["Mage"]),
+            balanced(21, "E1", &["Tank"]),
+            balanced(22, "E2", &["Tank"]),
+            balanced(23, "E3", &["Tank"]),
+            balanced(24, "E4", &["Tank"]),
+            balanced(25, "E5", &["Tank"]),
+        ]);
+        let meta = flat_meta(&[
+            (1, Role::Mid, 0.62),
+            (2, Role::Mid, 0.42),
+            (11, Role::Top, 0.50),
+            (12, Role::Jungle, 0.50),
+            (13, Role::Mid, 0.50),
+            (14, Role::Adc, 0.50),
+            (15, Role::Support, 0.50),
+            (21, Role::Top, 0.50),
+            (22, Role::Jungle, 0.50),
+            (23, Role::Mid, 0.50),
+            (24, Role::Adc, 0.50),
+            (25, Role::Support, 0.50),
+        ]);
+        let meta_state = ChampSelectState {
+            local_role: Role::Mid,
+            local_champion_id: Some(1),
+            allies: vec![locked_seat(2, 1, Role::Mid, true)],
+            enemies: vec![locked_seat(7, 2, Role::Mid, false)],
+            ..ChampSelectState::default()
+        };
+        let meta_edge = analyze_draft(&input(
+            &meta_state,
+            &catalog,
+            Some(&meta),
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert_eq!(
+            draft_edge(meta_edge.win_probability),
+            DraftEdge::Blue,
+            "{}",
+            meta_edge.win_probability
+        );
+        assert_eq!(
+            meta_edge.verdict_reason.as_deref(),
+            Some("Stronger meta picks")
+        );
+
+        let front_state = ChampSelectState {
+            allies: lineup([11, 12, 13, 14, 15]),
+            enemies: lineup([21, 22, 23, 24, 25]),
+            local_role: Role::Mid,
+            local_champion_id: Some(13),
+            ..ChampSelectState::default()
+        };
+        let front_edge = analyze_draft(&input(
+            &front_state,
+            &catalog,
+            Some(&meta),
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert_eq!(
+            draft_edge(front_edge.win_probability),
+            DraftEdge::Red,
+            "{}",
+            front_edge.win_probability
+        );
+        assert_eq!(
+            front_edge.verdict_reason.as_deref(),
+            Some("Stronger frontline")
+        );
+        assert_ne!(meta_edge.verdict_reason, front_edge.verdict_reason);
+        assert_ne!(
+            draft_edge(meta_edge.win_probability),
+            draft_edge(front_edge.win_probability)
+        );
+    }
+
+    #[test]
+    fn swapping_sides_complements_the_verdict_and_a_mirror_is_even() {
+        let catalog = ChampionCatalog::from_entries(vec![
+            balanced(238, "Zed", &["Mage"]),
+            balanced(103, "Ahri", &["Mage"]),
+        ]);
+        let meta = flat_meta(&[(238, Role::Mid, 0.60), (103, Role::Mid, 0.42)]);
+        let state = ChampSelectState {
+            local_role: Role::Mid,
+            local_champion_id: Some(238),
+            allies: vec![locked_seat(2, 238, Role::Mid, true)],
+            enemies: vec![locked_seat(7, 103, Role::Mid, false)],
+            ..ChampSelectState::default()
+        };
+        let ahead = analyze_draft(&input(
+            &state,
+            &catalog,
+            Some(&meta),
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        let behind_state = swapped_sides(&state);
+        let behind = analyze_draft(&input(
+            &behind_state,
+            &catalog,
+            Some(&meta),
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert_eq!(draft_edge(ahead.win_probability), DraftEdge::Blue);
+        assert_eq!(draft_edge(behind.win_probability), DraftEdge::Red);
+        assert_eq!(ahead.verdict_reason.as_deref(), Some("Stronger meta picks"));
+        assert_eq!(
+            behind.verdict_reason.as_deref(),
+            Some("Stronger meta picks")
+        );
+        assert_complement(ahead.win_probability, behind.win_probability);
+
+        let mut mirror_state = state.clone();
+        mirror_state.enemies = vec![locked_seat(7, 238, Role::Mid, false)];
+        let mirror = analyze_draft(&input(
+            &mirror_state,
+            &catalog,
+            Some(&meta),
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert_eq!(mirror.win_probability, 0.5);
+        assert_eq!(draft_edge(mirror.win_probability), DraftEdge::Even);
+        assert_eq!(mirror.verdict_reason, None);
+    }
+
+    #[test]
+    fn lane_counter_edge_is_antisymmetric_without_a_meta_fallback() {
+        let catalog = ChampionCatalog::from_entries(vec![
+            balanced(10, "Left", &["Mage"]),
+            balanced(20, "Right", &["Mage"]),
+        ]);
+        let meta = flat_meta(&[(10, Role::Mid, 0.50), (20, Role::Mid, 0.50)]);
+        let matchups = [ChampionMatchupIntel {
+            champion_id: 20,
+            role: Role::Mid,
+            damage_type: DamageType::Unknown,
+            weak_counters: vec![DraftCounterEntry {
+                champion_id: 10,
+                champion_name: "Left".into(),
+                my_win_rate: 0.30,
+                counter_win_rate: 0.70,
+                play: 5_000,
+            }],
+            strong_counters: Vec::new(),
+            synergies: Vec::new(),
+        }];
+        let state = ChampSelectState {
+            local_role: Role::Mid,
+            allies: vec![locked_seat(2, 10, Role::Mid, true)],
+            enemies: vec![locked_seat(7, 20, Role::Mid, false)],
+            ..ChampSelectState::default()
+        };
+        let favored = analyze_draft(&input(
+            &state,
+            &catalog,
+            Some(&meta),
+            &matchups,
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        let flipped = analyze_draft(&input(
+            &swapped_sides(&state),
+            &catalog,
+            Some(&meta),
+            &matchups,
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert_eq!(
+            draft_edge(favored.win_probability),
+            DraftEdge::Blue,
+            "{}",
+            favored.win_probability
+        );
+        assert_eq!(
+            favored.verdict_reason.as_deref(),
+            Some("Favorable lane matchups")
+        );
+        assert_eq!(draft_edge(flipped.win_probability), DraftEdge::Red);
+        assert_eq!(
+            flipped.verdict_reason.as_deref(),
+            Some("Favorable lane matchups")
+        );
+        assert_complement(favored.win_probability, flipped.win_probability);
+    }
+
+    #[test]
+    fn mastery_and_pool_do_not_override_an_enemy_meta_edge() {
+        let catalog = ChampionCatalog::from_entries(vec![
+            balanced(103, "Ahri", &["Mage"]),
+            balanced(134, "Syndra", &["Mage"]),
+        ]);
+        let meta = flat_meta(&[(103, Role::Mid, 0.50), (134, Role::Mid, 0.54)]);
+        let state = ChampSelectState {
+            local_role: Role::Mid,
+            allies: vec![hover_seat(2, 103, Role::Mid, true)],
+            enemies: vec![locked_seat(7, 134, Role::Mid, false)],
+            ..ChampSelectState::default()
+        };
+        let mastery = [LocalMasteryEntry {
+            champion_id: 103,
+            level: 7,
+            points: 400_000,
+        }];
+        let personal = [crate::ChampionPoolEntry {
+            champion_id: 103,
+            champion_name: "Ahri".into(),
+            games: 80,
+            wins: 64,
+            avg_kills: 8.0,
+            avg_deaths: 3.0,
+            avg_assists: 7.0,
+            avg_cs: 180.0,
+            avg_gold: 12_000.0,
+            avg_damage: 20_000.0,
+        }];
+        let pool = [103];
+        let mut draft = input(
+            &state,
+            &catalog,
+            Some(&meta),
+            &[],
+            &mastery,
+            None,
+            &pool,
+            DraftQuestion::Pick,
+        );
+        draft.personal = &personal;
+        let analysis = analyze_draft(&draft);
+        assert_eq!(
+            draft_edge(analysis.win_probability),
+            DraftEdge::Red,
+            "comfort must not flip {}",
+            analysis.win_probability
+        );
+        assert_eq!(
+            analysis.suggestions[0].champion_id, 103,
+            "mastery still ranks the comfort pick"
+        );
+        assert!(
+            analysis.suggestions[0]
+                .reasons
+                .iter()
+                .any(|reason| reason == "Mastery 7")
+        );
+    }
+
+    #[test]
+    fn a_favored_draft_with_only_a_tiny_term_names_no_reason() {
+        let mut entries = Vec::new();
+        let mut specs = Vec::new();
+        for id in 1..=5 {
+            entries.push(balanced(id, "ally", &["Mage"]));
+            specs.push((id, role_at(id as usize - 1), 0.506));
+        }
+        for id in 6..=10 {
+            entries.push(balanced(id, "enemy", &["Mage"]));
+            specs.push((id, role_at(id as usize - 6), 0.494));
+        }
+        let catalog = ChampionCatalog::from_entries(entries);
+        let meta = flat_meta(&specs);
+        let state = ChampSelectState {
+            allies: lineup([1, 2, 3, 4, 5]),
+            enemies: lineup([6, 7, 8, 9, 10]),
+            local_role: Role::Mid,
+            ..ChampSelectState::default()
+        };
+        let analysis = analyze_draft(&input(
+            &state,
+            &catalog,
+            Some(&meta),
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert_eq!(
+            draft_edge(analysis.win_probability),
+            DraftEdge::Blue,
+            "{}",
+            analysis.win_probability
+        );
+        assert_eq!(analysis.verdict_reason, None);
+    }
+
+    #[test]
+    fn tag_guesses_never_read_as_strong_synergy_but_real_pairs_do() {
+        let catalog = catalog();
+        let state = bot_pair_state();
+        let tagged = analyze_draft(&input(
+            &state,
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        let bot = tagged
+            .allies
+            .pairs
+            .iter()
+            .find(|pair| pair.left == Role::Adc && pair.right == Role::Support)
+            .expect("bot pair");
+        assert!(!bot.from_opgg);
+        assert!(bot.value <= 0.008, "{}", bot.value);
+        assert!(
+            tagged
+                .insights
+                .iter()
+                .all(|line| line != "Strong bot synergy")
+        );
+
+        let real = [synergy_intel(
+            222,
+            Role::Adc,
+            412,
+            Role::Support,
+            0.58,
+            4_000,
+        )];
+        let sampled = analyze_draft(&input(
+            &state,
+            &catalog,
+            None,
+            &real,
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            sampled
+                .insights
+                .iter()
+                .any(|line| line == "Strong bot synergy"),
+            "{:?}",
+            sampled.insights
+        );
+
+        let role_first = [
+            synergy_intel(222, Role::Mid, 412, Role::Support, 0.42, 5_000),
+            synergy_intel(222, Role::Adc, 412, Role::Support, 0.62, 5_000),
+        ];
+        let preferred = analyze_draft(&input(
+            &state,
+            &catalog,
+            None,
+            &role_first,
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            preferred
+                .insights
+                .iter()
+                .any(|line| line == "Strong bot synergy"),
+            "role match should beat an earlier champion-id row: {:?}",
+            preferred.insights
+        );
+
+        let position_fallback = [ChampionMatchupIntel {
+            champion_id: 222,
+            role: Role::Adc,
+            damage_type: DamageType::Unknown,
+            weak_counters: Vec::new(),
+            strong_counters: Vec::new(),
+            synergies: vec![
+                DraftSynergyEntry {
+                    champion_id: 412,
+                    champion_name: String::new(),
+                    position: Role::Support,
+                    win_rate: 0.42,
+                    score: 0.0,
+                    play: 5_000,
+                },
+                DraftSynergyEntry {
+                    champion_id: 412,
+                    champion_name: String::new(),
+                    position: Role::Mid,
+                    win_rate: 0.70,
+                    score: 0.0,
+                    play: 5_000,
+                },
+            ],
+        }];
+        let stayed = analyze_draft(&input(
+            &state,
+            &catalog,
+            None,
+            &position_fallback,
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            stayed
+                .insights
+                .iter()
+                .all(|line| line != "Strong bot synergy"),
+            "support row wins over a stronger off-role row: {:?}",
+            stayed.insights
+        );
+
+        let unsampled = [synergy_intel(222, Role::Adc, 412, Role::Support, 0.70, 1)];
+        let shrunk = analyze_draft(&input(
+            &state,
+            &catalog,
+            None,
+            &unsampled,
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            shrunk
+                .insights
+                .iter()
+                .all(|line| line != "Strong bot synergy")
+        );
+
+        let raw = [synergy_intel(222, Role::Adc, 412, Role::Support, 0.56, 0)];
+        let unshrunk = analyze_draft(&input(
+            &state,
+            &catalog,
+            None,
+            &raw,
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            unshrunk
+                .insights
+                .iter()
+                .any(|line| line == "Strong bot synergy"),
+            "{:?}",
+            unshrunk.insights
+        );
+
+        let matrix = indexed(crate::DraftMatrix {
+            schema_version: 1,
+            patch: "test".into(),
+            generated_at_epoch: 1,
+            matches_analyzed: 4_000,
+            regions: vec!["euw1".into()],
+            champions: vec![
+                matrix_row(222, Role::Adc, 2_000, 4_000),
+                matrix_row(412, Role::Support, 2_000, 4_000),
+            ],
+            ally_pairs: vec![matrix_pair(222, 412, 2_600, 4_000)],
+            enemy_pairs: Vec::new(),
+        });
+        let mut with_matrix = input(
+            &state,
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        );
+        with_matrix.matrix = Some(&matrix);
+        let from_matrix = analyze_draft(&with_matrix);
+        assert!(
+            from_matrix
+                .allies
+                .pairs
+                .iter()
+                .any(|pair| pair.from_opgg && pair.value >= 0.012)
+        );
+        assert!(
+            from_matrix
+                .insights
+                .iter()
+                .any(|line| line == "Strong bot synergy"),
+            "{:?}",
+            from_matrix.insights
+        );
+    }
+
+    #[test]
+    fn damage_and_frontline_use_the_whole_team_and_ignore_missing_win_rates() {
+        let catalog = ChampionCatalog::from_entries(vec![
+            balanced(1, "C1", &["Mage"]),
+            balanced(2, "C2", &["Mage"]),
+            balanced(3, "C3", &["Mage"]),
+            balanced(4, "C4", &["Mage"]),
+            balanced(5, "C5", &["Mage"]),
+            balanced(6, "T1", &["Tank"]),
+            balanced(7, "T2", &["Tank"]),
+            balanced(8, "T3", &["Tank"]),
+            balanced(9, "T4", &["Tank"]),
+            balanced(10, "T5", &["Tank"]),
+            balanced(11, "F", &["Fighter"]),
+            balanced(12, "S1", &["Mage"]),
+            balanced(13, "S2", &["Mage"]),
+            balanced(14, "S3", &["Mage"]),
+            balanced(15, "S4", &["Mage"]),
+            balanced(16, "Early", &["Assassin"]),
+            balanced(17, "Late", &["Marksman"]),
+        ]);
+        let carries = analyze_draft(&input(
+            &ChampSelectState {
+                allies: lineup([1, 2, 3, 4, 5]),
+                ..ChampSelectState::default()
+            },
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        let one_carry = analyze_draft(&input(
+            &ChampSelectState {
+                allies: lineup([1, 6, 7, 8, 9]),
+                ..ChampSelectState::default()
+            },
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            (carries.allies.damage - 0.5).abs() < 1e-4,
+            "{}",
+            carries.allies.damage
+        );
+        assert!(
+            (one_carry.allies.damage - 0.1).abs() < 1e-4,
+            "{}",
+            one_carry.allies.damage
+        );
+        assert!(carries.allies.damage > one_carry.allies.damage);
+
+        let three_tanks = analyze_draft(&input(
+            &ChampSelectState {
+                allies: lineup([6, 7, 8, 1, 2]),
+                ..ChampSelectState::default()
+            },
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        let one_fighter = analyze_draft(&input(
+            &ChampSelectState {
+                allies: lineup([11, 12, 13, 14, 15]),
+                ..ChampSelectState::default()
+            },
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            (three_tanks.allies.frontline - 0.3).abs() < 1e-4,
+            "{}",
+            three_tanks.allies.frontline
+        );
+        assert!(
+            (one_fighter.allies.frontline - 0.1).abs() < 1e-4,
+            "{}",
+            one_fighter.allies.frontline
+        );
+        assert!(three_tanks.allies.frontline > one_fighter.allies.frontline);
+
+        let five_tanks = analyze_draft(&input(
+            &ChampSelectState {
+                allies: lineup([6, 7, 8, 9, 10]),
+                enemies: lineup([1, 2, 3, 4, 5]),
+                ..ChampSelectState::default()
+            },
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(five_tanks.allies.frontline > one_fighter.allies.frontline);
+        let damage = five_tanks
+            .axes
+            .iter()
+            .find(|axis| axis.label == "Damage")
+            .unwrap();
+        let frontline = five_tanks
+            .axes
+            .iter()
+            .find(|axis| axis.label == "Frontline")
+            .unwrap();
+        assert!(
+            damage.blue_share < 0.5,
+            "tanks are blue, carries are red, damage share {}",
+            damage.blue_share
+        );
+        assert!(frontline.blue_share > 0.5, "{}", frontline.blue_share);
+
+        let scaling = analyze_draft(&input(
+            &ChampSelectState {
+                allies: vec![locked_seat(1, 16, Role::Jungle, true)],
+                enemies: vec![locked_seat(6, 17, Role::Adc, false)],
+                ..ChampSelectState::default()
+            },
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        let early = scaling
+            .axes
+            .iter()
+            .find(|axis| axis.label == "Early")
+            .unwrap();
+        let late = scaling
+            .axes
+            .iter()
+            .find(|axis| axis.label == "Late")
+            .unwrap();
+        assert!(early.blue_share > 0.5, "{}", early.blue_share);
+        assert!(late.blue_share < 0.5, "{}", late.blue_share);
+
+        let zero_meta = flat_meta(&[(1, Role::Mid, 0.0)]);
+        let missing = analyze_draft(&input(
+            &ChampSelectState {
+                allies: vec![locked_seat(2, 1, Role::Mid, true)],
+                ..ChampSelectState::default()
+            },
+            &catalog,
+            Some(&zero_meta),
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        ));
+        assert!(
+            (missing.allies.meta_mean - 0.5).abs() < 1e-4,
+            "0% meta row {}",
+            missing.allies.meta_mean
+        );
+
+        let matrix = indexed(crate::DraftMatrix {
+            schema_version: 1,
+            patch: "test".into(),
+            generated_at_epoch: 1,
+            matches_analyzed: 5_000,
+            regions: vec!["euw1".into()],
+            champions: vec![matrix_row(1, Role::Mid, 0, 5_000)],
+            ally_pairs: Vec::new(),
+            enemy_pairs: Vec::new(),
+        });
+        let zero_state = ChampSelectState {
+            allies: vec![locked_seat(2, 1, Role::Mid, true)],
+            ..ChampSelectState::default()
+        };
+        let mut matrix_input = input(
+            &zero_state,
+            &catalog,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            DraftQuestion::Pick,
+        );
+        matrix_input.matrix = Some(&matrix);
+        let matrix_missing = analyze_draft(&matrix_input);
+        assert!(
+            (matrix_missing.allies.meta_mean - 0.5).abs() < 1e-4,
+            "0% matrix rate {}",
+            matrix_missing.allies.meta_mean
+        );
     }
 }

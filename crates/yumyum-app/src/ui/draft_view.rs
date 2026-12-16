@@ -660,10 +660,6 @@ fn ban_probability_row(model: &DraftModel, analysis: &DraftAnalysis) -> AnyEleme
     let blue_pct = (share * 100.0).round() as i32;
     let red_pct = 100 - blue_pct;
     let edge = draft_edge(share);
-    let caption = match edge_reason(analysis) {
-        Some(reason) => format!("{} · {}", edge.label(), reason),
-        None => edge.label().to_string(),
-    };
     let edge_color = match edge {
         DraftEdge::Blue => theme::blue_order(),
         DraftEdge::Red => theme::red_chaos(),
@@ -735,20 +731,14 @@ fn ban_probability_row(model: &DraftModel, analysis: &DraftAnalysis) -> AnyEleme
                         .when_some(edge_reason(analysis), |row, reason| {
                             row.child(t(format!("· {reason}")))
                         }),
-                )
-                .when(caption.is_empty(), |d| d),
+                ),
         )
         .child(ban_slots(model, &analysis.enemies.bans))
         .into_any_element()
 }
 
 fn edge_reason(analysis: &DraftAnalysis) -> Option<&str> {
-    analysis
-        .insights
-        .iter()
-        .find(|line| line.contains("counter") || line.contains("synergy"))
-        .or_else(|| analysis.insights.first())
-        .map(String::as_str)
+    analysis.verdict_reason.as_deref()
 }
 
 fn percent_label(percent: i32, color: gpui::Rgba) -> AnyElement {
@@ -2179,4 +2169,60 @@ fn square_portrait(face: &Face, size: f32, radius: f32) -> AnyElement {
         }
     }
     tile.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::edge_reason;
+    use yumyum_core::{DraftAnalysis, DraftQuestion, DraftStage, LaneSpotlight, TeamDraftModel};
+
+    fn team() -> TeamDraftModel {
+        TeamDraftModel {
+            seats: Vec::new(),
+            pairs: Vec::new(),
+            bans: Vec::new(),
+            picked: 0,
+            meta_mean: 0.5,
+            early: 0.0,
+            mid: 0.0,
+            late: 0.0,
+            damage: 0.0,
+            frontline: 0.0,
+            synergy: 0.0,
+            physical_share: 0.5,
+            magic_share: 0.5,
+        }
+    }
+
+    fn analysis(reason: Option<&str>) -> DraftAnalysis {
+        DraftAnalysis {
+            stage: DraftStage::Pick,
+            question: DraftQuestion::Pick,
+            aram: false,
+            suggestions: Vec::new(),
+            allies: team(),
+            enemies: team(),
+            axes: Vec::new(),
+            win_probability: 0.6,
+            verdict_reason: reason.map(str::to_string),
+            insights: vec!["Strong bot synergy".into(), "You counter Ahri".into()],
+            spotlight: LaneSpotlight {
+                local_id: 0,
+                local_name: String::new(),
+                enemy_id: 0,
+                enemy_name: String::new(),
+                counter_win_rate: None,
+                source: "none",
+            },
+        }
+    }
+
+    #[test]
+    fn edge_reason_reads_the_verdict_line_only() {
+        assert_eq!(
+            edge_reason(&analysis(Some("Stronger meta picks"))),
+            Some("Stronger meta picks")
+        );
+        assert_eq!(edge_reason(&analysis(None)), None);
+    }
 }
