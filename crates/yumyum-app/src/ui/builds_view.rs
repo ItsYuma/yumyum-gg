@@ -209,12 +209,12 @@ impl TierModel {
             .unwrap_or_else(|err| err.into_inner());
         let banner = capture_banner(state, &catalog);
         let patch = state
-            .tier_list_meta
-            .as_ref()
+            .tier_list
+            .data()
             .map(|table| table.patch.clone())
             .filter(|patch| !patch.is_empty())
             .unwrap_or_else(|| state.ddragon_patch.clone());
-        let rows: Vec<TierRow> = if let Some(table) = &state.tier_list_meta {
+        let rows: Vec<TierRow> = if let Some(table) = state.tier_list.data() {
             build_tier_list(table, &state.tier_list_history, &filter)
                 .iter()
                 .map(|entry| row_from(entry, &catalog, &state.icons))
@@ -226,9 +226,9 @@ impl TierModel {
         let summary_champions = rows.len();
         Self {
             patch,
-            loading: state.tier_list_loading,
-            error: state.tier_list_error.clone(),
-            meta_missing: state.tier_list_meta.is_none(),
+            loading: state.tier_list.is_loading(),
+            error: state.tier_list.error().map(str::to_string),
+            meta_missing: state.tier_list.data().is_none(),
             filter,
             summary_champions,
             has_trend,
@@ -243,7 +243,7 @@ fn capture_banner(state: &AppState, catalog: &ChampionCatalog) -> Option<ChampBa
     if state.gameflow_phase != GameflowPhase::ChampSelect {
         return None;
     }
-    let select = state.champ_select.as_ref()?;
+    let select = state.draft.live_session()?;
     let champion_id = select.local_champion_id;
     let champion = champion_id
         .map(|id| catalog.name(id).to_string())

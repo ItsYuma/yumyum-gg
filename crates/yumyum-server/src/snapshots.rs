@@ -2,7 +2,6 @@
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -554,12 +553,31 @@ fn hash_part(hasher: &mut impl Hasher, bytes: Option<&[u8]>) {
     }
 }
 
+enum SnapshotStoreState {
+    Unbooted,
+    Booted { fingerprint: u64, patch: String },
+}
+
+impl SnapshotStoreState {
+    fn unchanged_patch(&self, fingerprint: u64) -> Option<String> {
+        match self {
+            Self::Booted {
+                fingerprint: current,
+                patch,
+            } if *current == fingerprint => Some(patch.clone()),
+            _ => None,
+        }
+    }
+
+    fn mark_booted(&mut self, fingerprint: u64, patch: String) {
+        *self = Self::Booted { fingerprint, patch };
+    }
+}
+
 pub struct SnapshotStore {
     dir: PathBuf,
     current: ArcSwap<LoadedSnapshots>,
-    fingerprint: Mutex<u64>,
-    patch: Mutex<String>,
-    booted: AtomicBool,
+    state: Mutex<SnapshotStoreState>,
 }
 
 impl SnapshotStore {
@@ -567,14 +585,26 @@ impl SnapshotStore {
         Arc::new(Self {
             dir: dir.into(),
             current: ArcSwap::from_pointee(LoadedSnapshots::empty()),
-            fingerprint: Mutex::new(0),
-            patch: Mutex::new("unknown".to_string()),
-            booted: AtomicBool::new(false),
+            state: Mutex::new(SnapshotStoreState::Unbooted),
         })
     }
 
     pub fn load(&self) -> arc_swap::Guard<Arc<LoadedSnapshots>> {
         self.current.load()
+    }
+
+    fn unchanged_patch(&self, fingerprint: u64) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .unchanged_patch(fingerprint)
+    }
+
+    fn mark_booted(&self, fingerprint: u64, patch: String) {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .mark_booted(fingerprint, patch);
     }
 
     pub async fn reload(&self) -> Result<ReloadOutcome> {
@@ -583,34 +613,18 @@ impl SnapshotStore {
             .await
             .context("snapshot read task")?;
         let fp = fingerprint(&raw);
-        if self.booted.load(Ordering::Acquire) {
-            let current = self
-                .fingerprint
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            if *current == fp {
-                let patch = self
-                    .patch
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .clone();
-                return Ok(ReloadOutcome {
-                    changed: false,
-                    patch,
-                });
-            }
+        if let Some(patch) = self.unchanged_patch(fp) {
+            return Ok(ReloadOutcome {
+                changed: false,
+                patch,
+            });
         }
         let loaded = tokio::task::spawn_blocking(move || parse_raw(raw))
             .await
             .context("snapshot parse task")??;
         let patch = loaded.patch.clone();
         self.current.store(Arc::new(loaded));
-        *self
-            .fingerprint
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = fp;
-        *self.patch.lock().unwrap_or_else(|err| err.into_inner()) = patch.clone();
-        self.booted.store(true, Ordering::Release);
+        self.mark_booted(fp, patch.clone());
         Ok(ReloadOutcome {
             changed: true,
             patch,
@@ -882,5 +896,27 @@ mod tests {
             rank: 1,
             is_rip: false,
         };
+    }
+
+    #[test]
+    fn snapshot_store_boots_once_per_fingerprint() {
+        let mut state = SnapshotStoreState::Unbooted;
+        assert_eq!(state.unchanged_patch(7), None);
+        state.mark_booted(7, "16.1".to_string());
+        assert_eq!(state.unchanged_patch(7).as_deref(), Some("16.1"));
+        assert_eq!(state.unchanged_patch(8), None);
+        state.mark_booted(8, "16.2".to_string());
+        assert_eq!(state.unchanged_patch(8).as_deref(), Some("16.2"));
+        assert_eq!(state.unchanged_patch(7), None);
+
+        let store = SnapshotStore::new(std::env::temp_dir());
+        assert!(matches!(
+            *store.state.lock().expect("state"),
+            SnapshotStoreState::Unbooted
+        ));
+        assert_eq!(store.unchanged_patch(0), None);
+        store.mark_booted(4, "16.3".to_string());
+        assert_eq!(store.unchanged_patch(4).as_deref(), Some("16.3"));
+        assert_eq!(store.unchanged_patch(5), None);
     }
 }

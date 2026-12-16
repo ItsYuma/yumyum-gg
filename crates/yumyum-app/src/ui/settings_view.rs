@@ -65,14 +65,14 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             draft_auto_switch: state.config.draft_auto_switch,
             draft_show_hovers: state.config.draft_show_hover_picks,
             matrix_status: state.draft_matrix_status_line(),
-            matrix_note: state.draft_matrix_note.clone(),
-            matrix_source: state.draft_matrix_source.clone(),
-            matrix_loaded: state.draft_matrix.is_some(),
-            matrix_loading: state.draft_matrix_loading,
+            matrix_note: state.matrix.note().map(str::to_string),
+            matrix_source: state.matrix.source().map(str::to_string),
+            matrix_loaded: state.matrix.is_loaded(),
+            matrix_loading: state.matrix.is_loading(),
             post_game_auto_switch: state.config.post_game_auto_switch,
             status: state.settings_status.clone(),
-            update: state.update_phase.clone(),
-            lcu_connected: state.lcu_connected,
+            update: state.update.phase().clone(),
+            lcu_connected: state.lcu.is_connected(),
         }
     };
 

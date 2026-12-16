@@ -16,15 +16,14 @@ use yumyum_core::{
     GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LaneGoldDiff,
     LeagueWindowRect, LiveAbilityLevels, LiveBenchmark, LiveGameScouting, LiveGameState, LiveItem,
     LiveObjectiveSummary, LivePlayer, LiveWinInput, LiveWinProbability, LocalMasteryEntry,
-    LocalSummoner, LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary,
-    OverlayDisplayMode, PlayerProfile, PlayerTag, PostGameSummary, ProfileLossColor,
-    ProfileProvider, ProfileWinColor, QueueType, RankBucket, RankedEntry, Region, RiotId, Role,
-    RuneTreeCatalog, SkillAndTrinketAdvice, TagSentiment, TeamObjectives, TeamSide, ThemeId,
-    TierGrade, TierListFilter, TierListRegion, TierListSort, apply_sandbox_bench_swap,
-    apply_sandbox_champion, build_tier_list, compute_build_progress, compute_cs_per_min,
-    compute_gold_diff, compute_player_inventory_gold, default_draft_matrix_url, draft_stage,
-    find_local_player, live_benchmark, live_win_input, live_win_probability, next_lane,
-    patch_family, same_patch, sample_draft_state, sample_post_game_summary,
+    LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode,
+    PlayerProfile, PlayerTag, PostGameLpState, PostGameSummary, ProfileLossColor, ProfileProvider,
+    ProfileWinColor, QueueType, RankBucket, RankedEntry, Region, RiotId, Role, RuneTreeCatalog,
+    TagSentiment, TeamObjectives, TeamSide, ThemeId, TierGrade, TierListFilter, TierListRegion,
+    TierListSort, apply_sandbox_bench_swap, apply_sandbox_champion, build_tier_list,
+    compute_build_progress, compute_cs_per_min, compute_gold_diff, compute_player_inventory_gold,
+    default_draft_matrix_url, draft_stage, find_local_player, live_benchmark, live_win_input,
+    live_win_probability, next_lane, sample_draft_state, sample_post_game_summary,
     skill_and_trinket_advice, strip_riot_tag,
 };
 use yumyum_providers::{HybridProvider, LiveFetchPlan, LiveFetchUpdate};
@@ -32,7 +31,13 @@ use yumyum_riot::LcuClient;
 use yumyum_storage::Storage;
 
 use crate::icons::{IconKey, IconStore, resolve_champion_key};
-use crate::update::{self, UpdateOffer, UpdatePhase};
+use crate::state_machines::{
+    AsyncSlot, AttemptedAsyncSlot, AutoTabState, BuildLoadState, DraftBoardState,
+    DraftMatchupCache, DraftMatrixState, DraftRosterState, GameflowTabs, LcuConnectionState,
+    LiveEnd, LiveSessionState, MatchDetailLoadState, PostGameBoard, PreviewToggle, SandboxToggle,
+    matrix_status_text,
+};
+use crate::update::{self, DownloadOutcome, UpdateOffer, UpdateState};
 
 #[allow(dead_code)]
 const POPULAR_CHAMPIONS: &[&str] = &[
@@ -281,6 +286,10 @@ pub(crate) enum AppEvent {
         match_id: String,
         result: std::result::Result<MatchDetail, String>,
     },
+    ScoutingReady {
+        request: u64,
+        result: std::result::Result<Option<LiveGameScouting>, String>,
+    },
     LiveFetch {
         request: u64,
         local_puuid: String,
@@ -405,22 +414,15 @@ pub(crate) struct AppState {
     pub active_game: GameId,
     pub client_game: GameId,
 
-    pub local_summoner: Option<LocalSummoner>,
-    pub lcu_connected: bool,
+    pub lcu: LcuConnectionState,
     pub gameflow_phase: GameflowPhase,
     pub current_queue: QueueType,
-    pub champ_select: Option<ChampSelectState>,
+    pub draft: DraftBoardState,
     pub ddragon_patch: String,
-    pub draft_meta: Option<DraftMetaTable>,
-    pub draft_meta_loading: bool,
-    pub draft_meta_error: Option<String>,
-    pub draft_matchups: FxHashMap<(u32, Role), ChampionMatchupIntel>,
-    pub owned_champions: Option<FxHashSet<u32>>,
-    pub local_mastery: Vec<LocalMasteryEntry>,
-    pub pre_draft_tab: Option<AppTab>,
-    pub last_draft_snapshot: Option<ChampSelectState>,
-    pub draft_sandbox: bool,
-    pub sandbox_state: ChampSelectState,
+    pub draft_meta: AttemptedAsyncSlot<DraftMetaTable>,
+    pub draft_matchups: DraftMatchupCache,
+    roster: DraftRosterState,
+    auto_tab: AutoTabState,
     pub draft_question: Option<DraftQuestion>,
     pub draft_off_meta: bool,
     pub draft_pool_only: bool,
@@ -429,16 +431,9 @@ pub(crate) struct AppState {
     pub enemy_lane_overrides: FxHashMap<u32, Role>,
     pub ally_lane_overrides: FxHashMap<u32, Role>,
     pub draft_status: Option<String>,
-    pub draft_matrix: Option<Arc<DraftMatrixIndex>>,
-    pub draft_matrix_source: Option<String>,
-    pub draft_matrix_status: Option<String>,
-    pub draft_matrix_note: Option<String>,
-    pub draft_matrix_loading: bool,
-    draft_matrix_fetched_at: Option<i64>,
+    pub matrix: DraftMatrixState,
 
-    pub current_profile: Option<PlayerProfile>,
-    pub profile_loading: bool,
-    pub profile_error: Option<String>,
+    pub profile: AsyncSlot<PlayerProfile>,
     pub recent_searches: Vec<RiotId>,
     pub lp_history: Vec<LpSnapshot>,
     pub search_text: String,
@@ -448,32 +443,21 @@ pub(crate) struct AppState {
     pub expanded_match_id: Option<String>,
     pub expanded_match_tab: ExpandedMatchTab,
     pub match_details: FxHashMap<String, MatchDetail>,
-    pub match_detail_loading: Option<String>,
-    pub match_detail_error: Option<String>,
+    pub match_detail: MatchDetailLoadState,
     pub last_lp_delta: Option<i32>,
-    pub post_game: Option<PostGameSummary>,
-    pub post_game_sandbox: bool,
-    post_game_unseen: bool,
-    hold_post_game_tab: bool,
+    pub post_game: PostGameBoard,
 
-    pub live_state: Option<LiveGameState>,
-    pub gold_diff: Option<GoldDiffSnapshot>,
-    pub live_benchmark: Option<LiveBenchmark>,
-    pub live_skill_trinket: Option<SkillAndTrinketAdvice>,
-    pub live_win_prob: Option<LiveWinProbability>,
+    pub live: LiveSessionState,
     /// Draft win share captured when champ select becomes a live game.
     pub draft_win_prob_for_match: Option<f32>,
-    pub live_scouting: Option<LiveGameScouting>,
-    pub live: crate::live_demo::LiveSession,
-    pub preview_overlay_mode: bool,
+    /// Live tab roster, drawers, and the Ctrl+Shift+L overlay hold.
+    pub live_board: crate::live_demo::LiveSession,
+    pub scouting: AsyncSlot<LiveGameScouting>,
 
-    pub available_builds: Vec<ChampionBuild>,
-    pub selected_build_idx: usize,
+    pub builds: BuildLoadState,
     /// Edited page keyed by the base build's `import_key`. A mismatch means the edit is stale.
     pub edited_runes: Option<(String, EditableRunePage)>,
     pub build_progress: Option<BuildProgress>,
-    pub build_loading: bool,
-    pub build_error: Option<String>,
     pub import_status: Option<String>,
     pub manual_champion_query: String,
     pub manual_opponent_query: String,
@@ -481,19 +465,15 @@ pub(crate) struct AppState {
     pub manual_champion_id: Option<u32>,
     pub manual_opponent_id: Option<u32>,
     pub tier_list_filter: TierListFilter,
-    pub tier_list_meta: Option<DraftMetaTable>,
+    pub tier_list: AsyncSlot<DraftMetaTable>,
     pub tier_list_history: Vec<DraftMetaTable>,
-    pub tier_list_loading: bool,
-    pub tier_list_error: Option<String>,
     pub builds_selected_champion: Option<(u32, Role)>,
     pub builds_open_menu: Option<BuildsFilterMenu>,
     pub builds_rune_edit_open: bool,
     pub builds_detail_tab: BuildsDetailTab,
     pub builds_matchup_filter: BuildsMatchupFilter,
     pub builds_matchup_sort: BuildsMatchupSort,
-    pub builds_matchup_intel: Option<ChampionMatchupIntel>,
-    pub builds_matchup_loading: bool,
-    pub builds_matchup_error: Option<String>,
+    pub builds_matchup: AsyncSlot<ChampionMatchupIntel>,
 
     pub gold_overlay_visible: bool,
     pub build_overlay_visible: bool,
@@ -508,27 +488,13 @@ pub(crate) struct AppState {
     pub yumyum_api_url_draft: String,
     pub analytics_base_url_draft: String,
     pub settings_status: Option<String>,
-    pub update_phase: UpdatePhase,
-    update_request: u64,
+    pub update: UpdateState,
 
     gold_hotkey_on: bool,
     build_hotkey_on: bool,
     main_toggle_generation: u64,
     hibernate_request: u64,
-    profile_request: u64,
-    build_request: u64,
-    live_build_fetch_key: Option<(u32, Role)>,
-    tier_list_request: u64,
-    builds_matchup_request: u64,
     last_auto_import_key: Option<String>,
-    using_preview_samples: bool,
-    draft_meta_request: u64,
-    draft_roster_request: u64,
-    draft_meta_attempted: bool,
-    draft_roster_attempted: bool,
-    draft_matchup_inflight: FxHashSet<(u32, Role)>,
-    draft_matchup_failed: FxHashSet<(u32, Role)>,
-    draft_matrix_request: u64,
 }
 
 /// Offline stand-in for the Live read block. The clock matches the loaded demo roster.
@@ -716,22 +682,15 @@ impl AppState {
             active_tab: AppTab::Profile,
             active_game,
             client_game: active_game,
-            local_summoner: None,
-            lcu_connected: false,
+            lcu: LcuConnectionState::default(),
             gameflow_phase: GameflowPhase::None,
             current_queue: QueueType::RankedSolo,
-            champ_select: None,
+            draft: DraftBoardState::default(),
             ddragon_patch: patch,
-            draft_meta: None,
-            draft_meta_loading: false,
-            draft_meta_error: None,
-            draft_matchups: FxHashMap::default(),
-            owned_champions: None,
-            local_mastery: Vec::new(),
-            pre_draft_tab: None,
-            last_draft_snapshot: None,
-            draft_sandbox: false,
-            sandbox_state: ChampSelectState::default(),
+            draft_meta: AttemptedAsyncSlot::default(),
+            draft_matchups: DraftMatchupCache::default(),
+            roster: DraftRosterState::default(),
+            auto_tab: AutoTabState::default(),
             draft_question: None,
             draft_off_meta: false,
             draft_pool_only: false,
@@ -740,15 +699,8 @@ impl AppState {
             enemy_lane_overrides: FxHashMap::default(),
             ally_lane_overrides: FxHashMap::default(),
             draft_status: None,
-            draft_matrix: None,
-            draft_matrix_source: None,
-            draft_matrix_status: None,
-            draft_matrix_note: None,
-            draft_matrix_loading: false,
-            draft_matrix_fetched_at: None,
-            current_profile: None,
-            profile_loading: false,
-            profile_error: None,
+            matrix: DraftMatrixState::default(),
+            profile: AsyncSlot::default(),
             recent_searches,
             lp_history: Vec::new(),
             search_text,
@@ -758,28 +710,16 @@ impl AppState {
             expanded_match_id: None,
             expanded_match_tab: ExpandedMatchTab::PostGame,
             match_details: FxHashMap::default(),
-            match_detail_loading: None,
-            match_detail_error: None,
+            match_detail: MatchDetailLoadState::default(),
             last_lp_delta: None,
-            post_game: None,
-            post_game_sandbox: false,
-            post_game_unseen: false,
-            hold_post_game_tab: false,
-            live_state: None,
-            gold_diff: None,
-            live_benchmark: None,
-            live_skill_trinket: None,
-            live_win_prob: None,
+            post_game: PostGameBoard::default(),
+            live: LiveSessionState::default(),
             draft_win_prob_for_match: None,
-            live_scouting: None,
-            live: crate::live_demo::LiveSession::idle(),
-            preview_overlay_mode: false,
-            available_builds: Vec::new(),
-            selected_build_idx: 0,
+            live_board: crate::live_demo::LiveSession::idle(),
+            scouting: AsyncSlot::default(),
+            builds: BuildLoadState::default(),
             edited_runes: None,
             build_progress: None,
-            build_loading: false,
-            build_error: None,
             import_status: None,
             manual_champion_query: String::new(),
             manual_opponent_query: String::new(),
@@ -787,19 +727,15 @@ impl AppState {
             manual_champion_id: None,
             manual_opponent_id: None,
             tier_list_filter: TierListFilter::default(),
-            tier_list_meta: None,
+            tier_list: AsyncSlot::default(),
             tier_list_history,
-            tier_list_loading: false,
-            tier_list_error: None,
             builds_selected_champion: None,
             builds_open_menu: None,
             builds_rune_edit_open: false,
             builds_detail_tab: BuildsDetailTab::Overview,
             builds_matchup_filter: BuildsMatchupFilter::All,
             builds_matchup_sort: BuildsMatchupSort::WinRate,
-            builds_matchup_intel: None,
-            builds_matchup_loading: false,
-            builds_matchup_error: None,
+            builds_matchup: AsyncSlot::default(),
             gold_overlay_visible: false,
             build_overlay_visible: false,
             benchmark_overlay_visible: false,
@@ -812,41 +748,28 @@ impl AppState {
             yumyum_api_url_draft,
             analytics_base_url_draft,
             settings_status: None,
-            update_phase: UpdatePhase::Idle,
-            update_request: 0,
+            update: UpdateState::default(),
             gold_hotkey_on: true,
             build_hotkey_on: true,
             main_toggle_generation: 0,
             hibernate_request: 0,
-            profile_request: 0,
-            build_request: 0,
-            live_build_fetch_key: None,
-            tier_list_request: 0,
-            builds_matchup_request: 0,
             last_auto_import_key: None,
-            using_preview_samples: false,
-            draft_meta_request: 0,
-            draft_roster_request: 0,
-            draft_meta_attempted: false,
-            draft_roster_attempted: false,
-            draft_matchup_inflight: FxHashSet::default(),
-            draft_matchup_failed: FxHashSet::default(),
-            draft_matrix_request: 0,
         };
         state.load_cached_draft_matrix();
         state.refresh_overlay_flags();
         if let Some(launch) = crate::live_demo::live_demo() {
-            state.live = crate::live_demo::LiveSession::from_demo(launch);
-            state.live.read_expanded = launch.expand_live_read;
-            if state.live.roster.is_some() {
-                state.live_win_prob = Some(demo_live_win_probability());
-                state.live_benchmark = Some(demo_live_benchmark());
-                state.gold_diff = Some(demo_gold_diff());
-                state.live_state = None;
+            state.live_board = crate::live_demo::LiveSession::from_demo(launch);
+            state.live_board.read_expanded = launch.expand_live_read;
+            if state.live_board.roster.is_some() {
+                state.live.install_detached_readout(
+                    demo_gold_diff(),
+                    demo_live_benchmark(),
+                    demo_live_win_probability(),
+                );
             }
             state.active_tab = AppTab::LiveGame;
             if launch.kind == crate::live_demo::LiveDemoKind::Overlay {
-                state.live.overlay_held = true;
+                state.live_board.overlay_held = true;
             }
         }
         state
@@ -860,6 +783,7 @@ impl AppState {
             AppEvent::MatchDetailReady { match_id, result } => {
                 self.apply_match_detail(match_id, result)
             }
+            AppEvent::ScoutingReady { request, result } => self.apply_scouting(request, result),
             AppEvent::LiveFetch {
                 request,
                 local_puuid,
@@ -964,7 +888,7 @@ impl AppState {
             return;
         }
         if tab == AppTab::PostGame {
-            self.post_game_unseen = false;
+            self.post_game.mark_seen();
             self.prefetch_post_game_icons();
         }
         if changed || tab == AppTab::PostGame {
@@ -1016,17 +940,15 @@ impl AppState {
     pub fn load_sample_profile(&mut self, cx: &mut Context<Self>) {
         let riot_id = RiotId::parse(&self.search_text, self.search_region)
             .unwrap_or_else(|| RiotId::new("Yuma", "EUW", self.search_region));
-        self.profile_loading = false;
-        self.profile_error = None;
+        self.profile.clear_error();
         self.profile_queue_filter = ProfileQueueFilter::All;
         self.profile_champion_filter = None;
         self.expanded_match_id = None;
         self.expanded_match_tab = ExpandedMatchTab::PostGame;
-        self.match_detail_loading = None;
-        self.match_detail_error = None;
+        self.match_detail.reset();
         let profile = demo_profile(&riot_id);
         self.match_details = demo_match_details(&riot_id, &profile.recent_matches);
-        self.current_profile = Some(profile);
+        self.profile.set_ready(profile);
         self.lp_history = demo_lp_history(&riot_id);
         self.prefetch_profile_icons();
         for detail in self.match_details.values() {
@@ -1041,14 +963,13 @@ impl AppState {
         }
         self.active_game = game;
         self.config.active_game = game;
-        self.current_profile = None;
+        self.profile.clear_data();
         self.lp_history.clear();
-        self.profile_error = None;
+        self.profile.clear_error();
         self.profile_champion_filter = None;
         self.expanded_match_id = None;
         self.match_details.clear();
-        self.match_detail_loading = None;
-        self.match_detail_error = None;
+        self.match_detail.reset();
         self.recent_searches = self
             .storage
             .get_recent_searches(game, 8)
@@ -1230,10 +1151,9 @@ impl AppState {
         self.manual_opponent_id = None;
         self.manual_opponent_query.clear();
         self.import_status = None;
-        self.builds_matchup_intel = None;
-        self.builds_matchup_error = None;
-        self.available_builds.clear();
-        self.selected_build_idx = 0;
+        self.builds_matchup.clear_data();
+        self.builds_matchup.clear_error();
+        self.builds.clear_builds();
         self.build_progress = None;
         self.queue_filtered_build(champion_id, role, None);
         self.queue_builds_matchup(champion_id, role);
@@ -1266,8 +1186,7 @@ impl AppState {
         self.builds_selected_champion = Some((champion_id, role));
         self.manual_role = role;
         self.import_status = None;
-        self.available_builds.clear();
-        self.selected_build_idx = 0;
+        self.builds.clear_builds();
         self.build_progress = None;
         self.queue_filtered_build(champion_id, role, self.manual_opponent_id);
         self.queue_builds_matchup(champion_id, role);
@@ -1282,8 +1201,7 @@ impl AppState {
             None => String::new(),
         };
         if let Some((champion_id, role)) = self.builds_selected_champion {
-            self.available_builds.clear();
-            self.selected_build_idx = 0;
+            self.builds.clear_builds();
             self.build_progress = None;
             self.queue_filtered_build(champion_id, role, opponent_id);
         }
@@ -1333,8 +1251,8 @@ impl AppState {
 
     pub fn search_profile(&mut self, cx: &mut Context<Self>) {
         let Some(riot_id) = RiotId::parse(&self.search_text, self.search_region) else {
-            self.profile_error = Some("Enter a Riot ID as Name#TAG.".into());
-            self.profile_loading = false;
+            self.profile
+                .fail("Enter a Riot ID as Name#TAG.".to_string());
             self.finish(Change::Desktop, cx);
             return;
         };
@@ -1344,12 +1262,13 @@ impl AppState {
 
     pub fn refresh_profile(&mut self, cx: &mut Context<Self>) {
         let riot_id = self
-            .current_profile
-            .as_ref()
+            .profile
+            .data()
             .map(|profile| profile.riot_id.clone())
             .or_else(|| RiotId::parse(&self.search_text, self.search_region));
         let Some(riot_id) = riot_id else {
-            self.profile_error = Some("Search a Name#TAG before refreshing.".into());
+            self.profile
+                .fail("Search a Name#TAG before refreshing.".to_string());
             self.finish(Change::Desktop, cx);
             return;
         };
@@ -1366,25 +1285,24 @@ impl AppState {
     /// previous profile so the loading state belongs to the player just chosen.
     pub fn open_profile_dashboard(&mut self, riot_id: RiotId, cx: &mut Context<Self>) {
         let same = self
-            .current_profile
-            .as_ref()
+            .profile
+            .data()
             .is_some_and(|profile| riot_ids_match(&profile.riot_id, &riot_id));
         self.search_text = riot_id.display();
         self.search_region = riot_id.region;
         self.active_tab = AppTab::Profile;
         if same {
-            self.profile_error = None;
+            self.profile.clear_error();
             self.finish(Change::Desktop, cx);
             return;
         }
-        self.current_profile = None;
+        self.profile.clear_data();
         self.lp_history.clear();
         self.profile_queue_filter = ProfileQueueFilter::All;
         self.profile_champion_filter = None;
         self.expanded_match_id = None;
         self.match_details.clear();
-        self.match_detail_loading = None;
-        self.match_detail_error = None;
+        self.match_detail.reset();
         self.queue_profile_fetch(riot_id);
         self.finish(Change::Desktop, cx);
     }
@@ -1397,15 +1315,16 @@ impl AppState {
             return;
         }
         self.active_tab = AppTab::Profile;
-        self.profile_error =
-            Some("Connect the League client, or start a live game, to open that profile.".into());
+        self.profile.fail(
+            "Connect the League client, or start a live game, to open that profile.".to_string(),
+        );
         self.finish(Change::Desktop, cx);
     }
 
     pub fn open_live_player(&mut self, riot_raw: &str, cx: &mut Context<Self>) {
         let region = self
-            .local_summoner
-            .as_ref()
+            .lcu
+            .summoner()
             .map(|summoner| summoner.riot_id.region)
             .unwrap_or(self.search_region);
         let Some(riot_id) = RiotId::parse(riot_raw, region) else {
@@ -1415,10 +1334,10 @@ impl AppState {
     }
 
     pub(crate) fn client_riot_id(&self) -> Option<RiotId> {
-        if let Some(summoner) = &self.local_summoner {
+        if let Some(summoner) = self.lcu.summoner() {
             return Some(summoner.riot_id.clone());
         }
-        let live = self.live_state.as_ref()?;
+        let live = self.live.game()?;
         RiotId::parse(&live.active_player_riot_id, self.search_region)
     }
 
@@ -1426,12 +1345,12 @@ impl AppState {
         let show_client = self
             .client_riot_id()
             .is_some_and(|riot_id| riot_ids_match(&riot_id, profile));
-        let mut seat = self.live_state.as_ref().and_then(|live| {
-            live_seat_for_profile(profile, live, self.gold_diff.as_ref(), |item_id| {
+        let mut seat = self.live.game().and_then(|live| {
+            live_seat_for_profile(profile, live, self.live.gold_diff(), |item_id| {
                 self.item_label(item_id)
             })
         });
-        if let Some(scouting) = &self.live_scouting
+        if let Some(scouting) = self.scouting.data()
             && let Some(scout) = scouting_seat_for_profile(profile, scouting, false)
         {
             match seat.as_mut() {
@@ -1440,16 +1359,16 @@ impl AppState {
             }
         }
         if let Some(existing) = seat.as_mut() {
-            if self.using_preview_samples {
+            if self.live.using_preview_samples() {
                 existing.is_local = false;
-            } else if self.local_summoner.is_some() {
+            } else if self.lcu.summoner().is_some() {
                 existing.is_local = show_client;
             } else if show_client {
                 existing.is_local = true;
             }
         }
         ProfileDashboard {
-            preview: self.using_preview_samples,
+            preview: self.live.using_preview_samples(),
             seat,
         }
     }
@@ -1473,14 +1392,14 @@ impl AppState {
     pub fn toggle_expanded_match(&mut self, match_id: String, cx: &mut Context<Self>) {
         if self.expanded_match_id.as_deref() == Some(match_id.as_str()) {
             self.expanded_match_id = None;
-            self.match_detail_error = None;
+            self.match_detail.clear_error();
         } else {
             self.expanded_match_id = Some(match_id.clone());
             self.expanded_match_tab = ExpandedMatchTab::PostGame;
-            self.match_detail_error = None;
+            self.match_detail.clear_error();
             if let Some(detail) = self.match_details.get(&match_id).cloned() {
                 self.prefetch_match_detail_icons(&detail);
-            } else if let Some(profile) = self.current_profile.as_ref() {
+            } else if let Some(profile) = self.profile.data() {
                 let riot_id = profile.riot_id.clone();
                 let version = profile
                     .recent_matches
@@ -1496,7 +1415,7 @@ impl AppState {
                         }
                     })
                     .unwrap_or_default();
-                self.match_detail_loading = Some(match_id.clone());
+                self.match_detail.begin(match_id.clone());
                 let provider = Arc::clone(&self.provider);
                 let tx = self.ui_tx.clone();
                 self.rt.spawn(async move {
@@ -1538,11 +1457,11 @@ impl AppState {
 
     pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
         self.queue_live_roster();
-        self.finish(Change::Desktop, cx);
+        self.fetch_live_scouting(cx);
     }
 
     pub fn toggle_live_drawer(&mut self, role: Role, cx: &mut Context<Self>) {
-        self.live.open_lane = if self.live.open_lane == Some(role) {
+        self.live_board.open_lane = if self.live_board.open_lane == Some(role) {
             None
         } else {
             Some(role)
@@ -1551,22 +1470,22 @@ impl AppState {
     }
 
     pub fn swap_live_lanes(&mut self, left: Role, right: Role, cx: &mut Context<Self>) {
-        self.live.swap_enemy(left, right);
+        self.live_board.swap_enemy(left, right);
         self.finish(Change::Desktop, cx);
     }
 
     pub fn nudge_live_lane(&mut self, role: Role, delta: i32, cx: &mut Context<Self>) {
-        self.live.nudge_enemy(role, delta);
+        self.live_board.nudge_enemy(role, delta);
         self.finish(Change::Desktop, cx);
     }
 
     pub fn reset_live_lanes(&mut self, cx: &mut Context<Self>) {
-        self.live.reset_enemy();
+        self.live_board.reset_enemy();
         self.finish(Change::Desktop, cx);
     }
 
     pub fn toggle_live_read(&mut self, cx: &mut Context<Self>) {
-        self.live.read_expanded = !self.live.read_expanded;
+        self.live_board.read_expanded = !self.live_board.read_expanded;
         self.finish(Change::Desktop, cx);
     }
 
@@ -1608,32 +1527,32 @@ impl AppState {
     }
 
     pub fn clear_live_drawer(&mut self, cx: &mut Context<Self>) {
-        if self.live.open_lane.take().is_some() {
+        if self.live_board.open_lane.take().is_some() {
             self.finish(Change::Desktop, cx);
         }
     }
 
     fn sync_live_phase(&mut self, phase: GameflowPhase) {
-        if self.live.demo.is_some() {
+        if self.live_board.demo.is_some() {
             return;
         }
         match phase {
             GameflowPhase::ChampSelect => {
-                self.live.screen = yumyum_core::LiveScreen::ChampSelect;
-                self.live.roster = None;
-                self.live.fetching = false;
-                self.live.open_lane = None;
+                self.live_board.screen = yumyum_core::LiveScreen::ChampSelect;
+                self.live_board.roster = None;
+                self.live_board.fetching = false;
+                self.live_board.open_lane = None;
             }
             GameflowPhase::GameStart | GameflowPhase::InProgress | GameflowPhase::Reconnect => {
-                if !self.live.fetching && self.live.roster.is_none() {
+                if !self.live_board.fetching && self.live_board.roster.is_none() {
                     self.queue_live_roster();
                 }
             }
             GameflowPhase::EndOfGame
             | GameflowPhase::PreEndOfGame
             | GameflowPhase::WaitingForStats => {
-                self.live.screen = yumyum_core::LiveScreen::Ended;
-                if let Some(roster) = self.live.roster.as_mut() {
+                self.live_board.screen = yumyum_core::LiveScreen::Ended;
+                if let Some(roster) = self.live_board.roster.as_mut() {
                     roster.screen = yumyum_core::LiveScreen::Ended;
                 }
             }
@@ -1641,25 +1560,25 @@ impl AppState {
             | GameflowPhase::Lobby
             | GameflowPhase::Matchmaking
             | GameflowPhase::ReadyCheck => {
-                self.live.screen = yumyum_core::LiveScreen::Empty;
-                self.live.roster = None;
-                self.live.fetching = false;
-                self.live.open_lane = None;
+                self.live_board.screen = yumyum_core::LiveScreen::Empty;
+                self.live_board.roster = None;
+                self.live_board.fetching = false;
+                self.live_board.open_lane = None;
             }
         }
     }
 
     fn absorb_lcd_roster(&mut self, snapshot: &LiveGameState) {
-        if self.live.demo.is_some() {
+        if self.live_board.demo.is_some() {
             return;
         }
-        if let Some(roster) = self.live.roster.as_mut() {
+        if let Some(roster) = self.live_board.roster.as_mut() {
             if !roster.lcd_fallback {
                 roster.confirm_lcd_positions(snapshot);
             }
             return;
         }
-        if self.live.fetching {
+        if self.live_board.fetching {
             return;
         }
         let in_game = matches!(
@@ -1668,56 +1587,54 @@ impl AppState {
         );
         let blocked = self.provider.riot_api().is_none()
             || matches!(
-                self.live.screen,
+                self.live_board.screen,
                 yumyum_core::LiveScreen::Error | yumyum_core::LiveScreen::Partial
             );
         if !in_game && !blocked {
             return;
         }
         if let Some(roster) = yumyum_core::roster_from_lcd(snapshot, self.search_region) {
-            self.live.screen = roster.screen;
-            self.live.notice =
+            self.live_board.screen = roster.screen;
+            self.live_board.notice =
                 Some("In-game client roster. Rank and match history need the Riot API.".into());
-            self.live.roster = Some(roster);
+            self.live_board.roster = Some(roster);
         }
     }
 
     fn queue_live_roster(&mut self) {
-        if self.live.demo.is_some() {
+        if self.live_board.demo.is_some() {
             return;
         }
         let Some(riot) = self.provider.riot_api() else {
-            self.live.screen = yumyum_core::LiveScreen::Error;
-            self.live.notice = Some(
+            self.live_board.screen = yumyum_core::LiveScreen::Error;
+            self.live_board.notice = Some(
                 "Add a Riot API key in Settings. Live scouting uses official Riot APIs only."
                     .into(),
             );
             return;
         };
         let target = self
-            .local_summoner
-            .as_ref()
+            .lcu
+            .summoner()
             .map(|summoner| summoner.riot_id.clone())
-            .or_else(|| {
-                self.current_profile
-                    .as_ref()
-                    .map(|profile| profile.riot_id.clone())
-            });
+            .or_else(|| self.profile.data().map(|profile| profile.riot_id.clone()))
+            .or_else(|| RiotId::parse(&self.search_text, self.search_region));
         let Some(riot_id) = target else {
-            self.live.screen = yumyum_core::LiveScreen::Error;
-            self.live.notice = Some("Connect to the League client or open a profile first.".into());
+            self.live_board.screen = yumyum_core::LiveScreen::Error;
+            self.live_board.notice =
+                Some("Connect to the League client or open a profile first.".into());
             return;
         };
-        self.live.local_puuid = self.current_profile.as_ref().and_then(|profile| {
+        self.live_board.local_puuid = self.profile.data().and_then(|profile| {
             yumyum_core::matching_profile_puuid(
                 &riot_id,
                 &profile.riot_id,
                 profile.puuid.as_deref().unwrap_or(""),
             )
         });
-        self.live.hints = self
-            .last_draft_snapshot
-            .as_ref()
+        self.live_board.hints = self
+            .draft
+            .last_snapshot()
             .map(|draft| {
                 draft
                     .allies
@@ -1734,17 +1651,21 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default();
-        self.live.meta = self.draft_meta.clone().or(self.tier_list_meta.clone());
-        self.live.request = self.live.request.wrapping_add(1);
-        let request = self.live.request;
-        self.live.fetching = true;
-        self.live.screen = yumyum_core::LiveScreen::Loading;
-        let hints = self.live.hints.clone();
-        let meta = self.live.meta.clone();
+        self.live_board.meta = self
+            .draft_meta
+            .data()
+            .cloned()
+            .or_else(|| self.tier_list.data().cloned());
+        self.live_board.request = self.live_board.request.wrapping_add(1);
+        let request = self.live_board.request;
+        self.live_board.fetching = true;
+        self.live_board.screen = yumyum_core::LiveScreen::Loading;
+        let hints = self.live_board.hints.clone();
+        let meta = self.live_board.meta.clone();
         let catalog = Arc::clone(&self.champ_catalog);
         let storage = self.storage.clone();
         let tx = self.ui_tx.clone();
-        let known_puuid = self.live.local_puuid.clone();
+        let known_puuid = self.live_board.local_puuid.clone();
         self.rt.spawn(async move {
             let puuid = if let Some(puuid) = known_puuid {
                 puuid
@@ -1800,18 +1721,18 @@ impl AppState {
         local_puuid: String,
         update: LiveFetchUpdate,
     ) -> Change {
-        if request != self.live.request {
+        if request != self.live_board.request {
             return Change::Silent;
         }
         if !local_puuid.is_empty() {
-            self.live.local_puuid = Some(local_puuid);
+            self.live_board.local_puuid = Some(local_puuid);
         }
-        self.live.apply_fetch(update);
+        self.live_board.apply_fetch(update);
         Change::Desktop
     }
 
     fn live_overlay_should_show(&self) -> bool {
-        if self.live.demo == Some(crate::live_demo::LiveDemoKind::Overlay) {
+        if self.live_board.demo == Some(crate::live_demo::LiveDemoKind::Overlay) {
             return true;
         }
         if self.gameflow_phase == GameflowPhase::ChampSelect {
@@ -1823,13 +1744,13 @@ impl AppState {
         {
             return false;
         }
-        let session = self.gameflow_phase.is_in_game() || self.live.roster.is_some();
+        let session = self.gameflow_phase.is_in_game() || self.live_board.roster.is_some();
         if !session {
             return false;
         }
         match self.config.live_overlay_mode {
-            yumyum_core::LiveOverlayMode::Hold => self.live.overlay_held,
-            yumyum_core::LiveOverlayMode::Toggle => self.live.overlay_toggled,
+            yumyum_core::LiveOverlayMode::Hold => self.live_board.overlay_held,
+            yumyum_core::LiveOverlayMode::Toggle => self.live_board.overlay_toggled,
             yumyum_core::LiveOverlayMode::Never => false,
         }
     }
@@ -1857,7 +1778,8 @@ impl AppState {
     #[allow(dead_code)]
     pub fn load_manual_build(&mut self, cx: &mut Context<Self>) {
         let Some(champion_id) = self.find_champion_id(&self.manual_champion_query) else {
-            self.build_error = Some("Pick a champion from the list.".into());
+            self.builds
+                .fail("Pick a champion from the list.".to_string());
             self.finish(Change::Desktop, cx);
             return;
         };
@@ -1867,7 +1789,8 @@ impl AppState {
             self.find_champion_id(&self.manual_opponent_query)
         };
         if !self.manual_opponent_query.trim().is_empty() && opponent.is_none() {
-            self.build_error = Some("Opponent name didn't match one champion.".into());
+            self.builds
+                .fail("Opponent name didn't match one champion.".to_string());
             self.finish(Change::Desktop, cx);
             return;
         }
@@ -1879,10 +1802,9 @@ impl AppState {
     }
 
     pub fn select_build(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.available_builds.len() || index == self.selected_build_idx {
+        if !self.builds.select(index) {
             return;
         }
-        self.selected_build_idx = index;
         self.drop_stale_rune_edits();
         self.recompute_build_progress();
         self.recompute_live_intel();
@@ -1903,7 +1825,7 @@ impl AppState {
 
     /// Selected build with the in-progress rune edit applied when that edit still matches.
     pub(crate) fn effective_selected_build(&self) -> Option<ChampionBuild> {
-        let build = self.available_builds.get(self.selected_build_idx)?.clone();
+        let build = self.builds.selected()?.clone();
         let key = build.import_key();
         if let Some((stored, page)) = &self.edited_runes
             && stored == &key
@@ -1916,7 +1838,7 @@ impl AppState {
 
     /// Current editor page and whether it differs from the selected build.
     pub(crate) fn current_rune_page(&self) -> Option<(EditableRunePage, bool)> {
-        let build = self.available_builds.get(self.selected_build_idx)?;
+        let build = self.builds.selected()?;
         let key = build.import_key();
         if let Some((stored, page)) = &self.edited_runes
             && stored == &key
@@ -1973,7 +1895,7 @@ impl AppState {
         cx: &mut Context<Self>,
         mutate: impl FnOnce(&mut EditableRunePage, &RuneTreeCatalog),
     ) {
-        let Some(build) = self.available_builds.get(self.selected_build_idx).cloned() else {
+        let Some(build) = self.builds.selected().cloned() else {
             return;
         };
         let key = build.import_key();
@@ -1996,10 +1918,7 @@ impl AppState {
     }
 
     fn drop_stale_rune_edits(&mut self) {
-        let current = self
-            .available_builds
-            .get(self.selected_build_idx)
-            .map(|build| build.import_key());
+        let current = self.builds.selected().map(|build| build.import_key());
         let stale = match (&self.edited_runes, &current) {
             (None, _) => false,
             (Some((stored, _)), Some(key)) => stored != key,
@@ -2018,14 +1937,13 @@ impl AppState {
     }
 
     pub fn toggle_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview_overlay_mode = !self.preview_overlay_mode;
-        if self.preview_overlay_mode {
-            if self.live_state.is_none() || self.using_preview_samples {
-                self.install_preview_samples();
+        match self.live.toggle_preview() {
+            PreviewToggle::InstallSample => self.install_preview_samples(),
+            PreviewToggle::ClearedSample => {
+                self.build_progress = None;
+                self.draft_win_prob_for_match = None;
             }
-        } else if self.using_preview_samples {
-            self.clear_live_session();
-            self.draft_win_prob_for_match = None;
+            PreviewToggle::OverlayOnly => {}
         }
         self.finish(Change::Overlay, cx);
     }
@@ -2061,18 +1979,9 @@ impl AppState {
     }
 
     pub fn check_for_updates(&mut self, quiet: bool, cx: &mut Context<Self>) {
-        if matches!(self.update_phase, UpdatePhase::Downloading(_)) {
+        let Some(request) = self.update.begin_check(quiet) else {
             return;
-        }
-        if matches!(self.update_phase, UpdatePhase::Checking { quiet: false }) {
-            return;
-        }
-        if quiet && matches!(self.update_phase, UpdatePhase::Checking { quiet: true }) {
-            return;
-        }
-        self.update_request = self.update_request.wrapping_add(1);
-        let request = self.update_request;
-        self.update_phase = UpdatePhase::Checking { quiet };
+        };
         let local_sha = update::local_commit().to_string();
         let dirty = update::local_dirty();
         let tx = self.ui_tx.clone();
@@ -2084,16 +1993,9 @@ impl AppState {
     }
 
     pub fn install_update(&mut self, cx: &mut Context<Self>) {
-        if update::phase_busy(&self.update_phase) || !update::phase_can_install(&self.update_phase)
-        {
-            return;
-        }
-        let Some(offer) = update::phase_offer(&self.update_phase).cloned() else {
+        let Some((request, offer)) = self.update.begin_download() else {
             return;
         };
-        self.update_request = self.update_request.wrapping_add(1);
-        let request = self.update_request;
-        self.update_phase = UpdatePhase::Downloading(offer.clone());
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
             let result = update::download_update(&offer).await;
@@ -2105,8 +2007,7 @@ impl AppState {
     }
 
     pub fn note_update_error(&mut self, message: String, cx: &mut Context<Self>) {
-        let retry = update::phase_offer(&self.update_phase).cloned();
-        self.update_phase = UpdatePhase::Failed { message, retry };
+        self.update.note_error(message);
         self.finish(Change::Desktop, cx);
     }
 
@@ -2354,21 +2255,16 @@ impl AppState {
     pub fn open_post_game_sample(&mut self, cx: &mut Context<Self>) {
         let mut summary = sample_post_game_summary();
         self.fill_post_game(&mut summary);
-        self.post_game = Some(summary);
-        self.post_game_sandbox = true;
-        self.post_game_unseen = false;
+        self.post_game.install_sample(summary);
         self.active_tab = AppTab::PostGame;
         self.prefetch_post_game_icons();
         self.finish(Change::Desktop, cx);
     }
 
     pub fn clear_post_game(&mut self, cx: &mut Context<Self>) {
-        self.post_game = None;
-        self.post_game_sandbox = false;
-        self.post_game_unseen = false;
-        self.hold_post_game_tab = false;
-        if self.active_tab == AppTab::PostGame {
-            self.active_tab = AppTab::Profile;
+        self.post_game.clear();
+        if let Some(tab) = self.auto_tab.clear_post_game(self.active_tab) {
+            self.active_tab = tab;
         }
         self.finish(Change::Desktop, cx);
     }
@@ -2381,8 +2277,7 @@ impl AppState {
         }
         self.search_text = trimmed.to_string();
         self.active_tab = AppTab::Profile;
-        self.profile_loading = false;
-        self.profile_error = Some(if trimmed.is_empty() {
+        self.profile.fail(if trimmed.is_empty() {
             "This scoreboard row has no Riot ID.".to_string()
         } else {
             "Enter a Riot ID as Name#TAG.".to_string()
@@ -2391,7 +2286,7 @@ impl AppState {
     }
 
     pub fn post_game_unseen(&self) -> bool {
-        self.post_game_unseen && self.post_game.is_some() && !self.post_game_sandbox
+        self.post_game.is_unseen()
     }
 
     pub fn set_draft_show_hovers(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -2433,17 +2328,12 @@ impl AppState {
 
     pub fn set_draft_role(&mut self, role: Role, cx: &mut Context<Self>) {
         self.draft_role_override = Some(role);
-        if self.draft_sandbox {
-            self.sandbox_state.local_role = role;
-            if let Some(seat) = self
-                .sandbox_state
-                .allies
-                .iter_mut()
-                .find(|seat| seat.is_local)
-            {
+        self.draft.edit_sandbox(|state| {
+            state.local_role = role;
+            if let Some(seat) = state.allies.iter_mut().find(|seat| seat.is_local) {
                 seat.role = role;
             }
-        }
+        });
         self.queue_relevant_matchups();
         self.prefetch_draft_icons();
         self.finish(Change::Desktop, cx);
@@ -2459,9 +2349,8 @@ impl AppState {
     }
 
     pub fn refresh_draft_meta(&mut self, cx: &mut Context<Self>) {
-        self.draft_meta_attempted = false;
-        self.draft_matchup_failed.clear();
-        self.draft_matchups.clear();
+        self.draft_meta.prepare_refresh();
+        self.draft_matchups.clear_for_refresh();
         self.queue_draft_meta(true);
         self.queue_relevant_matchups();
         self.finish(Change::Desktop, cx);
@@ -2475,7 +2364,7 @@ impl AppState {
     }
 
     pub fn refresh_draft_matrix(&mut self, cx: &mut Context<Self>) {
-        self.draft_matrix_note = None;
+        self.matrix.clear_note();
         self.spawn_matrix_job(MatrixJob::Url(self.config.draft_matrix_url.clone()), false);
         self.finish(Change::Desktop, cx);
     }
@@ -2484,21 +2373,16 @@ impl AppState {
         let Some(path) = yumyum_win32::open_draft_matrix_file() else {
             return;
         };
-        self.draft_matrix_note = None;
+        self.matrix.clear_note();
         self.spawn_matrix_job(MatrixJob::File(path), false);
         self.finish(Change::Desktop, cx);
     }
 
     pub fn clear_draft_matrix(&mut self, cx: &mut Context<Self>) {
-        self.draft_matrix_request = self.draft_matrix_request.wrapping_add(1);
-        self.draft_matrix_loading = false;
-        self.draft_matrix = None;
-        self.draft_matrix_source = None;
-        self.draft_matrix_fetched_at = None;
-        self.draft_matrix_note = None;
-        self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
+        self.matrix.clear();
         if let Err(err) = self.storage.clear_draft_matrix() {
-            self.draft_matrix_note = Some(format!("Couldn't clear the cached matrix: {err}"));
+            self.matrix
+                .set_note(format!("Couldn't clear the cached matrix: {err}"));
         }
         self.finish(Change::Desktop, cx);
     }
@@ -2520,73 +2404,44 @@ impl AppState {
     }
 
     pub fn draft_matrix_status_line(&self) -> String {
-        if self.draft_matrix_loading {
-            return "Refreshing the 5v5 matrix".to_string();
-        }
-        if let Some(index) = &self.draft_matrix {
-            return matrix_status_line(index);
-        }
-        self.draft_matrix_status
-            .clone()
-            .unwrap_or_else(|| "Not loaded (using OP.GG MCP)".to_string())
+        self.matrix.status_line()
     }
 
     pub fn draft_matrix_caption(&self) -> Option<String> {
-        let summary = self.draft_matrix.as_ref()?.summary();
-        let patch = patch_family(&summary.patch);
-        if patch.is_empty() {
-            Some("5v5 Matrix".to_string())
-        } else {
-            Some(format!("5v5 Matrix · {patch}"))
-        }
+        self.matrix.caption()
     }
 
     fn load_cached_draft_matrix(&mut self) {
         match self.storage.load_draft_matrix() {
             Ok(Some(stored)) => match yumyum_core::DraftMatrix::from_bytes(&stored.payload) {
                 Ok(matrix) => {
-                    let index = Arc::new(matrix.index());
-                    self.draft_matrix_status = Some(matrix_status_line(&index));
-                    self.draft_matrix_source = Some(stored.source);
-                    self.draft_matrix_fetched_at = Some(stored.fetched_at_epoch);
-                    self.draft_matrix = Some(index);
+                    self.matrix.load_cached(
+                        Arc::new(matrix.index()),
+                        stored.source,
+                        stored.fetched_at_epoch,
+                    );
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "cached draft matrix could not be read");
-                    self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
+                    self.matrix.mark_unavailable();
                 }
             },
-            Ok(None) => {
-                self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
-            }
+            Ok(None) => self.matrix.mark_unavailable(),
             Err(err) => {
                 tracing::warn!(error = %err, "could not read the draft matrix cache");
-                self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
+                self.matrix.mark_unavailable();
             }
         }
     }
 
     fn draft_matrix_needs_refresh(&self) -> bool {
-        let Some(index) = &self.draft_matrix else {
-            return true;
-        };
-        let summary = index.summary();
-        if !self.ddragon_patch.is_empty() && !same_patch(&summary.patch, &self.ddragon_patch) {
-            return true;
-        }
-        let Some(fetched) = self.draft_matrix_fetched_at else {
-            return true;
-        };
-        unix_now().saturating_sub(fetched) > 86_400
+        self.matrix.needs_refresh(&self.ddragon_patch, unix_now())
     }
 
     fn spawn_matrix_job(&mut self, job: MatrixJob, quiet: bool) {
-        if self.draft_matrix_loading {
+        let Some(request) = self.matrix.begin_refresh() else {
             return;
-        }
-        self.draft_matrix_loading = true;
-        self.draft_matrix_request = self.draft_matrix_request.wrapping_add(1);
-        let request = self.draft_matrix_request;
+        };
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
             let result = load_matrix_job(job).await;
@@ -2606,10 +2461,9 @@ impl AppState {
         quiet: bool,
         result: std::result::Result<FetchedDraftMatrix, MatrixFetchFailure>,
     ) -> Change {
-        if request != self.draft_matrix_request {
+        if !self.matrix.is_current(request) {
             return Change::Silent;
         }
-        self.draft_matrix_loading = false;
         match result {
             Ok(fetched) => {
                 if let Err(err) = self.storage.save_draft_matrix(
@@ -2619,21 +2473,21 @@ impl AppState {
                 ) {
                     tracing::warn!(error = %err, "could not cache the draft matrix");
                 }
-                self.draft_matrix_fetched_at = Some(unix_now());
-                self.draft_matrix_source = Some(fetched.source);
-                self.draft_matrix_status = Some(matrix_status_line(&fetched.index));
-                self.draft_matrix_note = None;
-                self.draft_matrix = Some(fetched.index);
+                let status = matrix_status_text(fetched.index.as_ref());
+                self.matrix.finish_ok(
+                    request,
+                    crate::state_machines::LoadedDraftMatrix {
+                        index: fetched.index,
+                        source: fetched.source,
+                        status,
+                        fetched_at_epoch: unix_now(),
+                    },
+                );
             }
             Err(err) => {
                 tracing::debug!(error = %err, quiet, "draft matrix refresh skipped");
-                if !quiet {
-                    self.draft_matrix_note =
-                        Some(matrix_failure_note(&err, self.draft_matrix.is_some()));
-                }
-                if self.draft_matrix.is_none() {
-                    self.draft_matrix_status = Some("Not loaded (using OP.GG MCP)".to_string());
-                }
+                let note = (!quiet).then(|| matrix_failure_note(&err, self.matrix.is_loaded()));
+                self.matrix.finish_err(request, note);
             }
         }
         Change::Desktop
@@ -2650,11 +2504,13 @@ impl AppState {
     }
 
     pub fn toggle_sandbox(&mut self, cx: &mut Context<Self>) {
-        if self.draft_is_live() {
+        let toggled = self
+            .draft
+            .toggle(self.gameflow_phase == GameflowPhase::ChampSelect);
+        if matches!(toggled, SandboxToggle::Ignored) {
             return;
         }
-        self.draft_sandbox = !self.draft_sandbox;
-        if self.draft_sandbox && self.sandbox_state.allies.is_empty() {
+        if matches!(toggled, SandboxToggle::NeedsSample) {
             self.install_sample_draft();
         }
         self.queue_relevant_matchups();
@@ -2669,15 +2525,15 @@ impl AppState {
         if self.draft_is_live() {
             self.queue_lcu_champion(champion_id, lock);
         } else {
-            if !self.draft_sandbox {
+            if !self.draft.is_sandbox() {
                 self.install_sample_draft();
             }
             let role = self
                 .draft_role_override
                 .filter(|role| is_draft_lane(*role))
-                .unwrap_or(self.sandbox_state.local_role);
-            apply_sandbox_champion(&mut self.sandbox_state, champion_id, role, lock);
-            self.draft_sandbox = true;
+                .unwrap_or(self.draft.sandbox_state().local_role);
+            self.draft
+                .edit_sandbox(|state| apply_sandbox_champion(state, champion_id, role, lock));
             if lock {
                 self.draft_question = Some(DraftQuestion::Build);
                 self.ensure_draft_build();
@@ -2762,10 +2618,11 @@ impl AppState {
         if self.draft_is_live() {
             self.queue_bench_swap(champion_id);
         } else {
-            if !self.draft_sandbox {
+            if !self.draft.is_sandbox() {
                 self.install_sample_draft();
             }
-            apply_sandbox_bench_swap(&mut self.sandbox_state, champion_id);
+            self.draft
+                .edit_sandbox(|state| apply_sandbox_bench_swap(state, champion_id));
             self.draft_question = Some(DraftQuestion::Build);
             self.ensure_draft_build();
             self.prefetch_draft_icons();
@@ -2774,17 +2631,13 @@ impl AppState {
     }
 
     pub fn draft_is_live(&self) -> bool {
-        self.gameflow_phase == GameflowPhase::ChampSelect && self.champ_select.is_some()
+        self.draft
+            .draft_is_live(self.gameflow_phase == GameflowPhase::ChampSelect)
     }
 
     pub fn draft_board(&self) -> Option<&ChampSelectState> {
-        if self.draft_is_live() {
-            self.champ_select.as_ref()
-        } else if self.draft_sandbox {
-            Some(&self.sandbox_state)
-        } else {
-            self.last_draft_snapshot.as_ref()
-        }
+        self.draft
+            .board(self.gameflow_phase == GameflowPhase::ChampSelect)
     }
 
     pub fn draft_question_now(&self) -> DraftQuestion {
@@ -2808,23 +2661,23 @@ impl AppState {
             .champ_catalog
             .read()
             .unwrap_or_else(|err| err.into_inner());
-        let matchups: Vec<_> = self.draft_matchups.values().cloned().collect();
+        let matchups = self.draft_matchups.ready_values();
         let personal = self
-            .current_profile
-            .as_ref()
+            .profile
+            .data()
             .map(|profile| profile.champion_pool.clone())
             .unwrap_or_default();
         let question = self.draft_question_now();
         let owned = self
-            .owned_champions
-            .as_ref()
+            .roster
+            .owned()
             .filter(|_| self.draft_is_live() && question == DraftQuestion::Pick);
         Some(yumyum_core::analyze_draft(&yumyum_core::DraftInput {
             state,
             catalog: &catalog,
-            meta: self.draft_meta.as_ref(),
+            meta: self.draft_meta.data(),
             matchups: &matchups,
-            mastery: &self.local_mastery,
+            mastery: self.roster.mastery(),
             personal: &personal,
             owned,
             champion_pool: &self.config.draft_champion_pool,
@@ -2838,12 +2691,12 @@ impl AppState {
             enemy_lane_overrides: &self.enemy_lane_overrides,
             ally_lane_overrides: &self.ally_lane_overrides,
             show_hover_picks: self.config.draft_show_hover_picks,
-            matrix: self.draft_matrix.as_deref(),
+            matrix: self.matrix.index(),
         }))
     }
 
     pub fn prefetch_profile_icons(&self) {
-        let Some(profile) = self.current_profile.as_ref() else {
+        let Some(profile) = self.profile.data() else {
             return;
         };
         let mut keys = Vec::new();
@@ -2982,7 +2835,7 @@ impl AppState {
     }
 
     fn repair_profile_champion_names(&mut self) {
-        let Some(profile) = self.current_profile.as_mut() else {
+        let Some(profile) = self.profile.data_mut() else {
             return;
         };
         let catalog = self
@@ -3086,7 +2939,7 @@ impl AppState {
                 return label;
             }
         }
-        if self.using_preview_samples || self.preview_overlay_mode {
+        if self.live.using_preview_samples() || self.live.preview_overlay() {
             let label = format_item(&preview_item_catalog(), id);
             if label != "Unknown Item" {
                 return label;
@@ -3096,43 +2949,22 @@ impl AppState {
     }
 
     fn install_post_game(&mut self, mut summary: PostGameSummary) -> Change {
-        let same_game = self.post_game.as_ref().is_some_and(|existing| {
-            !self.post_game_sandbox && existing.game_id == summary.game_id && summary.game_id != 0
-        });
-        let preserved = self
-            .post_game
-            .as_ref()
-            .filter(|_| same_game)
-            .map(|existing| {
-                (
-                    existing.lp_delta,
-                    existing.lp_pending,
-                    existing.local_rank.clone(),
-                )
-            });
+        let same_game = self.post_game.same_live_game(summary.game_id);
+        let previous_lp = same_game.then(|| self.post_game.live_lp()).flatten();
+        let previous_rank = same_game
+            .then(|| self.post_game.live_rank().cloned())
+            .flatten();
         self.fill_post_game(&mut summary);
-        if summary.queue.is_ranked() && !summary.is_remake {
-            if let Some(delta) = self.last_lp_delta {
-                summary.lp_delta = Some(delta);
-                summary.lp_pending = false;
-            } else {
-                summary.lp_delta = None;
-                summary.lp_pending = true;
-            }
-        } else {
-            summary.lp_delta = None;
-            summary.lp_pending = false;
+        summary.lp = PostGameLpState::for_match(
+            summary.queue.is_ranked(),
+            summary.is_remake,
+            self.last_lp_delta,
+        );
+        if let Some(previous) = previous_lp {
+            summary.lp = summary.lp.preserve_from(previous);
         }
-        if let Some((delta, pending, rank)) = preserved {
-            if summary.lp_delta.is_none() && delta.is_some() {
-                summary.lp_delta = delta;
-                summary.lp_pending = false;
-            } else if summary.lp_delta.is_none() {
-                summary.lp_pending = pending;
-            }
-            if summary.local_rank.is_none() {
-                summary.local_rank = rank;
-            }
+        if summary.local_rank.is_none() {
+            summary.local_rank = previous_rank;
         }
         let in_match = matches!(
             self.gameflow_phase,
@@ -3141,15 +2973,16 @@ impl AppState {
                 | GameflowPhase::InProgress
                 | GameflowPhase::Reconnect
         );
-        self.post_game = Some(summary);
-        self.post_game_sandbox = false;
-        self.hold_post_game_tab = false;
-        if self.config.post_game_auto_switch && !in_match && !same_game {
-            self.active_tab = AppTab::PostGame;
-            self.post_game_unseen = false;
-        } else if !same_game {
-            self.post_game_unseen = self.active_tab != AppTab::PostGame;
+        let effect = self.auto_tab.on_post_game_installed(
+            self.active_tab,
+            self.config.post_game_auto_switch,
+            in_match,
+            same_game,
+        );
+        if let Some(tab) = effect.active_tab {
+            self.active_tab = tab;
         }
+        self.post_game.install_live(summary, effect.unseen);
         self.prefetch_post_game_icons();
         Change::Desktop
     }
@@ -3173,7 +3006,7 @@ impl AppState {
         }
         drop(catalog);
         if summary.local_rank.is_none()
-            && let Some(profile) = self.current_profile.as_ref()
+            && let Some(profile) = self.profile.data()
         {
             summary.local_rank = profile
                 .ranks
@@ -3184,7 +3017,7 @@ impl AppState {
     }
 
     fn prefetch_post_game_icons(&self) {
-        let Some(summary) = self.post_game.as_ref() else {
+        let Some(summary) = self.post_game.summary() else {
             return;
         };
         let catalog = self
@@ -3221,9 +3054,8 @@ impl AppState {
         match event {
             AppRuntimeEvent::LcuConnected(summoner) => {
                 let riot_id = summoner.riot_id.clone();
-                let fetch = self.current_profile.is_none() && !self.profile_loading;
-                self.local_summoner = Some(summoner);
-                self.lcu_connected = true;
+                let fetch = self.profile.data().is_none() && !self.profile.is_loading();
+                self.lcu.connect(summoner);
                 if self.search_text.is_empty() {
                     self.search_text = riot_id.display();
                     self.search_region = riot_id.region;
@@ -3234,7 +3066,7 @@ impl AppState {
                 Change::Desktop
             }
             AppRuntimeEvent::LcuDisconnected => {
-                self.lcu_connected = false;
+                self.lcu.disconnect();
                 Change::Desktop
             }
             AppRuntimeEvent::GameflowChanged {
@@ -3259,10 +3091,8 @@ impl AppState {
                 }
                 let supported = game_id == GameId::Lol && !queue.is_tft();
                 if phase != GameflowPhase::ChampSelect {
-                    if let Some(session) = self.champ_select.take() {
-                        self.last_draft_snapshot = Some(session);
-                    }
-                    self.draft_roster_attempted = false;
+                    self.draft.leave_live_session();
+                    self.roster.reset_for_new_lobby();
                 }
                 if phase == GameflowPhase::ChampSelect && previous != GameflowPhase::ChampSelect {
                     self.draft_win_prob_for_match = None;
@@ -3274,47 +3104,25 @@ impl AppState {
                         .current_draft_analysis()
                         .map(|analysis| analysis.win_probability);
                 }
-                if self.config.draft_auto_switch && phase == GameflowPhase::ChampSelect && supported
-                {
-                    if self.active_tab != AppTab::Draft {
-                        self.pre_draft_tab = Some(self.active_tab);
-                        self.active_tab = AppTab::Draft;
-                    }
-                    self.draft_sandbox = false;
+                let effect = self.auto_tab.on_gameflow(GameflowTabs {
+                    previous,
+                    phase,
+                    active_tab: self.active_tab,
+                    draft_auto_switch: self.config.draft_auto_switch,
+                    post_game_auto_switch: self.config.post_game_auto_switch,
+                    supported,
+                });
+                if let Some(tab) = effect.active_tab {
+                    self.active_tab = tab;
+                }
+                if effect.disarm_sandbox {
+                    self.draft.disarm_sandbox();
+                }
+                if effect.queue_draft {
                     self.queue_draft_meta(false);
                     self.queue_draft_roster();
                 }
                 self.sync_live_phase(phase);
-                if self.config.post_game_auto_switch
-                    && matches!(
-                        phase,
-                        GameflowPhase::WaitingForStats
-                            | GameflowPhase::PreEndOfGame
-                            | GameflowPhase::EndOfGame
-                    )
-                {
-                    self.hold_post_game_tab = true;
-                }
-                if matches!(
-                    phase,
-                    GameflowPhase::Matchmaking
-                        | GameflowPhase::ReadyCheck
-                        | GameflowPhase::ChampSelect
-                        | GameflowPhase::GameStart
-                        | GameflowPhase::InProgress
-                ) {
-                    self.hold_post_game_tab = false;
-                }
-                if matches!(
-                    phase,
-                    GameflowPhase::None | GameflowPhase::Lobby | GameflowPhase::EndOfGame
-                ) && previous != phase
-                    && matches!(self.active_tab, AppTab::Draft | AppTab::LiveGame)
-                    && !self.hold_post_game_tab
-                    && let Some(tab) = self.pre_draft_tab.take()
-                {
-                    self.active_tab = tab;
-                }
                 Change::Overlay
             }
             AppRuntimeEvent::ChampSelectUpdated(champ_select) => {
@@ -3340,16 +3148,15 @@ impl AppState {
                 if self.config.draft_auto_switch
                     && self.gameflow_phase == GameflowPhase::ChampSelect
                     && supported
-                    && self.active_tab != AppTab::Draft
+                    && let Some(tab) = self.auto_tab.enter_draft(self.active_tab)
                 {
-                    self.pre_draft_tab = Some(self.active_tab);
-                    self.active_tab = AppTab::Draft;
-                    self.draft_sandbox = false;
+                    self.active_tab = tab;
+                    self.draft.disarm_sandbox();
                 }
-                if self.champ_select.is_none() {
+                if self.draft.live_session().is_none() {
                     self.clear_draft_lane_overrides();
                 }
-                self.champ_select = Some(champ_select);
+                self.draft.set_live(champ_select);
                 self.queue_draft_meta(false);
                 self.queue_draft_roster();
                 self.queue_relevant_matchups();
@@ -3357,43 +3164,39 @@ impl AppState {
                 Change::Overlay
             }
             AppRuntimeEvent::LiveGameUpdated { state, gold_diff } => {
-                if self.live.demo.is_some() {
+                if self.live_board.demo.is_some() {
                     return Change::Silent;
                 }
-                if self.using_preview_samples {
-                    self.available_builds.clear();
-                    self.selected_build_idx = 0;
-                    self.live_build_fetch_key = None;
+                if self.live.using_preview_samples() {
+                    self.builds.clear_builds();
                 }
-                self.using_preview_samples = false;
                 self.absorb_lcd_roster(&state);
-                self.maybe_queue_live_build(&state);
-                self.live_state = Some(state);
-                self.gold_diff = gold_diff;
+                self.live.apply_live_update(state, gold_diff);
+                if let Some(game) = self.live.game_cloned() {
+                    self.maybe_queue_live_build(&game);
+                }
                 self.recompute_build_progress();
                 self.recompute_live_intel();
                 Change::Overlay
             }
             AppRuntimeEvent::LiveGameEnded => {
-                if self.live.demo.is_some() {
+                if self.live_board.demo.is_some() {
                     return Change::Silent;
                 }
-                if self.preview_overlay_mode {
-                    self.install_preview_samples();
-                } else {
-                    self.clear_live_session();
-                    self.live_scouting = None;
-                    self.draft_win_prob_for_match = None;
+                match self.live.on_game_ended() {
+                    LiveEnd::RestorePreview => self.install_preview_samples(),
+                    LiveEnd::Cleared => {
+                        self.build_progress = None;
+                        self.scouting.clear_data();
+                        self.draft_win_prob_for_match = None;
+                    }
                 }
                 Change::Overlay
             }
             AppRuntimeEvent::PostGameReady(summary) => self.install_post_game(summary),
             AppRuntimeEvent::RankedLpNotification { delta } => {
                 self.last_lp_delta = Some(delta);
-                if let Some(summary) = self.post_game.as_mut().filter(|_| !self.post_game_sandbox) {
-                    summary.lp_delta = Some(delta);
-                    summary.lp_pending = false;
-                }
+                self.post_game.apply_lp_notification(delta);
                 Change::Desktop
             }
             AppRuntimeEvent::HotkeyTriggered(AppHotkey::ToggleGoldDiff) => {
@@ -3426,20 +3229,20 @@ impl AppState {
             }
             AppRuntimeEvent::HotkeyTriggered(AppHotkey::LiveOverlayDown) => {
                 match self.config.live_overlay_mode {
-                    yumyum_core::LiveOverlayMode::Hold => self.live.overlay_held = true,
+                    yumyum_core::LiveOverlayMode::Hold => self.live_board.overlay_held = true,
                     yumyum_core::LiveOverlayMode::Toggle => {
-                        self.live.overlay_toggled = !self.live.overlay_toggled;
+                        self.live_board.overlay_toggled = !self.live_board.overlay_toggled;
                     }
                     yumyum_core::LiveOverlayMode::Never => {}
                 }
                 Change::Overlay
             }
             AppRuntimeEvent::HotkeyTriggered(AppHotkey::LiveOverlayUp) => {
-                self.live.overlay_held = false;
+                self.live_board.overlay_held = false;
                 Change::Overlay
             }
             AppRuntimeEvent::HotkeyTriggered(AppHotkey::ToggleLiveOverlay) => {
-                self.live.overlay_toggled = !self.live.overlay_toggled;
+                self.live_board.overlay_toggled = !self.live_board.overlay_toggled;
                 Change::Overlay
             }
             AppRuntimeEvent::LeagueWindowChanged(rect) => {
@@ -3461,10 +3264,9 @@ impl AppState {
         request: u64,
         result: std::result::Result<ProfileBundle, String>,
     ) -> Change {
-        if request != self.profile_request {
+        if !self.profile.is_current(request) {
             return Change::Silent;
         }
-        self.profile_loading = false;
         match result {
             Ok(bundle) => {
                 self.search_text = bundle.profile.riot_id.display();
@@ -3472,15 +3274,13 @@ impl AppState {
                 self.config.last_riot_name = Some(bundle.profile.riot_id.game_name.clone());
                 self.config.last_riot_tag = Some(bundle.profile.riot_id.tag_line.clone());
                 self.config.default_region = bundle.profile.riot_id.region;
-                self.current_profile = Some(bundle.profile);
+                self.profile.set_ready(bundle.profile);
                 self.lp_history = bundle.lp_history;
                 self.recent_searches = bundle.recent;
-                self.profile_error = None;
                 self.profile_champion_filter = None;
                 self.expanded_match_id = None;
                 self.match_details.clear();
-                self.match_detail_loading = None;
-                self.match_detail_error = None;
+                self.match_detail.reset();
                 self.repair_profile_champion_names();
                 self.prefetch_profile_icons();
                 self.queue_background_roster_hydration();
@@ -3490,7 +3290,7 @@ impl AppState {
                 Change::Desktop
             }
             Err(err) => {
-                self.profile_error = Some(err);
+                self.profile.fail(err);
                 Change::Desktop
             }
         }
@@ -3499,7 +3299,7 @@ impl AppState {
     /// Hydrates full 10-player rosters in the background for recent matches that only
     /// returned the target player (e.g. OP.GG's `lol_list_summoner_matches`).
     fn queue_background_roster_hydration(&self) {
-        let Some(profile) = self.current_profile.as_ref() else {
+        let Some(profile) = self.profile.data() else {
             return;
         };
         if profile.game_id != GameId::Lol {
@@ -3563,9 +3363,7 @@ impl AppState {
         match_id: String,
         result: std::result::Result<MatchDetail, String>,
     ) -> Change {
-        if self.match_detail_loading.as_deref() == Some(match_id.as_str()) {
-            self.match_detail_loading = None;
-        }
+        let report = self.expanded_match_id.as_deref() == Some(match_id.as_str());
         match result {
             Ok(mut detail) => {
                 {
@@ -3585,7 +3383,7 @@ impl AppState {
                 // Backfill 10-player roster (and any missing trinket/role-bound item)
                 // onto the collapsed match summary and persist to SQLite cache.
                 let mut profile_updated = false;
-                if let Some(profile) = self.current_profile.as_mut()
+                if let Some(profile) = self.profile.data_mut()
                     && let Some(summary) = profile
                         .recent_matches
                         .iter_mut()
@@ -3625,21 +3423,35 @@ impl AppState {
                         }
                     }
                 }
-                if profile_updated && let Some(profile) = self.current_profile.as_ref() {
+                if profile_updated && let Some(profile) = self.profile.data() {
                     let _ = self.storage.upsert_profile(profile);
                 }
                 self.prefetch_match_detail_icons(&detail);
+                self.match_detail.finish_ok(&match_id);
                 self.match_details.insert(match_id, detail);
-                self.match_detail_error = None;
                 Change::Desktop
             }
             Err(err) => {
-                if self.expanded_match_id.as_deref() == Some(match_id.as_str()) {
-                    self.match_detail_error = Some(err);
-                }
+                self.match_detail.finish_err(&match_id, err, report);
                 Change::Desktop
             }
         }
+    }
+
+    fn apply_scouting(
+        &mut self,
+        request: u64,
+        result: std::result::Result<Option<LiveGameScouting>, String>,
+    ) -> Change {
+        if !self.scouting.is_current(request) {
+            return Change::Silent;
+        }
+        match result {
+            Ok(Some(scouting)) => self.scouting.set_ready(scouting),
+            Ok(None) => self.scouting.complete_absent(),
+            Err(err) => self.scouting.fail(err),
+        }
+        Change::Desktop
     }
 
     fn apply_builds(
@@ -3647,29 +3459,19 @@ impl AppState {
         request: u64,
         result: std::result::Result<Vec<ChampionBuild>, String>,
     ) -> Change {
-        if request != self.build_request {
+        if !self.builds.finish(request, result) {
             return Change::Silent;
         }
-        self.build_loading = false;
-        match result {
-            Ok(builds) => {
-                self.available_builds = builds;
-                if self.selected_build_idx >= self.available_builds.len() {
-                    self.selected_build_idx = 0;
-                }
-                self.drop_stale_rune_edits();
-                self.build_error = None;
-                self.recompute_build_progress();
-                self.recompute_live_intel();
-                self.maybe_auto_import();
-                self.prefetch_draft_icons();
-                self.prefetch_builds_icons();
-                Change::Overlay
-            }
-            Err(err) => {
-                self.build_error = Some(err);
-                Change::Desktop
-            }
+        if self.builds.error().is_none() {
+            self.drop_stale_rune_edits();
+            self.recompute_build_progress();
+            self.recompute_live_intel();
+            self.maybe_auto_import();
+            self.prefetch_draft_icons();
+            self.prefetch_builds_icons();
+            Change::Overlay
+        } else {
+            Change::Desktop
         }
     }
 
@@ -3693,13 +3495,16 @@ impl AppState {
         self.provider.set_ddragon_patch(patch.clone());
         self.ddragon_patch = patch;
         self.icons.clear_failed();
-        if self.active_tab == AppTab::Draft || self.draft_sandbox || self.champ_select.is_some() {
+        if self.active_tab == AppTab::Draft
+            || self.draft.is_sandbox()
+            || self.draft.live_session().is_some()
+        {
             self.prefetch_draft_icons();
         }
         self.repair_profile_champion_names();
-        if let Some(mut summary) = self.post_game.take() {
+        if let Some((kind, mut summary)) = self.post_game.take_summary() {
             self.fill_post_game(&mut summary);
-            self.post_game = Some(summary);
+            self.post_game.restore(kind, summary);
             self.prefetch_post_game_icons();
         }
         self.prefetch_profile_icons();
@@ -3709,7 +3514,7 @@ impl AppState {
         self.recompute_gold();
         self.recompute_build_progress();
         self.recompute_live_intel();
-        if let Some(state) = self.live_state.clone() {
+        if let Some(state) = self.live.game_cloned() {
             self.maybe_queue_live_build(&state);
         }
         if self.session_active() {
@@ -3724,19 +3529,8 @@ impl AppState {
         request: u64,
         result: std::result::Result<UpdateOffer, String>,
     ) -> Change {
-        if request != self.update_request {
+        if !self.update.finish_check(request, result) {
             return Change::Silent;
-        }
-        let quiet = matches!(self.update_phase, UpdatePhase::Checking { quiet: true });
-        match result {
-            Ok(offer) => self.update_phase = UpdatePhase::Ready(offer),
-            Err(_) if quiet => self.update_phase = UpdatePhase::Idle,
-            Err(message) => {
-                self.update_phase = UpdatePhase::Failed {
-                    message,
-                    retry: None,
-                }
-            }
         }
         Change::Desktop
     }
@@ -3746,24 +3540,17 @@ impl AppState {
         request: u64,
         result: std::result::Result<PathBuf, String>,
     ) -> (Change, bool) {
-        if request != self.update_request {
-            return (Change::Silent, false);
-        }
-        let retry = match &self.update_phase {
-            UpdatePhase::Downloading(offer) => Some(offer.clone()),
-            _ => None,
-        };
-        match result {
-            Ok(path) => match update::schedule_relaunch(&path) {
-                Ok(()) => (Change::Desktop, true),
-                Err(message) => {
-                    self.update_phase = UpdatePhase::Failed { message, retry };
-                    (Change::Desktop, false)
+        match self.update.finish_download(request, result) {
+            DownloadOutcome::Stale => (Change::Silent, false),
+            DownloadOutcome::Failed => (Change::Desktop, false),
+            DownloadOutcome::ReadyToInstall { path, retry } => {
+                match update::schedule_relaunch(&path) {
+                    Ok(()) => (Change::Desktop, true),
+                    Err(message) => {
+                        self.update.fail_relaunch(message, retry);
+                        (Change::Desktop, false)
+                    }
                 }
-            },
-            Err(message) => {
-                self.update_phase = UpdatePhase::Failed { message, retry };
-                (Change::Desktop, false)
             }
         }
     }
@@ -3780,10 +3567,7 @@ impl AppState {
     }
 
     fn queue_profile_fetch(&mut self, riot_id: RiotId) {
-        self.profile_request = self.profile_request.wrapping_add(1);
-        let request = self.profile_request;
-        self.profile_loading = true;
-        self.profile_error = None;
+        let request = self.profile.begin();
         let provider = Arc::clone(&self.provider);
         let storage = self.storage.clone();
         let game = self.active_game;
@@ -3794,22 +3578,46 @@ impl AppState {
         });
     }
 
+    fn queue_scouting(&mut self, riot_id: RiotId) {
+        let request = self.scouting.begin();
+        let provider = Arc::clone(&self.provider);
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = provider
+                .fetch_live_scouting(&riot_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(AppEvent::ScoutingReady { request, result }).await;
+        });
+    }
+
+    pub fn fetch_live_scouting(&mut self, cx: &mut Context<Self>) {
+        let target = self
+            .lcu
+            .summoner()
+            .map(|summoner| summoner.riot_id.clone())
+            .or_else(|| self.profile.data().map(|profile| profile.riot_id.clone()))
+            .or_else(|| RiotId::parse(&self.search_text, self.search_region));
+        let Some(riot_id) = target else {
+            self.scouting
+                .fail("Search a player or connect to the League client first.".to_string());
+            self.finish(Change::Desktop, cx);
+            return;
+        };
+        self.queue_scouting(riot_id);
+        self.finish(Change::Desktop, cx);
+    }
+
     fn apply_draft_meta(
         &mut self,
         request: u64,
         result: std::result::Result<DraftMetaTable, String>,
     ) -> Change {
-        if request != self.draft_meta_request {
+        if !self.draft_meta.finish(request, result) {
             return Change::Silent;
         }
-        self.draft_meta_loading = false;
-        match result {
-            Ok(table) => {
-                self.draft_meta = Some(table);
-                self.draft_meta_error = None;
-                self.prefetch_draft_icons();
-            }
-            Err(err) => self.draft_meta_error = Some(err),
+        if self.draft_meta.error().is_none() {
+            self.prefetch_draft_icons();
         }
         Change::Desktop
     }
@@ -3820,16 +3628,7 @@ impl AppState {
         role: Role,
         result: std::result::Result<ChampionMatchupIntel, String>,
     ) -> Change {
-        self.draft_matchup_inflight.remove(&(champion_id, role));
-        match result {
-            Ok(intel) => {
-                self.draft_matchups.insert((champion_id, role), intel);
-                self.draft_matchup_failed.remove(&(champion_id, role));
-            }
-            Err(_) => {
-                self.draft_matchup_failed.insert((champion_id, role));
-            }
-        }
+        self.draft_matchups.finish((champion_id, role), result);
         Change::Desktop
     }
 
@@ -3839,14 +3638,8 @@ impl AppState {
         owned: std::result::Result<Vec<u32>, String>,
         mastery: std::result::Result<Vec<LocalMasteryEntry>, String>,
     ) -> Change {
-        if request != self.draft_roster_request {
+        if !self.roster.finish(request, owned, mastery) {
             return Change::Silent;
-        }
-        if let Ok(ids) = owned {
-            self.owned_champions = Some(ids.into_iter().collect());
-        }
-        if let Ok(rows) = mastery {
-            self.local_mastery = rows;
         }
         self.prefetch_draft_icons();
         Change::Desktop
@@ -3865,10 +3658,9 @@ impl AppState {
                 .unwrap_or_else(|err| err.into_inner());
             sample_draft_state(&catalog)
         };
-        self.sandbox_state = state;
-        self.draft_sandbox = true;
+        self.draft.install_sandbox(state);
         self.clear_draft_lane_overrides();
-        self.draft_role_override = Some(self.sandbox_state.local_role);
+        self.draft_role_override = Some(self.draft.sandbox_state().local_role);
         self.draft_question = None;
         self.queue_draft_meta(false);
         self.queue_relevant_matchups();
@@ -3894,17 +3686,9 @@ impl AppState {
     }
 
     fn queue_draft_meta(&mut self, force: bool) {
-        if self.draft_meta_loading {
+        let Some(request) = self.draft_meta.begin(force) else {
             return;
-        }
-        if !force && (self.draft_meta.is_some() || self.draft_meta_attempted) {
-            return;
-        }
-        self.draft_meta_attempted = true;
-        self.draft_meta_loading = true;
-        self.draft_meta_error = None;
-        self.draft_meta_request = self.draft_meta_request.wrapping_add(1);
-        let request = self.draft_meta_request;
+        };
         let provider = Arc::clone(&self.provider);
         let queue = self.build_queue();
         let rank = self.config.build_rank_bucket;
@@ -3919,12 +3703,12 @@ impl AppState {
     }
 
     fn queue_draft_roster(&mut self) {
-        if self.draft_roster_attempted || self.gameflow_phase != GameflowPhase::ChampSelect {
+        if self.gameflow_phase != GameflowPhase::ChampSelect {
             return;
         }
-        self.draft_roster_attempted = true;
-        self.draft_roster_request = self.draft_roster_request.wrapping_add(1);
-        let request = self.draft_roster_request;
+        let Some(request) = self.roster.begin_if_needed() else {
+            return;
+        };
         let slot = Arc::clone(&self.lcu_slot);
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
@@ -3979,13 +3763,9 @@ impl AppState {
 
     fn queue_matchup(&mut self, champion_id: u32, role: Role) {
         let key = (champion_id, role);
-        if self.draft_matchups.contains_key(&key)
-            || self.draft_matchup_inflight.contains(&key)
-            || self.draft_matchup_failed.contains(&key)
-        {
+        if !self.draft_matchups.try_begin(key) {
             return;
         }
-        self.draft_matchup_inflight.insert(key);
         let provider = Arc::clone(&self.provider);
         let queue = self.build_queue();
         let rank = self.config.build_rank_bucket;
@@ -4007,8 +3787,8 @@ impl AppState {
 
     fn queue_lcu_champion(&mut self, champion_id: u32, lock: bool) {
         let Some(action_id) = self
-            .champ_select
-            .as_ref()
+            .draft
+            .live_session()
             .and_then(|state| state.local_action.as_ref())
             .map(|action| action.id)
         else {
@@ -4094,7 +3874,7 @@ impl AppState {
                 push_champion(*id, true);
             }
         }
-        if let Some(build) = self.available_builds.get(self.selected_build_idx) {
+        if let Some(build) = self.builds.selected() {
             for id in build
                 .starting_items
                 .iter()
@@ -4152,10 +3932,7 @@ impl AppState {
         opponent: Option<u32>,
         rank_bucket: u8,
     ) {
-        self.build_request = self.build_request.wrapping_add(1);
-        let request = self.build_request;
-        self.build_loading = true;
-        self.build_error = None;
+        let request = self.builds.begin();
         let provider = Arc::clone(&self.provider);
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
@@ -4175,16 +3952,12 @@ impl AppState {
 
     fn ensure_tier_list_meta(&mut self, force: bool) {
         self.tier_list_history = self.storage.list_recent_draft_meta(3).unwrap_or_default();
-        if !force && (self.tier_list_meta.is_some() || self.tier_list_loading) {
+        let Some(request) = self.tier_list.begin_if_needed(force) else {
             return;
-        }
-        self.tier_list_request = self.tier_list_request.wrapping_add(1);
-        let request = self.tier_list_request;
+        };
         let queue = self.tier_list_filter.queue;
         let rank = self.tier_list_filter.rank_bucket;
         let region = self.tier_list_filter.region.opgg_region();
-        self.tier_list_loading = true;
-        self.tier_list_error = None;
         let provider = Arc::clone(&self.provider);
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
@@ -4210,31 +3983,23 @@ impl AppState {
         rank: RankBucket,
         result: std::result::Result<DraftMetaTable, String>,
     ) -> Change {
-        if request != self.tier_list_request {
+        if !self.tier_list.is_current(request) {
             return Change::Silent;
         }
-        self.tier_list_loading = false;
         if self.tier_list_filter.queue != queue || self.tier_list_filter.rank_bucket != rank {
+            self.tier_list.abandon();
             return Change::Desktop;
         }
-        match result {
-            Ok(table) => {
-                self.tier_list_meta = Some(table);
-                self.tier_list_error = None;
-                self.tier_list_history = self.storage.list_recent_draft_meta(3).unwrap_or_default();
-                self.prefetch_builds_icons();
-            }
-            Err(err) => self.tier_list_error = Some(err),
+        if self.tier_list.finish(request, result) && self.tier_list.error().is_none() {
+            self.tier_list_history = self.storage.list_recent_draft_meta(3).unwrap_or_default();
+            self.prefetch_builds_icons();
         }
         Change::Desktop
     }
 
     fn queue_builds_matchup(&mut self, champion_id: u32, role: Role) {
-        self.builds_matchup_request = self.builds_matchup_request.wrapping_add(1);
-        let request = self.builds_matchup_request;
-        self.builds_matchup_loading = true;
-        self.builds_matchup_error = None;
-        self.builds_matchup_intel = None;
+        self.builds_matchup.clear_data();
+        let request = self.builds_matchup.begin();
         let provider = Arc::clone(&self.provider);
         let queue = self.tier_list_filter.queue;
         let rank = self.tier_list_filter.rank_bucket.to_u8();
@@ -4262,23 +4027,15 @@ impl AppState {
         role: Role,
         result: std::result::Result<ChampionMatchupIntel, String>,
     ) -> Change {
-        if request != self.builds_matchup_request {
+        if !self.builds_matchup.is_current(request) {
             return Change::Silent;
         }
-        self.builds_matchup_loading = false;
         if self.builds_selected_champion != Some((champion_id, role)) {
+            self.builds_matchup.abandon();
             return Change::Desktop;
         }
-        match result {
-            Ok(intel) => {
-                self.builds_matchup_intel = Some(intel);
-                self.builds_matchup_error = None;
-                self.prefetch_builds_icons();
-            }
-            Err(err) => {
-                self.builds_matchup_intel = None;
-                self.builds_matchup_error = Some(err);
-            }
+        if self.builds_matchup.finish(request, result) && self.builds_matchup.error().is_none() {
+            self.prefetch_builds_icons();
         }
         Change::Desktop
     }
@@ -4310,7 +4067,7 @@ impl AppState {
             .read()
             .unwrap_or_else(|err| err.into_inner());
         let mut keys = Vec::new();
-        if let Some(table) = &self.tier_list_meta {
+        if let Some(table) = self.tier_list.data() {
             let mut seen = FxHashSet::default();
             for row in &table.lanes {
                 if seen.insert(row.champion_id) {
@@ -4352,7 +4109,7 @@ impl AppState {
             push(&mut keys, &catalog, id, &name, false);
         }
         if self.gameflow_phase == GameflowPhase::ChampSelect
-            && let Some(select) = &self.champ_select
+            && let Some(select) = self.draft.live_session()
         {
             if let Some(id) = select.local_champion_id {
                 let name = catalog.name(id).to_string();
@@ -4363,7 +4120,7 @@ impl AppState {
                 push(&mut keys, &catalog, id, &name, false);
             }
         }
-        if let Some(build) = self.available_builds.get(self.selected_build_idx) {
+        if let Some(build) = self.builds.selected() {
             for id in build
                 .starting_items
                 .iter()
@@ -4396,7 +4153,7 @@ impl AppState {
                 &self.rune_catalog,
             ));
         }
-        if let Some(intel) = &self.builds_matchup_intel {
+        if let Some(intel) = self.builds_matchup.data() {
             let mut strong: Vec<_> = intel.strong_counters.iter().collect();
             strong.sort_by(|left, right| right.my_win_rate.total_cmp(&left.my_win_rate));
             let mut tough: Vec<_> = intel.weak_counters.iter().collect();
@@ -4440,14 +4197,11 @@ impl AppState {
         let flash_on_f = self.config.flash_on_f;
         let swap_other = self.config.swap_other_spells;
         let level = self
-            .local_summoner
-            .as_ref()
+            .lcu
+            .summoner()
             .map(|summoner| summoner.summoner_level)
             .unwrap_or(30);
-        let account = self
-            .local_summoner
-            .as_ref()
-            .map(|summoner| summoner.account_id);
+        let account = self.lcu.summoner().map(|summoner| summoner.account_id);
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
             let outcome =
@@ -4469,7 +4223,7 @@ impl AppState {
         if !request.runes && !request.items && !request.spells {
             return;
         }
-        let Some(base) = self.available_builds.get(self.selected_build_idx) else {
+        let Some(base) = self.builds.selected() else {
             return;
         };
         let key = base.import_key();
@@ -4513,23 +4267,23 @@ impl AppState {
     }
 
     fn recompute_gold_with(&mut self, swaps: &[(usize, usize)]) {
-        let Some(state) = self.live_state.clone() else {
+        let Some(state) = self.live.game_cloned() else {
             return;
         };
         let snapshot = self.with_catalog(|catalog| compute_gold_diff(&state, catalog, swaps));
-        if let Some(snapshot) = snapshot {
-            self.gold_diff = snapshot;
+        if let Some(Some(snapshot)) = snapshot {
+            self.live.set_gold_diff(snapshot);
         }
     }
 
     fn recompute_build_progress(&mut self) {
-        let Some(build) = self.available_builds.get(self.selected_build_idx).cloned() else {
-            if !self.using_preview_samples {
+        let Some(build) = self.builds.selected().cloned() else {
+            if !self.live.using_preview_samples() {
                 self.build_progress = None;
             }
             return;
         };
-        let Some(live) = self.live_state.clone() else {
+        let Some(live) = self.live.game_cloned() else {
             return;
         };
         let owned = owned_item_ids(&live);
@@ -4540,14 +4294,14 @@ impl AppState {
 
     fn with_catalog<T>(&self, compute: impl FnOnce(&ItemCatalog) -> T) -> Option<T> {
         if let Ok(catalog) = self.item_catalog.try_read() {
-            if (self.using_preview_samples || self.preview_overlay_mode)
+            if (self.live.using_preview_samples() || self.live.preview_overlay())
                 && catalog.total_gold(3031) == 0
             {
                 return Some(compute(&preview_item_catalog()));
             }
             return Some(compute(&catalog));
         }
-        if self.using_preview_samples || self.preview_overlay_mode {
+        if self.live.using_preview_samples() || self.live.preview_overlay() {
             Some(compute(&preview_item_catalog()))
         } else {
             None
@@ -4555,7 +4309,7 @@ impl AppState {
     }
 
     fn refresh_overlay_flags(&mut self) {
-        let preview = self.preview_overlay_mode;
+        let preview = self.live.preview_overlay();
         let in_foreground = preview || self.league_is_foreground();
         let effective_tab = self.tab_held || preview;
         let session = self.session_active() && in_foreground;
@@ -4589,8 +4343,8 @@ impl AppState {
         )
         .visible();
         let level_up = self
-            .live_skill_trinket
-            .as_ref()
+            .live
+            .skill_trinket()
             .is_some_and(|advice| advice.level_up_now);
         self.skill_overlay_visible = gate(
             self.config.skill_overlay_enabled,
@@ -4598,8 +4352,8 @@ impl AppState {
         )
         .skill(level_up);
         let has_trinket = self
-            .live_skill_trinket
-            .as_ref()
+            .live
+            .skill_trinket()
             .is_some_and(|advice| advice.trinket.is_some());
         self.trinket_overlay_visible = gate(
             self.config.trinket_overlay_enabled,
@@ -4621,11 +4375,11 @@ impl AppState {
     }
 
     fn session_active(&self) -> bool {
-        self.preview_overlay_mode || self.gameflow_phase.is_in_game() || self.live_state.is_some()
+        self.live.preview_overlay() || self.gameflow_phase.is_in_game() || self.live.has_game()
     }
 
     fn overlay_anchor(&self) -> Option<LeagueWindowRect> {
-        if self.live.demo == Some(crate::live_demo::LiveDemoKind::Overlay) {
+        if self.live_board.demo == Some(crate::live_demo::LiveDemoKind::Overlay) {
             return Some(LeagueWindowRect {
                 left: 80,
                 top: 40,
@@ -4637,7 +4391,7 @@ impl AppState {
         if let Some(rect) = self.league_window_rect {
             return Some(rect);
         }
-        if self.preview_overlay_mode || self.using_preview_samples {
+        if self.live.preview_overlay() || self.live.using_preview_samples() {
             return Some(LeagueWindowRect {
                 left: 80,
                 top: 48,
@@ -4650,7 +4404,7 @@ impl AppState {
     }
 
     fn build_queue(&self) -> QueueType {
-        if let Some(champ_select) = &self.champ_select
+        if let Some(champ_select) = self.draft.live_session()
             && champ_select.queue != QueueType::Other(0)
         {
             return champ_select.queue;
@@ -4666,24 +4420,6 @@ impl AppState {
         lane_or(self.manual_role, Role::Mid)
     }
 
-    fn clear_live_session(&mut self) {
-        if self.live.demo.is_some() {
-            return;
-        }
-        let preview = self.using_preview_samples;
-        self.live_state = None;
-        self.gold_diff = None;
-        self.build_progress = None;
-        self.live_benchmark = None;
-        self.live_skill_trinket = None;
-        self.live_win_prob = None;
-        self.live_build_fetch_key = None;
-        if preview {
-            self.draft_win_prob_for_match = None;
-        }
-        self.using_preview_samples = false;
-    }
-
     fn recompute_live_intel(&mut self) {
         let swaps = self
             .lane_swaps
@@ -4694,28 +4430,28 @@ impl AppState {
     }
 
     fn recompute_live_intel_with(&mut self, swaps: &[(usize, usize)]) {
-        if self.live.demo.is_some() {
+        if self.live_board.demo.is_some() {
             return;
         }
-        if let Some(state) = self.live_state.clone() {
+        if let Some(state) = self.live.game_cloned() {
             let inventory = self.local_inventory_gold(&state);
-            self.live_benchmark = Some(live_benchmark(&state, swaps, inventory));
-            let build = self.available_builds.get(self.selected_build_idx);
-            self.live_skill_trinket = Some(skill_and_trinket_advice(&state, build));
+            let benchmark = live_benchmark(&state, swaps, inventory);
+            let advice = skill_and_trinket_advice(&state, self.builds.selected());
             let gold_diff = self
-                .gold_diff
-                .as_ref()
+                .live
+                .gold_diff()
                 .map(|snapshot| snapshot.team_gold_diff)
                 .unwrap_or(0);
-            self.live_win_prob = Some(live_win_probability(live_win_input(
+            let win = live_win_probability(live_win_input(
                 &state,
                 gold_diff,
                 self.draft_win_prob_for_match,
-            )));
+            ));
+            self.live.set_benchmark(Some(benchmark));
+            self.live.set_skill_trinket(Some(advice));
+            self.live.set_win_prob(Some(win));
         } else {
-            self.live_benchmark = None;
-            self.live_skill_trinket = None;
-            self.live_win_prob = None;
+            self.live.clear_derived();
         }
         self.prefetch_overlay_icons();
     }
@@ -4732,20 +4468,20 @@ impl AppState {
             catalog.find_id_loose(&player.champion_name)
         };
         let Some((champion_id, role)) = live_build_fetch_request(
-            self.available_builds.is_empty(),
-            self.live_build_fetch_key,
+            self.builds.is_empty(),
+            self.live.build_fetch_key(),
             champion_id,
             player.position,
         ) else {
             return;
         };
-        self.live_build_fetch_key = Some((champion_id, role));
+        self.live.set_build_fetch_key(Some((champion_id, role)));
         self.queue_build_fetch(champion_id, role, None);
     }
 
     fn prefetch_overlay_icons(&self) {
-        let build = self.available_builds.get(self.selected_build_idx);
-        let suggested = self.live_skill_trinket.as_ref().and_then(|advice| {
+        let build = self.builds.selected();
+        let suggested = self.live.skill_trinket().and_then(|advice| {
             advice
                 .trinket
                 .as_ref()
@@ -4756,8 +4492,8 @@ impl AppState {
             .map(IconKey::Item)
             .collect();
         if let Some(name) = self
-            .live_benchmark
-            .as_ref()
+            .live
+            .benchmark()
             .and_then(|bench| bench.opponent_champion.clone())
         {
             let catalog = self
@@ -4781,17 +4517,15 @@ impl AppState {
     }
 
     fn install_preview_samples(&mut self) {
-        self.using_preview_samples = true;
-        self.live_state = Some(preview_live_state());
-        self.available_builds = vec![preview_build()];
-        self.selected_build_idx = 0;
+        self.live.install_preview(preview_live_state());
+        self.builds.install(vec![preview_build()]);
         self.drop_stale_rune_edits();
         self.manual_champion_query = "Jinx".into();
         self.manual_champion_id = Some(222);
         self.manual_role = Role::Adc;
         self.manual_opponent_query.clear();
         self.manual_opponent_id = None;
-        self.build_error = None;
+        self.builds.clear_error();
         self.draft_win_prob_for_match = Some(0.57);
         self.recompute_gold();
         self.recompute_build_progress();
@@ -6385,14 +6119,6 @@ pub(crate) fn preview_build() -> ChampionBuild {
             matches: 1900,
         }],
     }
-}
-
-fn matrix_status_line(index: &DraftMatrixIndex) -> String {
-    let summary = index.summary();
-    format!(
-        "Patch {} · {} matches · {} pairs",
-        summary.patch, summary.matches_analyzed, summary.pair_count
-    )
 }
 
 fn matrix_failure_note(err: &MatrixFetchFailure, loaded: bool) -> String {

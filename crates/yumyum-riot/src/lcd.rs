@@ -55,59 +55,49 @@ impl LcdPoller {
         mut queue_rx: watch::Receiver<QueueType>,
         events: mpsc::Sender<AppRuntimeEvent>,
     ) {
-        let mut was_live = false;
-        let mut last_hash: Option<u64> = None;
+        let mut poll_state = LcdPollState::default();
 
         loop {
             if events.is_closed() {
                 break;
             }
-            let configured = config.borrow().lcd_poll_interval_ms.max(MIN_POLL_MS);
-            let interval = if was_live {
-                configured
-            } else {
-                configured.max(IDLE_POLL_MS)
-            };
+            let interval = poll_state.poll_interval_ms(config.borrow().lcd_poll_interval_ms);
             let started = Instant::now();
             let queue = *queue_rx.borrow_and_update();
-
-            match self.fetch_raw().await {
-                Ok(bytes) => {
-                    let (hash, decoded) = decode_lcd_payload(last_hash, &bytes, queue);
-                    last_hash = Some(hash);
-                    was_live = true;
-                    match decoded {
-                        LcdDecode::Unchanged => {}
-                        LcdDecode::Parsed(state) => {
-                            let swaps = lane_swaps.read().await.clone();
-                            let gold_diff = {
-                                let items = catalog.read().await;
-                                compute_gold_diff(&state, &items, &swaps)
-                            };
-                            if events
-                                .send(AppRuntimeEvent::LiveGameUpdated { state, gold_diff })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        LcdDecode::Invalid(err) => {
-                            tracing::debug!("live client payload was not parsed: {err:#}");
-                        }
+            let action = match self.fetch_raw().await {
+                Ok(bytes) => poll_state.on_payload(&bytes, queue),
+                Err(FetchError::Refused) => poll_state.on_refused(),
+                Err(FetchError::Other(err)) => poll_state.on_error(err),
+            };
+            match action {
+                LcdPollAction::None => {}
+                LcdPollAction::EmitUpdated(game) => {
+                    let swaps = lane_swaps.read().await.clone();
+                    let gold_diff = {
+                        let items = catalog.read().await;
+                        compute_gold_diff(&game, &items, &swaps)
+                    };
+                    if events
+                        .send(AppRuntimeEvent::LiveGameUpdated {
+                            state: game,
+                            gold_diff,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
                 }
-                Err(FetchError::Refused) => {
-                    if was_live {
-                        was_live = false;
-                        last_hash = None;
-                        tracing::debug!("live client connection refused");
-                        if events.send(AppRuntimeEvent::LiveGameEnded).await.is_err() {
-                            break;
-                        }
+                LcdPollAction::EmitEnded => {
+                    tracing::debug!("live client connection refused");
+                    if events.send(AppRuntimeEvent::LiveGameEnded).await.is_err() {
+                        break;
                     }
                 }
-                Err(FetchError::Other(err)) => {
+                LcdPollAction::LogInvalid(err) => {
+                    tracing::debug!("live client payload was not parsed: {err:#}");
+                }
+                LcdPollAction::LogError(err) => {
                     tracing::debug!("live client request failed: {err}");
                 }
             }
@@ -136,6 +126,66 @@ enum FetchError {
     Refused,
     #[error("{0}")]
     Other(String),
+}
+
+/// Whether the Live Client port is silent or serving a fingerprinted document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LcdPollState {
+    #[default]
+    Idle,
+    Live {
+        last_hash: u64,
+    },
+}
+
+/// Effect of one poll transition. The poll loop performs the side effect.
+#[derive(Debug)]
+enum LcdPollAction {
+    None,
+    EmitUpdated(LiveGameState),
+    EmitEnded,
+    LogInvalid(anyhow::Error),
+    LogError(String),
+}
+
+impl LcdPollState {
+    fn poll_interval_ms(&self, configured_ms: u64) -> u64 {
+        let configured = configured_ms.max(MIN_POLL_MS);
+        match self {
+            Self::Live { .. } => configured,
+            Self::Idle => configured.max(IDLE_POLL_MS),
+        }
+    }
+
+    fn on_payload(&mut self, bytes: &[u8], queue: QueueType) -> LcdPollAction {
+        let previous = match self {
+            Self::Live { last_hash } => Some(*last_hash),
+            Self::Idle => None,
+        };
+        let (hash, decoded) = decode_lcd_payload(previous, bytes, queue);
+        *self = Self::Live { last_hash: hash };
+        match decoded {
+            LcdDecode::Unchanged => LcdPollAction::None,
+            LcdDecode::Parsed(state) => LcdPollAction::EmitUpdated(state),
+            LcdDecode::Invalid(err) => LcdPollAction::LogInvalid(err),
+        }
+    }
+
+    fn on_refused(&mut self) -> LcdPollAction {
+        match self {
+            Self::Live { .. } => {
+                *self = Self::Idle;
+                LcdPollAction::EmitEnded
+            }
+            Self::Idle => LcdPollAction::None,
+        }
+    }
+
+    fn on_error(&mut self, err: String) -> LcdPollAction {
+        match self {
+            Self::Idle | Self::Live { .. } => LcdPollAction::LogError(err),
+        }
+    }
 }
 
 enum LcdDecode {
@@ -853,5 +903,91 @@ mod tests {
         assert!(matches!(bad, LcdDecode::Invalid(_)));
         let (_, again) = decode_lcd_payload(Some(bad_hash), b"not-json", QueueType::RankedSolo);
         assert!(matches!(again, LcdDecode::Unchanged));
+    }
+
+    #[test]
+    fn poll_state_walks_idle_live_unchanged_refused_without_a_duplicate_end() {
+        let mut state = LcdPollState::default();
+        assert_eq!(state, LcdPollState::Idle);
+        assert_eq!(state.poll_interval_ms(250), IDLE_POLL_MS);
+        assert_eq!(state.poll_interval_ms(0), IDLE_POLL_MS);
+        assert_eq!(state.poll_interval_ms(5_000), 5_000);
+
+        let bytes = ranked_fixture().as_bytes();
+        match state.on_payload(bytes, QueueType::RankedSolo) {
+            LcdPollAction::EmitUpdated(game) => {
+                assert_eq!(game.game_time_secs, 600.0);
+                assert_eq!(game.queue_type, QueueType::RankedSolo);
+            }
+            other => panic!("first payload should emit, got {other:?}"),
+        }
+        assert_eq!(state.poll_interval_ms(250), 250);
+        assert_eq!(state.poll_interval_ms(10), MIN_POLL_MS);
+        let live_hash = match state {
+            LcdPollState::Live { last_hash } => last_hash,
+            LcdPollState::Idle => panic!("payload should enter Live"),
+        };
+
+        assert!(matches!(
+            state.on_payload(bytes, QueueType::RankedSolo),
+            LcdPollAction::None
+        ));
+        assert_eq!(
+            state,
+            LcdPollState::Live {
+                last_hash: live_hash
+            }
+        );
+
+        let changed = ranked_fixture().replace("600.0", "601.0");
+        match state.on_payload(changed.as_bytes(), QueueType::RankedSolo) {
+            LcdPollAction::EmitUpdated(game) => assert_eq!(game.game_time_secs, 601.0),
+            other => panic!("new hash should emit, got {other:?}"),
+        }
+        assert!(matches!(
+            state,
+            LcdPollState::Live { last_hash } if last_hash != live_hash
+        ));
+
+        assert!(matches!(state.on_refused(), LcdPollAction::EmitEnded));
+        assert_eq!(state, LcdPollState::Idle);
+        assert_eq!(state.poll_interval_ms(250), IDLE_POLL_MS);
+        assert!(matches!(state.on_refused(), LcdPollAction::None));
+        assert_eq!(state, LcdPollState::Idle);
+    }
+
+    #[test]
+    fn invalid_payloads_stay_live_until_refused_and_errors_do_not_end_the_game() {
+        let mut state = LcdPollState::default();
+        assert!(matches!(
+            state.on_error("connect timeout".into()),
+            LcdPollAction::LogError(err) if err == "connect timeout"
+        ));
+        assert_eq!(state, LcdPollState::Idle);
+        assert!(matches!(state.on_refused(), LcdPollAction::None));
+
+        assert!(matches!(
+            state.on_payload(b"not-json", QueueType::Aram),
+            LcdPollAction::LogInvalid(_)
+        ));
+        assert!(matches!(state, LcdPollState::Live { .. }));
+        assert_eq!(state.poll_interval_ms(250), 250);
+        assert!(matches!(
+            state.on_payload(b"not-json", QueueType::Aram),
+            LcdPollAction::None
+        ));
+        assert!(matches!(
+            state.on_payload(b"also-not-json", QueueType::Aram),
+            LcdPollAction::LogInvalid(_)
+        ));
+
+        assert!(matches!(
+            state.on_error("status 500".into()),
+            LcdPollAction::LogError(err) if err == "status 500"
+        ));
+        assert!(matches!(state, LcdPollState::Live { .. }));
+        assert!(matches!(state.on_refused(), LcdPollAction::EmitEnded));
+        assert_eq!(state, LcdPollState::Idle);
+        assert!(matches!(state.on_refused(), LcdPollAction::None));
     }
 }

@@ -222,7 +222,7 @@ struct Banner {
 
 impl PageModel {
     fn from_state(state: &AppState) -> Self {
-        let session = &state.live;
+        let session = &state.live_board;
         let roster = session.roster.clone();
         let (ad_ally, ap_ally, ally_rank, ally_tier, ally_wr, ally_scope) = team_bits(
             roster

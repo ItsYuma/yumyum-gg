@@ -592,11 +592,89 @@ impl Default for RatePolicy {
     }
 }
 
-#[derive(Debug, Default)]
-struct RateState {
-    last_start: Option<Instant>,
-    starts: VecDeque<Instant>,
-    cooldown_until: Option<Instant>,
+/// Cooldown and the active spacing window are mutually exclusive. Leaving a
+/// cooldown starts a fresh window instead of keeping the starts that tripped it.
+#[derive(Debug)]
+enum RateState {
+    Active {
+        last_start: Option<Instant>,
+        starts: VecDeque<Instant>,
+    },
+    Cooldown {
+        until: Instant,
+    },
+}
+
+impl Default for RateState {
+    fn default() -> Self {
+        Self::Active {
+            last_start: None,
+            starts: VecDeque::new(),
+        }
+    }
+}
+
+impl RateState {
+    fn decide(&mut self, policy: &RatePolicy, now: Instant) -> RateDecision {
+        let cooling = match self {
+            Self::Cooldown { until } => Some(*until),
+            Self::Active { .. } => None,
+        };
+        if let Some(until) = cooling.filter(|until| *until > now) {
+            return RateDecision::Cooldown(until.saturating_duration_since(now));
+        }
+        if cooling.is_some() {
+            *self = Self::Active {
+                last_start: None,
+                starts: VecDeque::new(),
+            };
+        }
+        match self {
+            Self::Active { last_start, starts } => {
+                while starts
+                    .front()
+                    .is_some_and(|started| now.saturating_duration_since(*started) >= policy.window)
+                {
+                    starts.pop_front();
+                }
+                if starts.len() >= policy.max_in_window {
+                    let oldest = starts.front().copied().unwrap_or(now);
+                    let wait = policy
+                        .window
+                        .saturating_sub(now.saturating_duration_since(oldest))
+                        .max(Duration::from_millis(1));
+                    return RateDecision::Wait(wait);
+                }
+                if let Some(last) = *last_start {
+                    let elapsed = now.saturating_duration_since(last);
+                    if elapsed < policy.min_spacing {
+                        return RateDecision::Wait(policy.min_spacing - elapsed);
+                    }
+                }
+                *last_start = Some(now);
+                starts.push_back(now);
+                RateDecision::Ready
+            }
+            Self::Cooldown { until } => {
+                RateDecision::Cooldown(until.saturating_duration_since(now))
+            }
+        }
+    }
+
+    fn trip(&mut self, now: Instant, duration: Duration) {
+        let until = now + duration;
+        match self {
+            Self::Cooldown { until: current } if *current >= until => {}
+            _ => *self = Self::Cooldown { until },
+        }
+    }
+
+    fn cooldown_remaining(&self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Cooldown { until } if *until > now => Some(until.saturating_duration_since(now)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -604,39 +682,6 @@ enum RateDecision {
     Ready,
     Wait(Duration),
     Cooldown(Duration),
-}
-
-fn decide(state: &mut RateState, policy: &RatePolicy, now: Instant) -> RateDecision {
-    if let Some(until) = state.cooldown_until {
-        if until > now {
-            return RateDecision::Cooldown(until.saturating_duration_since(now));
-        }
-        state.cooldown_until = None;
-    }
-    while state
-        .starts
-        .front()
-        .is_some_and(|started| now.saturating_duration_since(*started) >= policy.window)
-    {
-        state.starts.pop_front();
-    }
-    if state.starts.len() >= policy.max_in_window {
-        let oldest = state.starts.front().copied().unwrap_or(now);
-        let wait = policy
-            .window
-            .saturating_sub(now.saturating_duration_since(oldest))
-            .max(Duration::from_millis(1));
-        return RateDecision::Wait(wait);
-    }
-    if let Some(last) = state.last_start {
-        let elapsed = now.saturating_duration_since(last);
-        if elapsed < policy.min_spacing {
-            return RateDecision::Wait(policy.min_spacing - elapsed);
-        }
-    }
-    state.last_start = Some(now);
-    state.starts.push_back(now);
-    RateDecision::Ready
 }
 
 struct RateLimiter {
@@ -668,7 +713,7 @@ impl RateLimiter {
             }
             let decision = {
                 let mut state = lock_state(&self.state);
-                decide(&mut state, &self.policy, Instant::now())
+                state.decide(&self.policy, Instant::now())
             };
             match decision {
                 RateDecision::Ready => return Ok(permit),
@@ -686,25 +731,15 @@ impl RateLimiter {
 
     fn trip(&self, retry_after: Option<Duration>) {
         let requested = retry_after.unwrap_or(self.policy.cooldown);
-        let until = Instant::now() + requested.max(self.policy.cooldown);
-        let mut state = lock_state(&self.state);
-        let replace = match state.cooldown_until {
-            Some(current) => until > current,
-            None => true,
-        };
-        if replace {
-            state.cooldown_until = Some(until);
-        }
+        let duration = requested.max(self.policy.cooldown);
+        lock_state(&self.state).trip(Instant::now(), duration);
     }
 
     fn bail_if_cooling(&self) -> Result<()> {
         let state = lock_state(&self.state);
-        if let Some(until) = state.cooldown_until {
-            let now = Instant::now();
-            if until > now {
-                let secs = until.saturating_duration_since(now).as_secs().max(1);
-                anyhow::bail!("OP.GG rate limit cooldown active for {secs}s");
-            }
+        if let Some(remaining) = state.cooldown_remaining(Instant::now()) {
+            let secs = remaining.as_secs().max(1);
+            anyhow::bail!("OP.GG rate limit cooldown active for {secs}s");
         }
         Ok(())
     }
@@ -2660,7 +2695,7 @@ mod tests {
         spawn_test_mcp,
     };
     use super::{
-        RateDecision, RatePolicy, RateState, analysis_arguments, decide, lane_meta_arguments,
+        RateDecision, RatePolicy, RateState, analysis_arguments, lane_meta_arguments,
         lane_meta_arguments_for, map_champion_analysis, map_summoner_profile, opgg_tier,
         parse_retry_after, should_open_cooldown,
     };
@@ -3039,8 +3074,8 @@ Wrap(Data([CoreItems([1],10,1),CoreItems([2,3],50,25)]))"#;
         let policy = RatePolicy::default();
         let start = Instant::now();
         let mut spacing = RateState::default();
-        assert_eq!(decide(&mut spacing, &policy, start), RateDecision::Ready);
-        match decide(&mut spacing, &policy, start + Duration::from_millis(100)) {
+        assert_eq!(spacing.decide(&policy, start), RateDecision::Ready);
+        match spacing.decide(&policy, start + Duration::from_millis(100)) {
             RateDecision::Wait(delay) => {
                 assert!(
                     delay >= Duration::from_millis(1000) && delay <= Duration::from_millis(1200)
@@ -3049,40 +3084,64 @@ Wrap(Data([CoreItems([1],10,1),CoreItems([2,3],50,25)]))"#;
             other => panic!("expected a spacing wait, got {other:?}"),
         }
         assert_eq!(
-            decide(&mut spacing, &policy, start + Duration::from_millis(1200)),
+            spacing.decide(&policy, start + Duration::from_millis(1200)),
             RateDecision::Ready
         );
 
         let mut window = RateState::default();
         for index in 0..12 {
             let now = start + Duration::from_millis(1200 * index);
-            assert_eq!(
-                decide(&mut window, &policy, now),
-                RateDecision::Ready,
-                "{index}"
-            );
+            assert_eq!(window.decide(&policy, now), RateDecision::Ready, "{index}");
         }
-        match decide(
-            &mut window,
-            &policy,
-            start + Duration::from_millis(1200 * 12),
-        ) {
+        match window.decide(&policy, start + Duration::from_millis(1200 * 12)) {
             RateDecision::Wait(delay) => assert!(delay > Duration::from_secs(40), "{delay:?}"),
             other => panic!("expected a window wait, got {other:?}"),
         }
         assert_eq!(
-            decide(&mut window, &policy, start + Duration::from_secs(60)),
+            window.decide(&policy, start + Duration::from_secs(60)),
             RateDecision::Ready
         );
 
         let mut cooling = RateState::default();
         let now = start;
-        cooling.cooldown_until = Some(now + Duration::from_secs(60));
+        cooling.trip(now, Duration::from_secs(60));
         assert!(matches!(
-            decide(&mut cooling, &policy, now),
+            cooling.decide(&policy, now),
             RateDecision::Cooldown(_)
         ));
-        assert!(cooling.starts.is_empty());
+        assert!(matches!(cooling, RateState::Cooldown { .. }));
+    }
+
+    #[test]
+    fn rate_state_cooldown_extends_and_returns_to_a_fresh_window() {
+        let policy = RatePolicy::default();
+        let now = Instant::now();
+        let mut state = RateState::default();
+        assert_eq!(state.decide(&policy, now), RateDecision::Ready);
+        assert!(matches!(state, RateState::Active { .. }));
+
+        state.trip(now, Duration::from_secs(30));
+        assert_eq!(state.cooldown_remaining(now), Some(Duration::from_secs(30)));
+        assert!(matches!(
+            state.decide(&policy, now + Duration::from_secs(10)),
+            RateDecision::Cooldown(remaining) if remaining == Duration::from_secs(20)
+        ));
+
+        state.trip(now, Duration::from_secs(10));
+        assert_eq!(state.cooldown_remaining(now), Some(Duration::from_secs(30)));
+        state.trip(now, Duration::from_secs(45));
+        assert_eq!(state.cooldown_remaining(now), Some(Duration::from_secs(45)));
+
+        let resumed = now + Duration::from_secs(45);
+        assert_eq!(state.cooldown_remaining(resumed), None);
+        assert_eq!(state.decide(&policy, resumed), RateDecision::Ready);
+        assert!(matches!(
+            state,
+            RateState::Active {
+                last_start: Some(start),
+                starts,
+            } if start == resumed && starts.len() == 1
+        ));
     }
 
     #[tokio::test]

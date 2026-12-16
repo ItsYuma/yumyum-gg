@@ -39,11 +39,59 @@ impl IconKey {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IconEntryState {
+    InFlight,
+    Ready(PathBuf),
+    Failed,
+}
+
 #[derive(Default)]
 struct IconIndex {
-    ready: FxHashMap<IconKey, PathBuf>,
-    in_flight: FxHashSet<IconKey>,
-    failed: FxHashSet<IconKey>,
+    entries: FxHashMap<IconKey, IconEntryState>,
+}
+
+impl IconIndex {
+    fn ready_path(&self, key: &IconKey) -> Option<PathBuf> {
+        match self.entries.get(key) {
+            Some(IconEntryState::Ready(path)) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    fn insert_hydrated(&mut self, key: IconKey, path: PathBuf) {
+        self.entries.insert(key, IconEntryState::Ready(path));
+    }
+
+    /// Begins a fetch only from an absent key. Ready, in-flight, and failed entries stay put.
+    fn try_begin_fetch(&mut self, key: IconKey) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.entries.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(IconEntryState::InFlight);
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
+
+    fn finish_fetch(&mut self, key: IconKey, result: Option<PathBuf>) {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return;
+        };
+        if !matches!(entry, IconEntryState::InFlight) {
+            return;
+        }
+        *entry = match result {
+            Some(path) => IconEntryState::Ready(path),
+            None => IconEntryState::Failed,
+        };
+    }
+
+    fn clear_failed(&mut self) {
+        self.entries
+            .retain(|_, state| !matches!(state, IconEntryState::Failed));
+    }
 }
 
 struct IconStoreInner {
@@ -75,7 +123,7 @@ impl IconStore {
                 tracing::warn!(dir = %dir.display(), error = %err, "failed to create icon cache dir");
                 continue;
             }
-            hydrate_subdir(sub, &dir, &mut index.ready);
+            hydrate_subdir(sub, &dir, &mut index);
         }
 
         let client = reqwest::Client::builder()
@@ -104,9 +152,9 @@ impl IconStore {
         match key {
             IconKey::Rank(tier) => {
                 let normalized = IconKey::rank(tier);
-                guard.ready.get(&normalized).cloned()
+                guard.ready_path(&normalized)
             }
-            _ => guard.ready.get(key).cloned(),
+            _ => guard.ready_path(key),
         }
     }
 
@@ -117,7 +165,7 @@ impl IconStore {
             .state
             .write()
             .unwrap_or_else(|err| err.into_inner());
-        guard.failed.clear();
+        guard.clear_failed();
     }
 
     pub fn ensure_batch(
@@ -144,19 +192,15 @@ impl IconStore {
                 if !seen.insert(key.clone()) {
                     continue;
                 }
-                if guard.ready.contains_key(&key)
-                    || guard.in_flight.contains(&key)
-                    || guard.failed.contains(&key)
-                {
-                    continue;
-                }
                 let Some(url) = icon_url(&key, patch) else {
                     continue;
                 };
                 let Some(dest) = icon_dest_path(&self.inner.root, &key) else {
                     continue;
                 };
-                guard.in_flight.insert(key.clone());
+                if !guard.try_begin_fetch(key.clone()) {
+                    continue;
+                }
                 jobs.push((key, url, dest));
             }
         }
@@ -185,12 +229,7 @@ impl IconStore {
                         .state
                         .write()
                         .unwrap_or_else(|err| err.into_inner());
-                    guard.in_flight.remove(&key);
-                    if ok {
-                        guard.ready.insert(key, dest);
-                    } else {
-                        guard.failed.insert(key);
-                    }
+                    guard.finish_fetch(key, ok.then_some(dest));
                 }
                 if ok {
                     completed_since_notify += 1;
@@ -399,7 +438,7 @@ fn icon_dest_path(root: &Path, key: &IconKey) -> Option<PathBuf> {
     }
 }
 
-fn hydrate_subdir(sub: &str, dir: &Path, ready: &mut FxHashMap<IconKey, PathBuf>) {
+fn hydrate_subdir(sub: &str, dir: &Path, index: &mut IconIndex) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -450,7 +489,7 @@ fn hydrate_subdir(sub: &str, dir: &Path, ready: &mut FxHashMap<IconKey, PathBuf>
             _ => None,
         };
         if let Some(key) = key {
-            ready.insert(key, path);
+            index.insert_hydrated(key, path);
         }
     }
 }
@@ -760,5 +799,65 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_index_reaches_ready_from_absent() {
+        let mut index = IconIndex::default();
+        let key = IconKey::Item(3089);
+        let path = PathBuf::from("item/3089.png");
+        assert_eq!(index.ready_path(&key), None);
+        assert!(index.try_begin_fetch(key.clone()));
+        assert!(!index.try_begin_fetch(key.clone()));
+        assert_eq!(index.ready_path(&key), None);
+        index.finish_fetch(key.clone(), Some(path.clone()));
+        assert_eq!(index.ready_path(&key), Some(path));
+        assert!(!index.try_begin_fetch(key));
+    }
+
+    #[test]
+    fn icon_index_retries_after_failed_fetch_is_cleared() {
+        let mut index = IconIndex::default();
+        let key = IconKey::Champion("Ahri".into());
+        let kept = IconKey::Spell(4);
+        let inflight = IconKey::Rune(8005);
+        index.insert_hydrated(kept.clone(), PathBuf::from("spell/4.png"));
+        assert!(!index.try_begin_fetch(kept.clone()));
+        assert!(index.try_begin_fetch(inflight.clone()));
+        assert!(index.try_begin_fetch(key.clone()));
+        index.finish_fetch(key.clone(), None);
+        assert_eq!(index.ready_path(&key), None);
+        assert!(!index.try_begin_fetch(key.clone()));
+
+        index.clear_failed();
+        assert_eq!(
+            index.ready_path(&kept).as_deref(),
+            Some(Path::new("spell/4.png"))
+        );
+        assert!(!index.try_begin_fetch(inflight.clone()));
+        assert!(index.try_begin_fetch(key.clone()));
+        index.finish_fetch(key.clone(), Some(PathBuf::from("champ/Ahri.png")));
+        assert_eq!(
+            index.ready_path(&key).as_deref(),
+            Some(Path::new("champ/Ahri.png"))
+        );
+        index.finish_fetch(inflight, Some(PathBuf::from("rune/8005.png")));
+        assert_eq!(
+            index.ready_path(&IconKey::Rune(8005)).as_deref(),
+            Some(Path::new("rune/8005.png"))
+        );
+    }
+
+    #[test]
+    fn icon_index_does_not_start_a_duplicate_inflight_fetch() {
+        let mut index = IconIndex::default();
+        let key = IconKey::Profile(29);
+        assert!(index.try_begin_fetch(key.clone()));
+        assert!(!index.try_begin_fetch(key.clone()));
+        index.finish_fetch(key.clone(), None);
+        assert!(!index.try_begin_fetch(key.clone()));
+        index.clear_failed();
+        assert!(index.try_begin_fetch(key.clone()));
+        assert!(!index.try_begin_fetch(key));
     }
 }

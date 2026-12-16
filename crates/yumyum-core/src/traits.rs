@@ -24,14 +24,54 @@ pub enum ChampSelectActionKind {
     Ban,
 }
 
+/// Where a champ-select action sits in the client's turn order.
+///
+/// `completed` from the LCU wins over `isInProgress` when both flags are set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChampSelectActionPhase {
+    Upcoming,
+    InProgress,
+    Completed,
+}
+
+impl ChampSelectActionPhase {
+    pub fn from_lcu_flags(in_progress: bool, completed: bool) -> Self {
+        if completed {
+            Self::Completed
+        } else if in_progress {
+            Self::InProgress
+        } else {
+            Self::Upcoming
+        }
+    }
+
+    pub const fn is_in_progress(self) -> bool {
+        matches!(self, Self::InProgress)
+    }
+
+    pub const fn is_completed(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
 /// The local player's current champ-select action, when one is in progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChampSelectAction {
     pub id: i64,
     pub kind: ChampSelectActionKind,
     pub champion_id: u32,
-    pub in_progress: bool,
-    pub completed: bool,
+    pub phase: ChampSelectActionPhase,
+}
+
+impl ChampSelectAction {
+    pub const fn is_in_progress(&self) -> bool {
+        self.phase.is_in_progress()
+    }
+
+    pub const fn is_completed(&self) -> bool {
+        self.phase.is_completed()
+    }
 }
 
 /// LCU `timer` snapshot. `epoch_ms` is `internalNowInEpochMs` from that payload.
@@ -183,4 +223,33 @@ pub trait TftDataProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
     async fn fetch_meta_comps(&self) -> Result<Vec<TftComp>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChampSelectActionPhase;
+
+    #[test]
+    fn completed_lcu_flag_wins_over_in_progress() {
+        assert_eq!(
+            ChampSelectActionPhase::from_lcu_flags(false, false),
+            ChampSelectActionPhase::Upcoming
+        );
+        assert_eq!(
+            ChampSelectActionPhase::from_lcu_flags(true, false),
+            ChampSelectActionPhase::InProgress
+        );
+        assert_eq!(
+            ChampSelectActionPhase::from_lcu_flags(false, true),
+            ChampSelectActionPhase::Completed
+        );
+        assert_eq!(
+            ChampSelectActionPhase::from_lcu_flags(true, true),
+            ChampSelectActionPhase::Completed
+        );
+        assert!(ChampSelectActionPhase::InProgress.is_in_progress());
+        assert!(!ChampSelectActionPhase::Completed.is_in_progress());
+        assert!(ChampSelectActionPhase::Completed.is_completed());
+        assert!(!ChampSelectActionPhase::Upcoming.is_completed());
+    }
 }

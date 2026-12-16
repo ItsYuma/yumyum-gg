@@ -79,6 +79,61 @@ pub struct PostGameTeam {
     pub players: Vec<PostGamePlayer>,
 }
 
+/// Ranked LP for one finished game. Remakes and non-ranked queues are not applicable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostGameLpState {
+    #[default]
+    NotApplicable,
+    Pending,
+    Settled(i32),
+}
+
+impl PostGameLpState {
+    /// Ranked non-remakes settle when a delta is already known, otherwise they stay pending.
+    pub fn for_match(is_ranked: bool, is_remake: bool, known_delta: Option<i32>) -> Self {
+        if is_ranked && !is_remake {
+            match known_delta {
+                Some(delta) => Self::Settled(delta),
+                None => Self::Pending,
+            }
+        } else {
+            Self::NotApplicable
+        }
+    }
+
+    pub const fn delta(self) -> Option<i32> {
+        match self {
+            Self::Settled(delta) => Some(delta),
+            Self::NotApplicable | Self::Pending => None,
+        }
+    }
+
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub fn settle(&mut self, delta: i32) {
+        *self = Self::Settled(delta);
+    }
+
+    /// Keeps a previously settled delta, otherwise the previous pending bit, when this
+    /// refresh has not learned a delta yet. Matches same-game preservation in the app.
+    pub fn preserve_from(self, previous: Self) -> Self {
+        if self.delta().is_some() {
+            return self;
+        }
+        if previous.delta().is_some() {
+            return previous;
+        }
+        if previous.is_pending() {
+            Self::Pending
+        } else {
+            Self::NotApplicable
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostGameSummary {
     pub game_id: u64,
@@ -89,8 +144,7 @@ pub struct PostGameSummary {
     pub local_puuid: Option<String>,
     pub local_summoner_id: Option<u64>,
     pub local_riot_id: Option<String>,
-    pub lp_delta: Option<i32>,
-    pub lp_pending: bool,
+    pub lp: PostGameLpState,
     pub local_rank: Option<RankedEntry>,
     pub teams: [PostGameTeam; 2],
     pub local_team_index: usize,
@@ -496,8 +550,7 @@ pub fn sample_post_game_summary() -> PostGameSummary {
         local_puuid: Some("sample-local".to_string()),
         local_summoner_id: Some(1),
         local_riot_id: Some("Yuma#EUW".to_string()),
-        lp_delta: Some(21),
-        lp_pending: false,
+        lp: PostGameLpState::Settled(21),
         local_rank: Some(RankedEntry {
             queue: QueueType::RankedSolo,
             tier: "EMERALD".to_string(),
@@ -769,8 +822,8 @@ mod tests {
         assert!(summary.queue.is_ranked());
         assert!(summary.win);
         assert!(!summary.is_remake);
-        assert_eq!(summary.lp_delta, Some(21));
-        assert!(!summary.lp_pending);
+        assert_eq!(summary.lp.delta(), Some(21));
+        assert!(!summary.lp.is_pending());
         assert_eq!(summary.outcome_label(), "Victory");
         assert_eq!(summary.teams[0].team_id, 100);
         assert_eq!(summary.teams[1].team_id, 200);
@@ -823,5 +876,48 @@ mod tests {
         assert_eq!(ace[0].carry_score, best_loss);
         assert!(summary.teams[0].objectives.barons >= 1);
         assert!(summary.duration_secs > 0);
+    }
+
+    #[test]
+    fn lp_state_follows_ranked_remake_and_known_delta() {
+        assert_eq!(
+            PostGameLpState::for_match(false, false, None),
+            PostGameLpState::NotApplicable
+        );
+        assert_eq!(
+            PostGameLpState::for_match(true, true, Some(12)),
+            PostGameLpState::NotApplicable
+        );
+        assert_eq!(
+            PostGameLpState::for_match(true, false, None),
+            PostGameLpState::Pending
+        );
+        assert_eq!(
+            PostGameLpState::for_match(true, false, Some(-18)),
+            PostGameLpState::Settled(-18)
+        );
+        assert!(PostGameLpState::Pending.is_pending());
+        assert!(!PostGameLpState::Settled(0).is_pending());
+        assert_eq!(PostGameLpState::Settled(4).delta(), Some(4));
+        assert_eq!(PostGameLpState::Pending.delta(), None);
+    }
+
+    #[test]
+    fn lp_preserve_keeps_a_settled_delta_and_otherwise_the_pending_bit() {
+        let pending = PostGameLpState::Pending;
+        let settled = PostGameLpState::Settled(21);
+        let none = PostGameLpState::NotApplicable;
+        assert_eq!(pending.preserve_from(settled), settled);
+        assert_eq!(none.preserve_from(settled), settled);
+        assert_eq!(settled.preserve_from(pending), settled);
+        assert_eq!(pending.preserve_from(none), none);
+        assert_eq!(none.preserve_from(pending), pending);
+        assert_eq!(
+            PostGameLpState::Settled(9).preserve_from(PostGameLpState::Settled(3)),
+            PostGameLpState::Settled(9)
+        );
+        let mut fresh = PostGameLpState::Pending;
+        fresh.settle(-15);
+        assert_eq!(fresh, PostGameLpState::Settled(-15));
     }
 }

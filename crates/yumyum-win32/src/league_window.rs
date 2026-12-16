@@ -108,33 +108,49 @@ pub fn spawn_league_window_tracker(
 }
 
 fn tracker_loop(cancel: Arc<AtomicBool>, on_change: impl Fn(Option<LeagueWindowRect>)) {
-    let mut previous: Option<Option<LeagueWindowRect>> = None;
+    let mut sample = TrackerSampleState::default();
     while !cancel.load(Ordering::Acquire) {
         let current = find_league_game_window();
-        if is_new_sample(&mut previous, current) {
+        if sample.observe(current) {
             on_change(current);
         }
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        let wait_ms = if current.is_some() {
-            POLL_WHEN_PRESENT_MS
-        } else {
-            POLL_WHEN_ABSENT_MS
-        };
-        thread::park_timeout(Duration::from_millis(wait_ms));
+        thread::park_timeout(sample.poll_interval());
     }
 }
 
-fn is_new_sample(
-    previous: &mut Option<Option<LeagueWindowRect>>,
-    current: Option<LeagueWindowRect>,
-) -> bool {
-    if *previous == Some(current) {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TrackerSampleState {
+    #[default]
+    Unprimed,
+    Absent,
+    Present(LeagueWindowRect),
+}
+
+impl TrackerSampleState {
+    /// Returns whether `current` differs from the last observation.
+    /// The first sample is always a change, including `Unprimed` to `Absent`.
+    fn observe(&mut self, current: Option<LeagueWindowRect>) -> bool {
+        let next = match current {
+            Some(rect) => Self::Present(rect),
+            None => Self::Absent,
+        };
+        if *self == next {
+            false
+        } else {
+            *self = next;
+            true
+        }
     }
-    *previous = Some(current);
-    true
+
+    fn poll_interval(&self) -> Duration {
+        match self {
+            Self::Present(_) => Duration::from_millis(POLL_WHEN_PRESENT_MS),
+            Self::Unprimed | Self::Absent => Duration::from_millis(POLL_WHEN_ABSENT_MS),
+        }
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -220,7 +236,8 @@ mod tests {
     use yumyum_core::LeagueWindowRect;
 
     use super::{
-        find_league_game_window, is_new_sample, spawn_league_window_tracker, usable_league_rect,
+        POLL_WHEN_ABSENT_MS, POLL_WHEN_PRESENT_MS, TrackerSampleState, find_league_game_window,
+        spawn_league_window_tracker, usable_league_rect,
     };
 
     struct ThreadExit(Arc<AtomicBool>);
@@ -270,9 +287,19 @@ mod tests {
 
     #[test]
     fn samples_emit_only_when_the_rect_changes() {
-        let mut previous = None;
-        assert!(is_new_sample(&mut previous, None));
-        assert!(!is_new_sample(&mut previous, None));
+        let mut sample = TrackerSampleState::default();
+        assert_eq!(sample, TrackerSampleState::Unprimed);
+        assert_eq!(
+            sample.poll_interval(),
+            Duration::from_millis(POLL_WHEN_ABSENT_MS)
+        );
+        assert!(sample.observe(None));
+        assert_eq!(sample, TrackerSampleState::Absent);
+        assert!(!sample.observe(None));
+        assert_eq!(
+            sample.poll_interval(),
+            Duration::from_millis(POLL_WHEN_ABSENT_MS)
+        );
 
         let visible = LeagueWindowRect {
             left: 0,
@@ -281,16 +308,35 @@ mod tests {
             height: 1080,
             is_foreground: false,
         };
-        assert!(is_new_sample(&mut previous, Some(visible)));
-        assert!(!is_new_sample(&mut previous, Some(visible)));
+        assert!(sample.observe(Some(visible)));
+        assert_eq!(sample, TrackerSampleState::Present(visible));
+        assert_eq!(
+            sample.poll_interval(),
+            Duration::from_millis(POLL_WHEN_PRESENT_MS)
+        );
+        assert!(!sample.observe(Some(visible)));
 
         let focused = LeagueWindowRect {
             is_foreground: true,
             ..visible
         };
-        assert!(is_new_sample(&mut previous, Some(focused)));
-        assert!(is_new_sample(&mut previous, None));
-        assert!(!is_new_sample(&mut previous, None));
+        assert!(sample.observe(Some(focused)));
+        assert_eq!(sample, TrackerSampleState::Present(focused));
+        assert_eq!(
+            sample.poll_interval(),
+            Duration::from_millis(POLL_WHEN_PRESENT_MS)
+        );
+        assert!(sample.observe(None));
+        assert_eq!(sample, TrackerSampleState::Absent);
+        assert!(!sample.observe(None));
+
+        let mut unprimed = TrackerSampleState::Unprimed;
+        assert!(unprimed.observe(Some(visible)));
+        assert_eq!(unprimed, TrackerSampleState::Present(visible));
+        assert_eq!(
+            unprimed.poll_interval(),
+            Duration::from_millis(POLL_WHEN_PRESENT_MS)
+        );
     }
 
     #[test]

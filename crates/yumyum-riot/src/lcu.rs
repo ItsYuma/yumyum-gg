@@ -27,11 +27,11 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
 };
 use yumyum_core::{
-    AppRuntimeEvent, CarryScoreInput, ChampSelectAction, ChampSelectActionKind, ChampSelectSeat,
-    ChampSelectState, ChampSelectTimer, ChampionBuild, GameId, GameflowPhase, ItemOption,
-    LocalMasteryEntry, LocalSummoner, PostGameObjectives, PostGamePlayer, PostGameSummary,
-    PostGameTeam, QueueType, Region, RiotId, Role, award_badges, compute_carry_score,
-    order_summoner_spells, summoner_spell_unlock_level,
+    AppRuntimeEvent, CarryScoreInput, ChampSelectAction, ChampSelectActionKind,
+    ChampSelectActionPhase, ChampSelectSeat, ChampSelectState, ChampSelectTimer, ChampionBuild,
+    GameId, GameflowPhase, ItemOption, LocalMasteryEntry, LocalSummoner, PostGameLpState,
+    PostGameObjectives, PostGamePlayer, PostGameSummary, PostGameTeam, QueueType, Region, RiotId,
+    Role, award_badges, compute_carry_score, order_summoner_spells, summoner_spell_unlock_level,
 };
 
 const UX_LOG_HEAD: usize = 256 * 1024;
@@ -782,8 +782,7 @@ pub fn parse_eog_stats_block(payload: &Value) -> Option<PostGameSummary> {
         local_puuid,
         local_summoner_id: (hint.summoner_id != 0).then_some(hint.summoner_id),
         local_riot_id,
-        lp_delta: None,
-        lp_pending: queue.is_ranked() && !is_remake,
+        lp: PostGameLpState::for_match(queue.is_ranked(), is_remake, None),
         local_rank: None,
         teams,
         local_team_index,
@@ -1440,10 +1439,10 @@ fn local_action_of(session: &Value, local_cell: Option<i64>) -> Option<ChampSele
             let Some(parsed) = parse_select_action(action) else {
                 continue;
             };
-            if planning && parsed.kind == ChampSelectActionKind::Pick && !parsed.completed {
+            if planning && parsed.kind == ChampSelectActionKind::Pick && !parsed.is_completed() {
                 planning_pick = Some(parsed.clone());
             }
-            if parsed.in_progress && !parsed.completed {
+            if parsed.is_in_progress() {
                 in_progress = Some(parsed);
             }
         }
@@ -1464,18 +1463,19 @@ fn parse_select_action(action: &Value) -> Option<ChampSelectAction> {
     } else {
         return None;
     };
+    let in_progress = action
+        .get("isInProgress")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let completed = action
+        .get("completed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Some(ChampSelectAction {
         id: action.get("id").and_then(value_i64).unwrap_or(0),
         kind,
         champion_id: action.get("championId").and_then(value_u32).unwrap_or(0),
-        in_progress: action
-            .get("isInProgress")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        completed: action
-            .get("completed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        phase: ChampSelectActionPhase::from_lcu_flags(in_progress, completed),
     })
 }
 
@@ -2029,24 +2029,67 @@ fn is_loopback(server_name: &ServerName<'_>) -> bool {
     server_name.to_str().as_ref() == "127.0.0.1"
 }
 
+#[derive(Default)]
 struct WsState {
-    phase: GameflowPhase,
-    queue: QueueType,
-    emitted_flow: Option<(GameflowPhase, QueueType)>,
-    in_champ_select: bool,
-    champ_sig: Option<ChampSig>,
-    lp_pending: Arc<AtomicBool>,
+    flow: FlowTracker,
+    champ_select: ChampSelectTrack,
+    lp_gate: LpPollGate,
 }
 
-impl Default for WsState {
-    fn default() -> Self {
-        Self {
-            phase: GameflowPhase::None,
-            queue: QueueType::Other(0),
-            emitted_flow: None,
-            in_champ_select: false,
-            champ_sig: None,
-            lp_pending: Arc::new(AtomicBool::new(false)),
+/// Last gameflow pair published on the runtime channel.
+///
+/// Unpublished is not `QueueType`'s `Default` (ranked solo). The client starts
+/// with no queue id: `QueueType::Other(0)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FlowTracker {
+    #[default]
+    Unpublished,
+    Published {
+        phase: GameflowPhase,
+        queue: QueueType,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FlowTransition {
+    flow_changed: bool,
+    queue_changed: bool,
+    emit: bool,
+}
+
+impl FlowTracker {
+    fn phase(&self) -> GameflowPhase {
+        match self {
+            Self::Unpublished => GameflowPhase::None,
+            Self::Published { phase, .. } => *phase,
+        }
+    }
+
+    fn queue(&self) -> QueueType {
+        match self {
+            Self::Unpublished => QueueType::Other(0),
+            Self::Published { queue, .. } => *queue,
+        }
+    }
+
+    fn update(&mut self, phase: GameflowPhase, queue: QueueType) -> FlowTransition {
+        let (flow_changed, queue_changed) = match *self {
+            Self::Unpublished => (true, true),
+            Self::Published {
+                phase: published_phase,
+                queue: published_queue,
+            } => (
+                published_phase != phase || published_queue != queue,
+                published_queue != queue,
+            ),
+        };
+        if flow_changed {
+            *self = Self::Published { phase, queue };
+        }
+        FlowTransition {
+            flow_changed,
+            queue_changed,
+            emit: flow_changed,
         }
     }
 }
@@ -2064,7 +2107,7 @@ struct ChampSig {
     enemy_bans: Vec<u32>,
     bench: Vec<u32>,
     seats: Vec<(i64, u32, u32, bool, bool)>,
-    local_action: Option<(i64, u8, u32, bool, bool)>,
+    local_action: Option<(i64, u8, u32, ChampSelectActionPhase)>,
 }
 
 impl ChampSig {
@@ -2096,15 +2139,91 @@ impl ChampSig {
                     ChampSelectActionKind::Pick => 0,
                     ChampSelectActionKind::Ban => 1,
                 };
-                (
-                    action.id,
-                    kind,
-                    action.champion_id,
-                    action.in_progress,
-                    action.completed,
-                )
+                (action.id, kind, action.champion_id, action.phase)
             }),
         }
+    }
+}
+
+/// Champ select is either off, or on with an optional last emitted signature.
+/// A cached `ChampSig` cannot exist while the track is inactive.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum ChampSelectTrack {
+    #[default]
+    Inactive,
+    Active {
+        last_sig: Option<Box<ChampSig>>,
+    },
+}
+
+impl ChampSelectTrack {
+    /// Enters champ select. Returns whether this call left the inactive state.
+    /// An existing signature is kept when the track is already active.
+    fn enter(&mut self) -> bool {
+        match self {
+            Self::Inactive => {
+                *self = Self::Active { last_sig: None };
+                true
+            }
+            Self::Active { .. } => false,
+        }
+    }
+
+    fn leave(&mut self) {
+        *self = Self::Inactive;
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    fn matches_sig(&self, sig: &ChampSig) -> bool {
+        match self {
+            Self::Inactive => false,
+            Self::Active { last_sig } => last_sig.as_deref() == Some(sig),
+        }
+    }
+
+    fn record_emitted(&mut self, sig: ChampSig) {
+        *self = Self::Active {
+            last_sig: Some(Box::new(sig)),
+        };
+    }
+}
+
+/// One in-flight ranked LP poll. The flag clears when the guard drops, including
+/// panic and task cancellation.
+#[derive(Debug)]
+struct LpPollGate {
+    pending: Arc<AtomicBool>,
+}
+
+impl Default for LpPollGate {
+    fn default() -> Self {
+        Self {
+            pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl LpPollGate {
+    fn try_acquire(&self) -> Option<LpPollGuard> {
+        self.pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| LpPollGuard {
+                flag: Arc::clone(&self.pending),
+            })
+    }
+}
+
+struct LpPollGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for LpPollGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
     }
 }
 
@@ -2115,20 +2234,23 @@ impl WsState {
         events: &mpsc::Sender<AppRuntimeEvent>,
         queue_tx: &watch::Sender<QueueType>,
     ) -> Result<()> {
+        let mut phase = self.flow.phase();
+        let mut queue = self.flow.queue();
         let mut known = false;
-        if let Ok(phase) = client.fetch_gameflow_phase().await {
-            self.phase = phase;
+        if let Ok(next) = client.fetch_gameflow_phase().await {
+            phase = next;
             known = true;
         }
-        if let Ok(queue) = client.fetch_gameflow_queue().await {
-            self.queue = queue;
+        if let Ok(next) = client.fetch_gameflow_queue().await {
+            queue = next;
             known = true;
         }
         if known {
-            self.emit_flow(events, queue_tx).await?;
+            let transition = self.flow.update(phase, queue);
+            self.publish_flow(events, queue_tx, transition).await?;
         }
-        if self.phase == GameflowPhase::ChampSelect {
-            self.in_champ_select = true;
+        if self.flow.phase() == GameflowPhase::ChampSelect {
+            self.champ_select.enter();
             self.refresh_champ_select(client, events).await?;
         }
         Ok(())
@@ -2144,17 +2266,21 @@ impl WsState {
         match classify_lcu_message(text) {
             WsInterest::Ignore => Ok(()),
             WsInterest::Phase(phase) => {
-                self.phase = phase;
-                self.after_flow_change(client, events, queue_tx).await
+                let queue = self.flow.queue();
+                self.after_flow_change(client, events, queue_tx, phase, queue)
+                    .await
             }
             WsInterest::Session(data) => {
-                if let Some(phase) = phase_from_session(&data) {
-                    self.phase = phase;
+                let mut phase = self.flow.phase();
+                let mut queue = self.flow.queue();
+                if let Some(next) = phase_from_session(&data) {
+                    phase = next;
                 }
-                if let Some(queue) = queue_from_session(&data) {
-                    self.queue = queue;
+                if let Some(next) = queue_from_session(&data) {
+                    queue = next;
                 }
-                self.after_flow_change(client, events, queue_tx).await
+                self.after_flow_change(client, events, queue_tx, phase, queue)
+                    .await
             }
             WsInterest::ChampSelect(data) => self.ingest_champ_payload(client, events, &data).await,
             WsInterest::EndOfGame(data) => {
@@ -2168,42 +2294,43 @@ impl WsState {
         client: &LcuClient,
         events: &mpsc::Sender<AppRuntimeEvent>,
         queue_tx: &watch::Sender<QueueType>,
+        phase: GameflowPhase,
+        queue: QueueType,
     ) -> Result<()> {
-        let queue_changed = self
-            .emitted_flow
-            .map(|(_, queue)| queue != self.queue)
-            .unwrap_or(true);
-        self.emit_flow(events, queue_tx).await?;
-        if self.phase == GameflowPhase::ChampSelect && (!self.in_champ_select || queue_changed) {
-            self.in_champ_select = true;
+        let transition = self.flow.update(phase, queue);
+        self.publish_flow(events, queue_tx, transition).await?;
+        if self.flow.phase() == GameflowPhase::ChampSelect
+            && (!self.champ_select.is_active() || transition.queue_changed)
+        {
+            self.champ_select.enter();
             self.refresh_champ_select(client, events).await?;
-        } else if self.phase != GameflowPhase::ChampSelect {
-            self.in_champ_select = false;
-            self.champ_sig = None;
+        } else if self.flow.phase() != GameflowPhase::ChampSelect {
+            self.champ_select.leave();
         }
-        if self.phase == GameflowPhase::EndOfGame {
+        if self.flow.phase() == GameflowPhase::EndOfGame {
             self.publish_end_of_game(client, events, None).await?;
         }
         Ok(())
     }
 
-    async fn emit_flow(
-        &mut self,
+    async fn publish_flow(
+        &self,
         events: &mpsc::Sender<AppRuntimeEvent>,
         queue_tx: &watch::Sender<QueueType>,
+        transition: FlowTransition,
     ) -> Result<()> {
-        let next = (self.phase, self.queue);
-        if self.emitted_flow == Some(next) {
+        if !transition.emit || !transition.flow_changed {
             return Ok(());
         }
-        self.emitted_flow = Some(next);
-        let _ = queue_tx.send(self.queue);
+        let phase = self.flow.phase();
+        let queue = self.flow.queue();
+        let _ = queue_tx.send(queue);
         emit(
             events,
             AppRuntimeEvent::GameflowChanged {
-                phase: self.phase,
-                queue: self.queue,
-                game_id: GameId::from_queue_id(self.queue.queue_id()),
+                phase,
+                queue,
+                game_id: GameId::from_queue_id(queue.queue_id()),
             },
         )
         .await
@@ -2217,9 +2344,9 @@ impl WsState {
         match client.fetch_champ_select().await {
             Ok(Some(mut state)) => {
                 if matches!(state.queue, QueueType::Other(0))
-                    && !matches!(self.queue, QueueType::Other(0))
+                    && !matches!(self.flow.queue(), QueueType::Other(0))
                 {
-                    state.queue = self.queue;
+                    state.queue = self.flow.queue();
                 }
                 self.emit_champ(events, state).await
             }
@@ -2237,14 +2364,17 @@ impl WsState {
         events: &mpsc::Sender<AppRuntimeEvent>,
         payload: &Value,
     ) -> Result<()> {
-        let Some(partial) = assemble_champ_select(payload, self.queue, &[]) else {
+        let Some(partial) = assemble_champ_select(payload, self.flow.queue(), &[]) else {
             return Ok(());
         };
         let signature = ChampSig::from_state(&partial);
-        if self.champ_sig.as_ref() == Some(&signature) {
+        if self.champ_select.matches_sig(&signature) {
             return Ok(());
         }
-        let state = match client.champ_state_from_session(payload, self.queue).await {
+        let state = match client
+            .champ_state_from_session(payload, self.flow.queue())
+            .await
+        {
             Ok(Some(state)) => state,
             Ok(None) => partial,
             Err(err) => {
@@ -2261,11 +2391,10 @@ impl WsState {
         state: ChampSelectState,
     ) -> Result<()> {
         let signature = ChampSig::from_state(&state);
-        if self.champ_sig.as_ref() == Some(&signature) {
+        if self.champ_select.matches_sig(&signature) {
             return Ok(());
         }
-        self.champ_sig = Some(signature);
-        self.in_champ_select = true;
+        self.champ_select.record_emitted(signature);
         emit(events, AppRuntimeEvent::ChampSelectUpdated(state)).await
     }
 
@@ -2290,16 +2419,11 @@ impl WsState {
     }
 
     fn spawn_lp_fetch(&self, client: &LcuClient, events: &mpsc::Sender<AppRuntimeEvent>) {
-        if self
-            .lp_pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(guard) = self.lp_gate.try_acquire() else {
             return;
-        }
+        };
         let client = client.clone();
         let events = events.clone();
-        let flag = Arc::clone(&self.lp_pending);
         tokio::spawn(async move {
             for attempt in 0..5 {
                 if attempt > 0 {
@@ -2316,7 +2440,7 @@ impl WsState {
                     Err(err) => tracing::debug!("lp notification unavailable: {err:#}"),
                 }
             }
-            flag.store(false, Ordering::Release);
+            drop(guard);
         });
     }
 }
@@ -2799,8 +2923,8 @@ mod tests {
         let action = state.local_action.clone().unwrap();
         assert_eq!(action.id, 20);
         assert_eq!(action.kind, ChampSelectActionKind::Pick);
-        assert!(action.in_progress);
-        assert!(!action.completed);
+        assert!(action.is_in_progress());
+        assert!(!action.is_completed());
         assert_eq!(state.timer.as_ref().unwrap().phase, "BAN_PICK");
         assert_eq!(state.timer.as_ref().unwrap().adjusted_time_left_ms, 18000);
         assert_eq!(state.enemies[0].pick_intent, 51);
@@ -3139,8 +3263,8 @@ mod tests {
         assert_eq!(summary.queue, QueueType::RankedSolo);
         assert!(summary.win);
         assert!(!summary.is_remake);
-        assert!(summary.lp_pending);
-        assert_eq!(summary.lp_delta, None);
+        assert!(summary.lp.is_pending());
+        assert_eq!(summary.lp.delta(), None);
         assert_eq!(summary.duration_secs, 1834);
         assert_eq!(summary.teams[0].team_id, 100);
         assert_eq!(summary.teams[1].team_id, 200);
@@ -3246,7 +3370,7 @@ mod tests {
         assert!(summary.is_remake);
         assert_eq!(summary.queue, QueueType::Aram);
         assert!(!summary.queue.is_ranked());
-        assert!(!summary.lp_pending);
+        assert!(!summary.lp.is_pending());
         assert_eq!(summary.outcome_label(), "Remake");
         assert_eq!(summary.duration_secs, 186);
         assert!(summary.teams.iter().all(|team| !team.win));
@@ -3281,6 +3405,117 @@ mod tests {
             verifier
                 .verify_server_cert(&cert, &[], &dns, &[], now)
                 .is_err()
+        );
+    }
+
+    fn sample_champ_sig(local: u32, queue: QueueType) -> ChampSig {
+        ChampSig {
+            local_champion_id: Some(local),
+            local_role: Role::Mid,
+            opponent_champion_id: None,
+            ally_champions: vec![local],
+            enemy_champions: Vec::new(),
+            queue,
+            local_cell: Some(0),
+            ally_bans: Vec::new(),
+            enemy_bans: Vec::new(),
+            bench: Vec::new(),
+            seats: Vec::new(),
+            local_action: None,
+        }
+    }
+
+    #[test]
+    fn flow_tracker_publishes_phase_and_queue_without_treating_defaults_as_ranked() {
+        let mut flow = FlowTracker::default();
+        assert_eq!(flow, FlowTracker::Unpublished);
+        assert_eq!(flow.phase(), GameflowPhase::None);
+        assert_eq!(flow.queue(), QueueType::Other(0));
+        assert_ne!(flow.queue(), QueueType::RankedSolo);
+
+        let first = flow.update(GameflowPhase::None, QueueType::Other(0));
+        assert!(first.flow_changed);
+        assert!(first.queue_changed);
+        assert!(first.emit);
+        assert_eq!(
+            flow,
+            FlowTracker::Published {
+                phase: GameflowPhase::None,
+                queue: QueueType::Other(0),
+            }
+        );
+
+        let same = flow.update(GameflowPhase::None, QueueType::Other(0));
+        assert!(!same.flow_changed);
+        assert!(!same.queue_changed);
+        assert!(!same.emit);
+
+        let phase_only = flow.update(GameflowPhase::ChampSelect, QueueType::Other(0));
+        assert!(phase_only.flow_changed);
+        assert!(phase_only.emit);
+        assert!(!phase_only.queue_changed);
+        assert_eq!(flow.phase(), GameflowPhase::ChampSelect);
+
+        let queue_only = flow.update(GameflowPhase::ChampSelect, QueueType::RankedSolo);
+        assert!(queue_only.flow_changed);
+        assert!(queue_only.queue_changed);
+        assert!(queue_only.emit);
+        assert_eq!(flow.queue(), QueueType::RankedSolo);
+
+        let repeat = flow.update(GameflowPhase::ChampSelect, QueueType::RankedSolo);
+        assert!(!repeat.emit);
+        assert_eq!(flow.phase(), GameflowPhase::ChampSelect);
+    }
+
+    #[test]
+    fn champ_select_track_drops_its_signature_when_it_leaves() {
+        let mut track = ChampSelectTrack::default();
+        let ranked = sample_champ_sig(103, QueueType::RankedSolo);
+        let aram = sample_champ_sig(103, QueueType::Aram);
+        assert!(!track.is_active());
+        assert!(!track.matches_sig(&ranked));
+
+        assert!(track.enter());
+        assert!(track.is_active());
+        assert!(!track.enter());
+        assert!(!track.matches_sig(&ranked));
+        assert_eq!(track, ChampSelectTrack::Active { last_sig: None });
+
+        track.record_emitted(ranked.clone());
+        assert!(track.matches_sig(&ranked));
+        assert!(!track.matches_sig(&aram));
+        assert!(!track.enter());
+        assert!(track.matches_sig(&ranked));
+
+        track.leave();
+        assert_eq!(track, ChampSelectTrack::Inactive);
+        assert!(!track.is_active());
+        assert!(!track.matches_sig(&ranked));
+
+        track.record_emitted(aram.clone());
+        assert!(track.is_active());
+        assert!(track.matches_sig(&aram));
+        track.leave();
+        assert!(matches!(track, ChampSelectTrack::Inactive));
+    }
+
+    #[test]
+    fn lp_poll_gate_resets_when_the_guard_drops_or_unwinds() {
+        let gate = LpPollGate::default();
+        let first = gate.try_acquire().expect("first acquire");
+        assert!(gate.try_acquire().is_none());
+        drop(first);
+        let second = gate.try_acquire().expect("reacquire after drop");
+        drop(second);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gate.try_acquire().expect("acquire before unwind");
+            panic!("lp poll cancelled");
+        }));
+        assert!(result.is_err());
+        assert!(
+            gate.try_acquire().is_some(),
+            "pending flag stays set after unwind"
         );
     }
 }

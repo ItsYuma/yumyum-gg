@@ -302,11 +302,17 @@ impl<T> BoundedTtlCache<T> {
     }
 }
 
-type FlightMap<T> = Mutex<FxHashMap<String, watch::Sender<Option<std::result::Result<T, String>>>>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlightState<T> {
+    Pending,
+    Finished(std::result::Result<T, String>),
+}
+
+type FlightMap<T> = Mutex<FxHashMap<String, watch::Sender<FlightState<T>>>>;
 
 enum FlightRole<T> {
-    Leader(watch::Sender<Option<std::result::Result<T, String>>>),
-    Follower(watch::Receiver<Option<std::result::Result<T, String>>>),
+    Leader(watch::Sender<FlightState<T>>),
+    Follower(watch::Receiver<FlightState<T>>),
 }
 
 struct FlightGuard<T> {
@@ -323,23 +329,21 @@ impl<T> Drop for FlightGuard<T> {
     }
 }
 
-fn join_flight<T>(flights: &FlightMap<T>, key: &str) -> FlightRole<T> {
+fn join_flight<T: Clone>(flights: &FlightMap<T>, key: &str) -> FlightRole<T> {
     let mut map = flights.lock().unwrap_or_else(|err| err.into_inner());
     if let Some(sender) = map.get(key) {
         FlightRole::Follower(sender.subscribe())
     } else {
-        let (sender, _receiver) = watch::channel(None);
+        let (sender, _receiver) = watch::channel(FlightState::Pending);
         map.insert(key.to_string(), sender.clone());
         FlightRole::Leader(sender)
     }
 }
 
-async fn wait_flight<T: Clone>(
-    mut rx: watch::Receiver<Option<std::result::Result<T, String>>>,
-) -> Result<T> {
+async fn wait_flight<T: Clone>(mut rx: watch::Receiver<FlightState<T>>) -> Result<T> {
     loop {
-        let current = rx.borrow().as_ref().cloned();
-        if let Some(result) = current {
+        let current = rx.borrow().clone();
+        if let FlightState::Finished(result) = current {
             return result.map_err(anyhow::Error::msg);
         }
         rx.changed()
@@ -382,14 +386,42 @@ pub struct HybridProvider {
     draft_disk_ttl: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileCachePolicy {
+    Standard { generation: u64 },
+    BypassRefresh { generation: u64 },
+}
+
+impl ProfileCachePolicy {
+    fn flight_key(&self, memory_key: &str) -> String {
+        match self {
+            Self::Standard { .. } => memory_key.to_string(),
+            Self::BypassRefresh { generation } => format!("{memory_key}|refresh|{generation}"),
+        }
+    }
+
+    fn allows_fresh_cache(&self) -> bool {
+        matches!(self, Self::Standard { .. })
+    }
+
+    fn clears_bypass_on_finish(&self) -> bool {
+        matches!(self, Self::BypassRefresh { .. })
+    }
+
+    fn generation(&self) -> u64 {
+        match *self {
+            Self::Standard { generation } | Self::BypassRefresh { generation } => generation,
+        }
+    }
+}
+
 struct ProfileLoad<'a> {
     route: ProfileRoute,
     riot: Option<RiotApiProvider>,
     riot_id: &'a RiotId,
     game: GameId,
     memory_key: &'a str,
-    generation: u64,
-    bypass: bool,
+    policy: ProfileCachePolicy,
 }
 
 struct BuildLoad<'a> {
@@ -523,7 +555,7 @@ impl HybridProvider {
                 let result = self
                     .load_draft_meta_yumyum(queue, rank_bucket, region, route, &key)
                     .await;
-                let _ = tx.send(Some(share_result(&result)));
+                let _ = tx.send(FlightState::Finished(share_result(&result)));
                 drop(guard);
                 result
             }
@@ -581,7 +613,7 @@ impl HybridProvider {
                 let result = self
                     .load_draft_meta(&key, rank_bucket, region, global_disk)
                     .await;
-                let _ = tx.send(Some(share_result(&result)));
+                let _ = tx.send(FlightState::Finished(share_result(&result)));
                 drop(guard);
                 result
             }
@@ -619,7 +651,7 @@ impl HybridProvider {
                 let result = self
                     .load_matchup(champion_id, role, queue, rank_bucket, &key)
                     .await;
-                let _ = tx.send(Some(share_result(&result)));
+                let _ = tx.send(FlightState::Finished(share_result(&result)));
                 drop(guard);
                 result
             }
@@ -1102,18 +1134,19 @@ impl HybridProvider {
             riot_id,
             game,
             memory_key,
-            generation,
-            bypass,
+            policy,
         } = request;
-        let result = if !bypass && let Some(hit) = self.fresh_profile(memory_key, game, riot_id) {
+        let result = if policy.allows_fresh_cache()
+            && let Some(hit) = self.fresh_profile(memory_key, game, riot_id)
+        {
             Ok(hit)
         } else {
             match self
-                .fetch_profile_upstream(route, riot, riot_id, game, bypass)
+                .fetch_profile_upstream(route, riot, riot_id, game, policy)
                 .await
             {
                 Ok(profile) => {
-                    self.store_profile_if_current(memory_key, &profile, generation);
+                    self.store_profile_if_current(memory_key, &profile, policy.generation());
                     Ok(profile)
                 }
                 Err(err) => {
@@ -1126,7 +1159,7 @@ impl HybridProvider {
                 }
             }
         };
-        if bypass {
+        if policy.clears_bypass_on_finish() {
             self.clear_profile_bypass(game, riot_id);
         }
         result
@@ -1138,8 +1171,9 @@ impl HybridProvider {
         riot: Option<RiotApiProvider>,
         riot_id: &RiotId,
         game: GameId,
-        bypass: bool,
+        policy: ProfileCachePolicy,
     ) -> Result<PlayerProfile> {
+        let refresh = policy.clears_bypass_on_finish();
         match route {
             ProfileRoute::Opgg => self.opgg.fetch_profile(riot_id, game).await,
             ProfileRoute::Riot => {
@@ -1150,9 +1184,9 @@ impl HybridProvider {
             ProfileRoute::RiotThenOpgg => {
                 self.fetch_riot_then_opgg_profile(riot, riot_id, game).await
             }
-            ProfileRoute::Yumyum => self.yumyum_profile(riot_id, game, bypass).await,
+            ProfileRoute::Yumyum => self.yumyum_profile(riot_id, game, refresh).await,
             ProfileRoute::YumyumThenRiotThenOpgg => {
-                match self.yumyum_profile(riot_id, game, bypass).await {
+                match self.yumyum_profile(riot_id, game, refresh).await {
                     Ok(profile) => Ok(profile),
                     Err(err) => {
                         tracing::warn!(error = %err, "yumyum profile failed; falling back");
@@ -1161,7 +1195,7 @@ impl HybridProvider {
                 }
             }
             ProfileRoute::YumyumThenOpgg => {
-                match self.yumyum_profile(riot_id, game, bypass).await {
+                match self.yumyum_profile(riot_id, game, refresh).await {
                     Ok(profile) => Ok(profile),
                     Err(err) => {
                         tracing::warn!(error = %err, "yumyum profile failed; falling back to OP.GG");
@@ -1363,16 +1397,17 @@ impl ProfileProvider for HybridProvider {
             anyhow::bail!(message);
         }
         let memory_key = profile_cache_key(route, game, riot_id);
-        let bypass = self.profile_bypass_active(game, riot_id);
-        if !bypass && let Some(hit) = self.fresh_profile(&memory_key, game, riot_id) {
+        let bypass_refresh = self.profile_bypass_active(game, riot_id);
+        if !bypass_refresh && let Some(hit) = self.fresh_profile(&memory_key, game, riot_id) {
             return Ok(hit);
         }
         let generation = self.profile_generation.load(Ordering::Acquire);
-        let flight_key = if bypass {
-            format!("{memory_key}|refresh|{generation}")
+        let policy = if bypass_refresh {
+            ProfileCachePolicy::BypassRefresh { generation }
         } else {
-            memory_key.clone()
+            ProfileCachePolicy::Standard { generation }
         };
+        let flight_key = policy.flight_key(&memory_key);
         match join_flight(self.profile_flights.as_ref(), &flight_key) {
             FlightRole::Follower(rx) => wait_flight(rx).await,
             FlightRole::Leader(tx) => {
@@ -1387,11 +1422,10 @@ impl ProfileProvider for HybridProvider {
                         riot_id,
                         game,
                         memory_key: &memory_key,
-                        generation,
-                        bypass,
+                        policy,
                     })
                     .await;
-                let _ = tx.send(Some(share_result(&result)));
+                let _ = tx.send(FlightState::Finished(share_result(&result)));
                 drop(guard);
                 result
             }
@@ -1580,7 +1614,7 @@ impl BuildProvider for HybridProvider {
                         patch: &patch,
                     })
                     .await;
-                let _ = tx.send(Some(share_result(&result)));
+                let _ = tx.send(FlightState::Finished(share_result(&result)));
                 drop(guard);
                 result
             }
@@ -2300,6 +2334,69 @@ LolGetChampionAnalysis("AHRI","MID",Data("AP",[Counter(64,"Lee Sin",0.56,0.44,80
             fifth_options: Vec::new(),
             sixth_options: Vec::new(),
         }
+    }
+
+    #[test]
+    fn profile_cache_policy_separates_standard_reads_from_bypass_refresh() {
+        let standard = ProfileCachePolicy::Standard { generation: 3 };
+        assert_eq!(standard.flight_key("mem"), "mem");
+        assert!(standard.allows_fresh_cache());
+        assert!(!standard.clears_bypass_on_finish());
+        assert_eq!(standard.generation(), 3);
+
+        let refresh = ProfileCachePolicy::BypassRefresh { generation: 4 };
+        assert_eq!(refresh.flight_key("mem"), "mem|refresh|4");
+        assert!(!refresh.allows_fresh_cache());
+        assert!(refresh.clears_bypass_on_finish());
+        assert_eq!(refresh.generation(), 4);
+    }
+
+    #[test]
+    fn singleflight_follower_sees_pending_then_finished() {
+        let flights: FlightMap<u32> = Mutex::new(FxHashMap::default());
+        let FlightRole::Leader(tx) = join_flight(&flights, "profile") else {
+            panic!("first caller leads");
+        };
+        assert_eq!(*tx.borrow(), FlightState::Pending);
+        let FlightRole::Follower(rx) = join_flight(&flights, "profile") else {
+            panic!("second caller follows");
+        };
+        assert_eq!(*rx.borrow(), FlightState::Pending);
+        tx.send(FlightState::Finished(Ok(9))).unwrap();
+        assert_eq!(rx.borrow().clone(), FlightState::Finished(Ok(9)));
+        tx.send(FlightState::Finished(Err("down".into()))).unwrap();
+        assert_eq!(
+            rx.borrow().clone(),
+            FlightState::Finished(Err("down".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn singleflight_wait_returns_the_finished_result() {
+        let flights: FlightMap<String> = Mutex::new(FxHashMap::default());
+        let FlightRole::Leader(tx) = join_flight(&flights, "build") else {
+            panic!("first caller leads");
+        };
+        let FlightRole::Follower(rx) = join_flight(&flights, "build") else {
+            panic!("second caller follows");
+        };
+        let waiting = tokio::spawn(async move { wait_flight(rx).await });
+        tokio::task::yield_now().await;
+        tx.send(FlightState::Finished(Ok("shared".to_string())))
+            .unwrap();
+        assert_eq!(waiting.await.unwrap().unwrap(), "shared");
+
+        let FlightRole::Leader(err_tx) = join_flight(&flights, "other") else {
+            panic!("new key leads");
+        };
+        let FlightRole::Follower(err_rx) = join_flight(&flights, "other") else {
+            panic!("new key follows");
+        };
+        err_tx
+            .send(FlightState::Finished(Err("upstream".into())))
+            .unwrap();
+        let err = wait_flight(err_rx).await.unwrap_err();
+        assert!(err.to_string().contains("upstream"));
     }
 
     fn seeded_profile(riot_id: RiotId, level: u32) -> PlayerProfile {

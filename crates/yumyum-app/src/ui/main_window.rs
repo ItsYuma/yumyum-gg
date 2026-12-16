@@ -176,6 +176,65 @@ fn chord_from_keystroke(stroke: &gpui::Keystroke) -> Option<yumyum_core::HotkeyC
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OmniSearchState {
+    #[default]
+    Closed,
+    Open {
+        selected: usize,
+    },
+}
+
+impl OmniSearchState {
+    fn on_query_changed(&mut self, query: &str) {
+        if query.trim().is_empty() {
+            *self = Self::Closed;
+        } else {
+            *self = Self::Open { selected: 0 };
+        }
+    }
+
+    fn close(&mut self) -> bool {
+        if matches!(self, Self::Closed) {
+            return false;
+        }
+        *self = Self::Closed;
+        true
+    }
+
+    fn on_nav(&mut self, nav: TextInputNavKey, item_count: usize) -> bool {
+        let before = *self;
+        match nav {
+            TextInputNavKey::Escape => {
+                self.close();
+            }
+            TextInputNavKey::Down if item_count > 0 => match self {
+                Self::Closed => *self = Self::Open { selected: 0 },
+                Self::Open { selected } => *selected = selected.wrapping_add(1) % item_count,
+            },
+            TextInputNavKey::Up if item_count > 0 => match self {
+                Self::Closed => {
+                    *self = Self::Open {
+                        selected: item_count - 1,
+                    };
+                }
+                Self::Open { selected } => {
+                    *selected = selected.wrapping_add(item_count - 1) % item_count;
+                }
+            },
+            TextInputNavKey::Down | TextInputNavKey::Up => {}
+        }
+        *self != before
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        match self {
+            Self::Closed => None,
+            Self::Open { selected } => Some(*selected),
+        }
+    }
+}
+
 pub struct MainWindowView {
     pub state: Entity<AppState>,
     pub search_input: Entity<TextInput>,
@@ -193,8 +252,6 @@ pub struct MainWindowView {
     pub profile_cache: Option<ProfileComputedCache>,
     pub profile_lp_timeframe: Option<crate::ui::charts::LpTimeframe>,
     pub profile_lp_hover_idx: Option<usize>,
-    pub omni_open: bool,
-    pub omni_selected: usize,
     pub live_drag_lane: Option<Role>,
     pub live_drag_hover: Option<Role>,
     pub live_drag_active: bool,
@@ -206,6 +263,7 @@ pub struct MainWindowView {
     pub live_hotkey_capture: bool,
     live_keys_armed: bool,
     pub focus: FocusHandle,
+    omni: OmniSearchState,
     active_image_cache_tab: AppTab,
     image_cache: Entity<gpui::RetainAllImageCache>,
     #[allow(dead_code)]
@@ -243,11 +301,9 @@ impl MainWindowView {
                 search_state
                     .update(cx, |state, _| state.set_search_text(text))
                     .ok();
-                let open = !text.trim().is_empty();
                 view_for_change
                     .update(cx, |view, cx| {
-                        view.omni_open = open;
-                        view.omni_selected = 0;
+                        view.omni.on_query_changed(text);
                         cx.notify();
                     })
                     .ok();
@@ -373,8 +429,6 @@ impl MainWindowView {
             profile_cache: None,
             profile_lp_timeframe: None,
             profile_lp_hover_idx: None,
-            omni_open: false,
-            omni_selected: 0,
             live_drag_lane: None,
             live_drag_hover: None,
             live_drag_active: false,
@@ -386,6 +440,7 @@ impl MainWindowView {
             live_hotkey_capture: false,
             live_keys_armed: false,
             focus: cx.focus_handle(),
+            omni: OmniSearchState::Closed,
             active_image_cache_tab: initial_tab,
             image_cache,
             input_sync: None,
@@ -434,7 +489,7 @@ impl MainWindowView {
             let lane = self
                 .live_focused_lane
                 .or(self.live_menu_lane)
-                .or_else(|| self.state.read(cx).live.open_lane);
+                .or_else(|| self.state.read(cx).live_board.open_lane);
             if let Some(lane) = lane {
                 let delta = if key == "up" { -1 } else { 1 };
                 self.state
@@ -519,50 +574,25 @@ impl MainWindowView {
     }
 
     fn handle_omni_nav(&mut self, nav: TextInputNavKey, cx: &mut Context<Self>) {
-        match nav {
-            TextInputNavKey::Escape => {
-                if self.omni_open {
-                    self.omni_open = false;
-                    cx.notify();
-                }
-            }
-            TextInputNavKey::Down => {
-                let len = self.current_omni_items(cx).len();
-                if len > 0 {
-                    if !self.omni_open {
-                        self.omni_open = true;
-                        self.omni_selected = 0;
-                    } else {
-                        self.omni_selected = (self.omni_selected + 1) % len;
-                    }
-                    cx.notify();
-                }
-            }
-            TextInputNavKey::Up => {
-                let len = self.current_omni_items(cx).len();
-                if len > 0 {
-                    if !self.omni_open {
-                        self.omni_open = true;
-                        self.omni_selected = len - 1;
-                    } else {
-                        self.omni_selected = (self.omni_selected + len - 1) % len;
-                    }
-                    cx.notify();
-                }
-            }
+        let item_count = match nav {
+            TextInputNavKey::Escape => 0,
+            TextInputNavKey::Down | TextInputNavKey::Up => self.current_omni_items(cx).len(),
+        };
+        if self.omni.on_nav(nav, item_count) {
+            cx.notify();
         }
     }
 
     fn handle_omni_submit(&mut self, raw_text: &str, cx: &mut Context<Self>) {
         let items = self.current_omni_items(cx);
-        if self.omni_open
-            && let Some(item) = items.get(self.omni_selected).or_else(|| items.first())
+        if let Some(index) = self.omni.selected_index()
+            && let Some(item) = items.get(index).or_else(|| items.first())
         {
             self.activate_omni_item(item.clone(), cx);
             return;
         }
         let query = raw_text.trim().to_string();
-        self.omni_open = false;
+        self.omni.close();
         if !query.is_empty() {
             self.state.update(cx, |state, cx| {
                 state.set_search_text(&query);
@@ -574,8 +604,7 @@ impl MainWindowView {
     }
 
     fn activate_omni_item(&mut self, item: OmniItem, cx: &mut Context<Self>) {
-        self.omni_open = false;
-        self.omni_selected = 0;
+        self.omni.close();
         match item {
             OmniItem::Champion {
                 champion_id, role, ..
@@ -604,7 +633,7 @@ impl MainWindowView {
 
 fn champion_index_with_roles(state: &AppState) -> Vec<(u32, String, Role)> {
     let mut best_role: FxHashMap<u32, (Role, u32)> = FxHashMap::default();
-    if let Some(table) = state.tier_list_meta.as_ref().or(state.draft_meta.as_ref()) {
+    if let Some(table) = state.tier_list.data().or(state.draft_meta.data()) {
         for row in &table.lanes {
             if !Role::LANES.contains(&row.role) {
                 continue;
@@ -640,22 +669,22 @@ impl Render for MainWindowView {
                 game: state.active_game,
                 tab: state.active_tab,
                 region: state.search_region.short_label().to_string(),
-                connected: state.lcu_connected,
+                connected: state.lcu.is_connected(),
                 phase: state.gameflow_phase,
                 patch: if state.ddragon_patch.is_empty() {
                     "syncing".into()
                 } else {
                     state.ddragon_patch.clone()
                 },
-                preview: state.preview_overlay_mode,
+                preview: state.live.preview_overlay(),
                 lp_delta: state.last_lp_delta,
-                loading: state.profile_loading,
-                update_ready: update::phase_update_ready(&state.update_phase),
+                loading: state.profile.is_loading(),
+                update_ready: update::phase_update_ready(state.update.phase()),
                 in_champ_select: state.gameflow_phase == GameflowPhase::ChampSelect,
                 in_live_game: state.gameflow_phase.is_in_game()
-                    || (state.live.roster.is_some()
+                    || (state.live_board.roster.is_some()
                         && matches!(
-                            state.live.screen,
+                            state.live_board.screen,
                             yumyum_core::LiveScreen::Loading
                                 | yumyum_core::LiveScreen::Loaded
                                 | yumyum_core::LiveScreen::Partial
@@ -676,42 +705,38 @@ impl Render for MainWindowView {
             }
         }
 
-        let omni_snapshot = if self.omni_open {
+        let omni_snapshot = self.omni.selected_index().and_then(|selected| {
             let state = self.state.read(cx);
             let query = state.search_text.trim().to_string();
             if query.is_empty() {
-                None
-            } else {
-                let champions = champion_index_with_roles(state);
-                let items = build_omni_items(
-                    &query,
-                    state.search_region.short_label(),
-                    &champions,
-                    &state.recent_searches,
-                );
-                if items.is_empty() {
-                    None
-                } else {
-                    let catalog = state
-                        .champ_catalog
-                        .read()
-                        .unwrap_or_else(|err| err.into_inner());
-                    let icons: Vec<Option<PathBuf>> = items
-                        .iter()
-                        .map(|item| match item {
-                            OmniItem::Champion {
-                                champion_id, name, ..
-                            } => resolve_champion_key(&catalog, *champion_id, name)
-                                .and_then(|key| state.icons.path(&IconKey::Champion(key))),
-                            _ => None,
-                        })
-                        .collect();
-                    Some((items, icons, self.omni_selected))
-                }
+                return None;
             }
-        } else {
-            None
-        };
+            let champions = champion_index_with_roles(state);
+            let items = build_omni_items(
+                &query,
+                state.search_region.short_label(),
+                &champions,
+                &state.recent_searches,
+            );
+            if items.is_empty() {
+                return None;
+            }
+            let catalog = state
+                .champ_catalog
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            let icons: Vec<Option<PathBuf>> = items
+                .iter()
+                .map(|item| match item {
+                    OmniItem::Champion {
+                        champion_id, name, ..
+                    } => resolve_champion_key(&catalog, *champion_id, name)
+                        .and_then(|key| state.icons.path(&IconKey::Champion(key))),
+                    _ => None,
+                })
+                .collect();
+            Some((items, icons, selected))
+        });
 
         if snapshot.tab == AppTab::LiveGame && !self.live_keys_armed {
             self.live_keys_armed = true;
@@ -1634,7 +1659,7 @@ fn omni_search_overlay(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
-                this.omni_open = false;
+                this.omni.close();
                 cx.notify();
             }),
         )
@@ -1750,5 +1775,57 @@ mod tests {
             mf.first(),
             Some(OmniItem::Champion { name, .. }) if name == "Miss Fortune"
         ));
+    }
+
+    #[test]
+    fn omni_state_opens_on_query_and_closes_when_cleared() {
+        let mut omni = OmniSearchState::Closed;
+        omni.on_query_changed("  ahri  ");
+        assert_eq!(omni, OmniSearchState::Open { selected: 0 });
+        assert_eq!(omni.selected_index(), Some(0));
+        assert!(omni.on_nav(TextInputNavKey::Down, 4));
+        assert_eq!(omni.selected_index(), Some(1));
+        omni.on_query_changed("yasuo");
+        assert_eq!(omni, OmniSearchState::Open { selected: 0 });
+        omni.on_query_changed("   ");
+        assert_eq!(omni, OmniSearchState::Closed);
+        assert_eq!(omni.selected_index(), None);
+        omni.on_query_changed("");
+        assert_eq!(omni, OmniSearchState::Closed);
+    }
+
+    #[test]
+    fn omni_state_nav_wraps_opens_from_closed_and_ignores_an_empty_list() {
+        let mut omni = OmniSearchState::Closed;
+        assert!(!omni.on_nav(TextInputNavKey::Down, 0));
+        assert!(!omni.on_nav(TextInputNavKey::Up, 0));
+        assert!(!omni.on_nav(TextInputNavKey::Escape, 3));
+        assert!(!omni.close());
+        assert_eq!(omni, OmniSearchState::Closed);
+
+        assert!(omni.on_nav(TextInputNavKey::Down, 3));
+        assert_eq!(omni, OmniSearchState::Open { selected: 0 });
+        assert!(omni.on_nav(TextInputNavKey::Up, 3));
+        assert_eq!(omni, OmniSearchState::Open { selected: 2 });
+        assert!(omni.on_nav(TextInputNavKey::Down, 3));
+        assert_eq!(omni, OmniSearchState::Open { selected: 0 });
+
+        let mut from_end = OmniSearchState::Closed;
+        assert!(from_end.on_nav(TextInputNavKey::Up, 3));
+        assert_eq!(from_end, OmniSearchState::Open { selected: 2 });
+
+        let mut single = OmniSearchState::Open { selected: 0 };
+        assert!(!single.on_nav(TextInputNavKey::Down, 1));
+        assert!(!single.on_nav(TextInputNavKey::Up, 1));
+        assert_eq!(single, OmniSearchState::Open { selected: 0 });
+
+        let mut open = OmniSearchState::Open { selected: 1 };
+        assert!(!open.on_nav(TextInputNavKey::Down, 0));
+        assert!(!open.on_nav(TextInputNavKey::Up, 0));
+        assert_eq!(open, OmniSearchState::Open { selected: 1 });
+        assert!(open.on_nav(TextInputNavKey::Escape, 0));
+        assert_eq!(open, OmniSearchState::Closed);
+        assert!(!open.on_nav(TextInputNavKey::Escape, 4));
+        assert!(!open.close());
     }
 }

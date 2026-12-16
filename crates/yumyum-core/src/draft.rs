@@ -330,7 +330,7 @@ pub fn draft_stage(state: &ChampSelectState) -> DraftStage {
         .iter()
         .any(|seat| seat.is_local && seat.locked && seat.champion_id != 0)
         || state.local_action.as_ref().is_some_and(|action| {
-            action.completed
+            action.is_completed()
                 && action.kind == ChampSelectActionKind::Pick
                 && state.local_champion_id.is_some()
         });
@@ -346,7 +346,7 @@ pub fn draft_stage(state: &ChampSelectState) -> DraftStage {
         return DraftStage::Planning;
     }
     if let Some(action) = &state.local_action
-        && !action.completed
+        && !action.is_completed()
     {
         return match action.kind {
             ChampSelectActionKind::Ban => DraftStage::Ban,
@@ -2141,8 +2141,7 @@ pub fn sample_draft_state(catalog: &ChampionCatalog) -> ChampSelectState {
             id: 42,
             kind: ChampSelectActionKind::Pick,
             champion_id: ahri,
-            in_progress: true,
-            completed: false,
+            phase: crate::ChampSelectActionPhase::InProgress,
         }),
         timer: Some(crate::ChampSelectTimer {
             phase: "BAN_PICK".into(),
@@ -2236,8 +2235,11 @@ pub fn apply_sandbox_champion(
             .unwrap_or(1),
         kind: ChampSelectActionKind::Pick,
         champion_id,
-        in_progress: !lock,
-        completed: lock,
+        phase: if lock {
+            crate::ChampSelectActionPhase::Completed
+        } else {
+            crate::ChampSelectActionPhase::InProgress
+        },
     });
     refresh_champion_lists(state);
 }
@@ -2312,7 +2314,7 @@ fn refresh_champion_lists(state: &mut ChampSelectState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChampSelectAction, ChampSelectTimer};
+    use crate::{ChampSelectAction, ChampSelectActionPhase, ChampSelectTimer};
 
     fn info(id: u32, name: &str, tags: &[&str], attack: u8, magic: u8) -> ChampionInfo {
         ChampionInfo::new(id, name, name)
@@ -2467,8 +2469,7 @@ mod tests {
                 id: 1,
                 kind: ChampSelectActionKind::Pick,
                 champion_id: 0,
-                in_progress: true,
-                completed: false,
+                phase: ChampSelectActionPhase::InProgress,
             }),
             ..ChampSelectState::default()
         };
@@ -2567,8 +2568,7 @@ mod tests {
                 id: 7,
                 kind: ChampSelectActionKind::Ban,
                 champion_id: 0,
-                in_progress: true,
-                completed: false,
+                phase: ChampSelectActionPhase::InProgress,
             }),
             ..ChampSelectState::default()
         };
@@ -2629,8 +2629,7 @@ mod tests {
                 id: 1,
                 kind: ChampSelectActionKind::Pick,
                 champion_id: 103,
-                in_progress: false,
-                completed: true,
+                phase: ChampSelectActionPhase::Completed,
             }),
             ..ChampSelectState::default()
         };
@@ -2822,8 +2821,7 @@ mod tests {
                 id: 1,
                 kind: ChampSelectActionKind::Pick,
                 champion_id: 222,
-                in_progress: false,
-                completed: true,
+                phase: ChampSelectActionPhase::Completed,
             }),
             ..ChampSelectState::default()
         };

@@ -274,15 +274,15 @@ impl DetailModel {
         let (portrait, _) = champion_paths(state, champion_id, &name);
         let lane_count = lane_population(state, role);
         let (good, tough) = state
-            .builds_matchup_intel
-            .as_ref()
+            .builds_matchup
+            .data()
             .map(|intel| split_matchup_quick_rows(state, intel))
             .unwrap_or_default();
         let entry = lane_entry(state, champion_id, role);
         let roles = role_shares(state, champion_id, role);
         let damage = state
-            .builds_matchup_intel
-            .as_ref()
+            .builds_matchup
+            .data()
             .map(|intel| intel.damage_type)
             .filter(|kind| *kind != DamageType::Unknown);
         let kpis = entry.as_ref().map(|entry| Kpis {
@@ -293,8 +293,7 @@ impl DetailModel {
             lane_rank: entry.rank_in_list,
             lane_count,
         });
-        let in_game =
-            state.gameflow_phase == GameflowPhase::InProgress || state.live_state.is_some();
+        let in_game = state.gameflow_phase == GameflowPhase::InProgress || state.live.has_game();
         let next_buy = if in_game {
             state.build_progress.as_ref().and_then(|progress| {
                 progress.next_buy.as_ref().map(|advice| NextBuy {
@@ -315,27 +314,29 @@ impl DetailModel {
             None
         };
         let patch = state
-            .tier_list_meta
-            .as_ref()
+            .tier_list
+            .data()
             .map(|table| table.patch.clone())
             .filter(|patch| !patch.is_empty())
             .or_else(|| {
                 state
-                    .available_builds
+                    .builds
+                    .builds()
                     .first()
                     .map(|build| build.patch.clone())
             })
             .filter(|patch| !patch.is_empty())
             .unwrap_or_else(|| state.ddragon_patch.clone());
         let styles: Vec<StylePill> = state
-            .available_builds
+            .builds
+            .builds()
             .iter()
             .enumerate()
             .map(|(index, build)| StylePill {
                 index,
                 label: build.style.label().to_string(),
                 win_rate: build.win_rate(),
-                active: index == state.selected_build_idx,
+                active: index == state.builds.selected_index(),
                 keystone: build
                     .perk_ids
                     .first()
@@ -345,16 +346,17 @@ impl DetailModel {
             })
             .collect();
         let active_build_meta = state
-            .available_builds
-            .get(state.selected_build_idx)
+            .builds
+            .builds()
+            .get(state.builds.selected_index())
             .filter(|b| b.matches > 0)
             .map(|b| (b.win_rate(), b.matches));
         let build = state
             .effective_selected_build()
             .map(|build| build_panel(state, &build, highlight));
         let (counters, synergies) = state
-            .builds_matchup_intel
-            .as_ref()
+            .builds_matchup
+            .data()
             .map(|intel| {
                 visible_matchups(
                     intel,
@@ -386,17 +388,17 @@ impl DetailModel {
             active_build_meta,
             good,
             tough,
-            build_loading: state.build_loading,
-            build_error: state.build_error.clone(),
+            build_loading: state.builds.is_loading(),
+            build_error: state.builds.error().map(str::to_string),
             build,
             rune_page: state.current_rune_page(),
             rune_edit_open: state.builds_rune_edit_open,
             rune_catalog: Arc::clone(&state.rune_catalog),
             icons: state.icons.clone(),
             matchups: MatchupPanel {
-                loading: state.builds_matchup_loading,
-                error: state.builds_matchup_error.clone(),
-                has_intel: state.builds_matchup_intel.is_some(),
+                loading: state.builds_matchup.is_loading(),
+                error: state.builds_matchup.error().map(str::to_string),
+                has_intel: state.builds_matchup.data().is_some(),
                 filter: state.builds_matchup_filter,
                 sort: state.builds_matchup_sort,
                 counters: counters
@@ -418,7 +420,7 @@ fn lane_entry(
     champion_id: u32,
     role: Role,
 ) -> Option<yumyum_core::TierListEntry> {
-    let table = state.tier_list_meta.as_ref()?;
+    let table = state.tier_list.data()?;
     let filter = TierListFilter {
         role,
         off_meta: true,
@@ -435,8 +437,8 @@ fn lane_entry(
 
 fn role_shares(state: &AppState, champion_id: u32, selected: Role) -> Vec<RoleShare> {
     let mut roles = state
-        .tier_list_meta
-        .as_ref()
+        .tier_list
+        .data()
         .map(|table| {
             champion_roles_in_meta(table, champion_id)
                 .into_iter()
@@ -460,7 +462,7 @@ fn role_shares(state: &AppState, champion_id: u32, selected: Role) -> Vec<RoleSh
 }
 
 fn stats_from(state: &AppState, entry: &yumyum_core::TierListEntry) -> Option<StatsPanel> {
-    let table = state.tier_list_meta.as_ref()?;
+    let table = state.tier_list.data()?;
     let averages = lane_averages(table, entry.role);
     Some(StatsPanel {
         wins: entry.wins,
@@ -702,7 +704,7 @@ fn item_slot(state: &AppState, id: u32) -> ItemSlot {
 }
 
 fn lane_population(state: &AppState, role: Role) -> usize {
-    let Some(table) = state.tier_list_meta.as_ref() else {
+    let Some(table) = state.tier_list.data() else {
         return 0;
     };
     let filter = TierListFilter {

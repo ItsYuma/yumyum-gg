@@ -178,11 +178,46 @@ struct RateWindow {
     observed_at: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PenaltyState {
+    #[default]
+    Clear,
+    Active {
+        until: Instant,
+        secs: u64,
+    },
+}
+
+impl PenaltyState {
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Active { until, .. } if *until > now => {
+                Some(until.saturating_duration_since(now))
+            }
+            _ => None,
+        }
+    }
+
+    fn active_secs(&self, now: Instant) -> u64 {
+        match self {
+            Self::Active { until, secs } if *until > now => *secs,
+            _ => 0,
+        }
+    }
+
+    fn assign(&mut self, delay: Duration, now: Instant) {
+        let delay = delay.max(Duration::from_secs(1));
+        *self = Self::Active {
+            until: now + delay,
+            secs: delay.as_secs().max(1),
+        };
+    }
+}
+
 struct RouteBucket {
     windows: Vec<RateWindow>,
     hits: VecDeque<Instant>,
-    penalty_until: Option<Instant>,
-    penalty_secs: u64,
+    penalty: PenaltyState,
 }
 
 impl RouteBucket {
@@ -203,8 +238,7 @@ impl RouteBucket {
                 },
             ],
             hits: VecDeque::new(),
-            penalty_until: None,
-            penalty_secs: 0,
+            penalty: PenaltyState::Clear,
         }
     }
 
@@ -278,10 +312,8 @@ impl RouteBucket {
     }
 
     fn block_duration(&self, now: Instant) -> Option<Duration> {
-        if let Some(until) = self.penalty_until
-            && until > now
-        {
-            return Some(until.saturating_duration_since(now));
+        if let Some(wait) = self.penalty.remaining(now) {
+            return Some(wait);
         }
         let mut wait: Option<Duration> = None;
         for window in &self.windows {
@@ -329,18 +361,13 @@ impl RouteBucket {
     }
 
     fn assign_penalty(&mut self, delay: Duration, now: Instant) {
-        let delay = delay.max(Duration::from_secs(1));
-        self.penalty_until = Some(now + delay);
-        self.penalty_secs = delay.as_secs().max(1);
+        self.penalty.assign(delay, now);
         self.hits.clear();
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     fn active_penalty_secs(&self, now: Instant) -> u64 {
-        match self.penalty_until {
-            Some(until) if until > now => self.penalty_secs,
-            _ => 0,
-        }
+        self.penalty.active_secs(now)
     }
 }
 
@@ -648,5 +675,30 @@ mod tests {
             route_from_url("https://europe.api.riotgames.com/lol/match/v5/matches/EUW1_1/timeline"),
             ("europe".into(), "timeline".into())
         );
+    }
+
+    #[test]
+    fn penalty_state_activates_for_at_least_one_second_then_expires() {
+        let now = Instant::now();
+        let mut penalty = PenaltyState::Clear;
+        assert_eq!(penalty.remaining(now), None);
+        assert_eq!(penalty.active_secs(now), 0);
+
+        penalty.assign(Duration::from_millis(500), now);
+        assert_eq!(penalty.remaining(now), Some(Duration::from_secs(1)));
+        assert_eq!(penalty.active_secs(now), 1);
+        let one = now + Duration::from_secs(1);
+        assert_eq!(penalty.remaining(one), None);
+        assert_eq!(penalty.active_secs(one), 0);
+
+        penalty.assign(Duration::from_secs(8), now);
+        assert_eq!(penalty.remaining(now), Some(Duration::from_secs(8)));
+        assert_eq!(penalty.active_secs(now), 8);
+        assert_eq!(
+            penalty.remaining(now + Duration::from_secs(7)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(penalty.active_secs(now + Duration::from_secs(8)), 0);
+        assert_eq!(penalty.remaining(now + Duration::from_secs(8)), None);
     }
 }

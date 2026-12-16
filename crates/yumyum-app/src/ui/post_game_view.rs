@@ -74,8 +74,8 @@ struct PostGameModel {
 impl PostGameModel {
     fn from_state(state: &AppState) -> Self {
         let waiting_for_stats =
-            state.gameflow_phase == GameflowPhase::WaitingForStats && state.post_game.is_none();
-        let Some(summary) = state.post_game.clone() else {
+            state.gameflow_phase == GameflowPhase::WaitingForStats && state.post_game.is_empty();
+        let Some(summary) = state.post_game.summary().cloned() else {
             return Self {
                 summary: None,
                 sandbox: false,
@@ -119,7 +119,7 @@ impl PostGameModel {
         drop(catalog);
         Self {
             summary: Some(summary),
-            sandbox: state.post_game_sandbox,
+            sandbox: state.post_game.is_sandbox(),
             waiting_for_stats,
             champions,
             items,
@@ -421,7 +421,7 @@ fn hero_identity(
 }
 
 fn lp_zone(model: &PostGameModel, summary: &PostGameSummary) -> AnyElement {
-    if summary.lp_delta.is_none() && summary.lp_pending {
+    if summary.lp.is_pending() {
         return div()
             .w(px(148.))
             .flex_shrink_0()
@@ -438,7 +438,7 @@ fn lp_zone(model: &PostGameModel, summary: &PostGameSummary) -> AnyElement {
             .into_any_element();
     }
 
-    let (text, color, trend_glyph) = match summary.lp_delta {
+    let (text, color, trend_glyph) = match summary.lp.delta() {
         Some(delta) if delta > 0 => (
             format!("+{delta} LP"),
             theme::profile_win(),

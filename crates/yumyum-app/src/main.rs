@@ -9,6 +9,7 @@ mod matrix_io;
 mod overlay_layout;
 mod shell;
 mod state;
+mod state_machines;
 mod theme;
 mod ui;
 mod update;

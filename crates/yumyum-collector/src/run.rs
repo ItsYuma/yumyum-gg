@@ -645,6 +645,89 @@ fn format_duration(total: u64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseDisposition {
+    Success,
+    NotFound,
+    RateLimited { retry_after: Duration },
+    AuthRejected { status: StatusCode },
+    ClientError { status: StatusCode },
+    ServerError { status: StatusCode },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetryAction {
+    ReturnBody,
+    ReturnEmpty,
+    WaitAndRetry(Duration),
+    RateLimitAndRetry(Duration),
+    Fail(String),
+}
+
+/// Server-error attempts are counted separately from rate-limit waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HttpRetryState {
+    #[default]
+    Ready,
+    RetryingServerError {
+        attempts: u32,
+    },
+}
+
+fn classify_status(status: StatusCode, retry_after_header: Option<&str>) -> ResponseDisposition {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        ResponseDisposition::RateLimited {
+            retry_after: retry_after(retry_after_header),
+        }
+    } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        ResponseDisposition::AuthRejected { status }
+    } else if status == StatusCode::NOT_FOUND {
+        ResponseDisposition::NotFound
+    } else if status.is_server_error() {
+        ResponseDisposition::ServerError { status }
+    } else if status.is_success() {
+        ResponseDisposition::Success
+    } else {
+        ResponseDisposition::ClientError { status }
+    }
+}
+
+impl HttpRetryState {
+    fn on_response(&mut self, disposition: ResponseDisposition, url: &str) -> RetryAction {
+        match disposition {
+            ResponseDisposition::Success => {
+                *self = Self::Ready;
+                RetryAction::ReturnBody
+            }
+            ResponseDisposition::NotFound => {
+                *self = Self::Ready;
+                RetryAction::ReturnEmpty
+            }
+            ResponseDisposition::RateLimited { retry_after } => {
+                RetryAction::RateLimitAndRetry(retry_after)
+            }
+            ResponseDisposition::AuthRejected { status } => RetryAction::Fail(format!(
+                "Riot rejected the API key ({status}). Generate a new key in the developer portal."
+            )),
+            ResponseDisposition::ServerError { status } => {
+                let attempts = match *self {
+                    Self::Ready => 1,
+                    Self::RetryingServerError { attempts } => attempts.saturating_add(1),
+                };
+                if attempts >= 4 {
+                    RetryAction::Fail(format!("Riot API returned {status} for {url}"))
+                } else {
+                    *self = Self::RetryingServerError { attempts };
+                    RetryAction::WaitAndRetry(Duration::from_secs(u64::from(attempts)))
+                }
+            }
+            ResponseDisposition::ClientError { status } => {
+                RetryAction::Fail(format!("Riot API returned {status} for {url}"))
+            }
+        }
+    }
+}
+
 struct Riot {
     client: reqwest::Client,
     key: String,
@@ -662,7 +745,7 @@ impl Riot {
 
     async fn get_text(&mut self, url: &str) -> Result<String> {
         let (host, method) = route_from_url(url);
-        let mut server_errors = 0_u32;
+        let mut retry_state = HttpRetryState::Ready;
         loop {
             self.limiter.acquire(&host, &method).await;
             let response = self
@@ -697,41 +780,28 @@ impl Riot {
             {
                 self.limiter.observe_method_count(&host, &method, count);
             }
-            let status = response.status();
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                let retry = retry_after(
-                    response
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|value| value.to_str().ok()),
-                );
-                eprintln!(
-                    "yumyum-collector: rate limited on {host}/{method}, waiting {}s",
-                    retry.as_secs()
-                );
-                self.limiter.penalize(&host, &method, retry).await;
-                continue;
-            }
-            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                bail!(
-                    "Riot rejected the API key ({status}). Generate a new key in the developer portal."
-                );
-            }
-            if status == StatusCode::NOT_FOUND {
-                return Ok(String::new());
-            }
-            if status.is_server_error() {
-                server_errors += 1;
-                if server_errors >= 4 {
-                    bail!("Riot API returned {status} for {url}");
+            let retry_after_header = headers
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let disposition = classify_status(response.status(), retry_after_header.as_deref());
+            match retry_state.on_response(disposition, url) {
+                RetryAction::ReturnBody => {
+                    return response.text().await.with_context(|| format!("read {url}"));
                 }
-                tokio::time::sleep(Duration::from_secs(u64::from(server_errors))).await;
-                continue;
+                RetryAction::ReturnEmpty => return Ok(String::new()),
+                RetryAction::WaitAndRetry(delay) => {
+                    tokio::time::sleep(delay).await;
+                }
+                RetryAction::RateLimitAndRetry(delay) => {
+                    eprintln!(
+                        "yumyum-collector: rate limited on {host}/{method}, waiting {}s",
+                        delay.as_secs()
+                    );
+                    self.limiter.penalize(&host, &method, delay).await;
+                }
+                RetryAction::Fail(message) => bail!("{message}"),
             }
-            if !status.is_success() {
-                bail!("Riot API returned {status} for {url}");
-            }
-            return response.text().await.with_context(|| format!("read {url}"));
         }
     }
 }
@@ -784,4 +854,191 @@ fn split_csv(value: &str) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const URL: &str = "https://europe.api.riotgames.com/lol/match/v5/matches/EUW1_1";
+
+    fn fail_message(action: RetryAction) -> String {
+        match action {
+            RetryAction::Fail(message) => message,
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn http_retry_classifies_statuses_and_backs_off_server_errors() {
+        assert_eq!(
+            classify_status(StatusCode::OK, None),
+            ResponseDisposition::Success
+        );
+        assert_eq!(
+            classify_status(StatusCode::NO_CONTENT, Some("9")),
+            ResponseDisposition::Success
+        );
+        assert_eq!(
+            classify_status(StatusCode::NOT_FOUND, None),
+            ResponseDisposition::NotFound
+        );
+        assert_eq!(
+            classify_status(StatusCode::TOO_MANY_REQUESTS, Some("8")),
+            ResponseDisposition::RateLimited {
+                retry_after: Duration::from_secs(8)
+            }
+        );
+        assert_eq!(
+            classify_status(StatusCode::TOO_MANY_REQUESTS, None),
+            ResponseDisposition::RateLimited {
+                retry_after: Duration::from_secs(1)
+            }
+        );
+        assert_eq!(
+            classify_status(StatusCode::TOO_MANY_REQUESTS, Some("nope")),
+            ResponseDisposition::RateLimited {
+                retry_after: Duration::from_secs(1)
+            }
+        );
+        assert_eq!(
+            classify_status(StatusCode::UNAUTHORIZED, None),
+            ResponseDisposition::AuthRejected {
+                status: StatusCode::UNAUTHORIZED
+            }
+        );
+        assert_eq!(
+            classify_status(StatusCode::FORBIDDEN, None),
+            ResponseDisposition::AuthRejected {
+                status: StatusCode::FORBIDDEN
+            }
+        );
+        assert_eq!(
+            classify_status(StatusCode::BAD_REQUEST, None),
+            ResponseDisposition::ClientError {
+                status: StatusCode::BAD_REQUEST
+            }
+        );
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert_eq!(
+                classify_status(status, Some("3")),
+                ResponseDisposition::ServerError { status }
+            );
+        }
+
+        let mut state = HttpRetryState::Ready;
+        assert_eq!(
+            state.on_response(ResponseDisposition::Success, URL),
+            RetryAction::ReturnBody
+        );
+        assert_eq!(state, HttpRetryState::Ready);
+        assert_eq!(
+            state.on_response(ResponseDisposition::NotFound, URL),
+            RetryAction::ReturnEmpty
+        );
+        assert_eq!(
+            state.on_response(
+                ResponseDisposition::RateLimited {
+                    retry_after: Duration::from_secs(3)
+                },
+                URL
+            ),
+            RetryAction::RateLimitAndRetry(Duration::from_secs(3))
+        );
+        assert_eq!(state, HttpRetryState::Ready);
+
+        let unauthorized = fail_message(state.on_response(
+            ResponseDisposition::AuthRejected {
+                status: StatusCode::UNAUTHORIZED,
+            },
+            URL,
+        ));
+        assert_eq!(
+            unauthorized,
+            format!(
+                "Riot rejected the API key ({}). Generate a new key in the developer portal.",
+                StatusCode::UNAUTHORIZED
+            )
+        );
+        let forbidden = fail_message(state.on_response(
+            ResponseDisposition::AuthRejected {
+                status: StatusCode::FORBIDDEN,
+            },
+            URL,
+        ));
+        assert_eq!(
+            forbidden,
+            format!(
+                "Riot rejected the API key ({}). Generate a new key in the developer portal.",
+                StatusCode::FORBIDDEN
+            )
+        );
+
+        let rejected = fail_message(state.on_response(
+            ResponseDisposition::ClientError {
+                status: StatusCode::BAD_REQUEST,
+            },
+            URL,
+        ));
+        assert_eq!(
+            rejected,
+            format!("Riot API returned {} for {URL}", StatusCode::BAD_REQUEST)
+        );
+
+        let mut retrying = HttpRetryState::Ready;
+        for attempt in 1..=3 {
+            assert_eq!(
+                retrying.on_response(
+                    ResponseDisposition::ServerError {
+                        status: StatusCode::BAD_GATEWAY
+                    },
+                    URL
+                ),
+                RetryAction::WaitAndRetry(Duration::from_secs(attempt))
+            );
+            assert_eq!(
+                retrying,
+                HttpRetryState::RetryingServerError {
+                    attempts: attempt as u32
+                }
+            );
+        }
+        assert_eq!(
+            retrying.on_response(
+                ResponseDisposition::RateLimited {
+                    retry_after: Duration::from_secs(2)
+                },
+                URL
+            ),
+            RetryAction::RateLimitAndRetry(Duration::from_secs(2))
+        );
+        assert_eq!(
+            retrying,
+            HttpRetryState::RetryingServerError { attempts: 3 }
+        );
+        assert_eq!(
+            fail_message(retrying.on_response(
+                ResponseDisposition::ServerError {
+                    status: StatusCode::SERVICE_UNAVAILABLE
+                },
+                URL
+            )),
+            format!(
+                "Riot API returned {} for {URL}",
+                StatusCode::SERVICE_UNAVAILABLE
+            )
+        );
+
+        let mut recovered = HttpRetryState::RetryingServerError { attempts: 2 };
+        assert_eq!(
+            recovered.on_response(ResponseDisposition::Success, URL),
+            RetryAction::ReturnBody
+        );
+        assert_eq!(recovered, HttpRetryState::Ready);
+    }
 }

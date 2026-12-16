@@ -23,19 +23,19 @@ pub fn live_view(
     let model = {
         let state = view.state.read(cx);
         LiveModel {
-            in_game: state.gameflow_phase.is_in_game() || state.live_state.is_some(),
-            gold: state.gold_diff.clone(),
-            benchmark: state.live_benchmark.clone(),
-            win: state.live_win_prob.clone(),
+            in_game: state.gameflow_phase.is_in_game() || state.live.has_game(),
+            gold: state.live.gold_diff().cloned(),
+            benchmark: state.live.benchmark().cloned(),
+            win: state.live.win_prob().cloned(),
             players: state
-                .live_state
-                .as_ref()
+                .live
+                .game()
                 .map(|live| live.players.clone())
                 .unwrap_or_default(),
-            read_open: state.live.read_expanded,
-            has_roster: state.live.roster.is_some()
+            read_open: state.live_board.read_expanded,
+            has_roster: state.live_board.roster.is_some()
                 && matches!(
-                    state.live.screen,
+                    state.live_board.screen,
                     LiveScreen::Loading
                         | LiveScreen::Loaded
                         | LiveScreen::Partial

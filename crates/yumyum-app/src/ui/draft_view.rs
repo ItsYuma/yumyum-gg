@@ -200,7 +200,7 @@ impl DraftModel {
             .unwrap_or_default();
         Self {
             live: state.draft_is_live(),
-            sandbox: state.draft_sandbox,
+            sandbox: state.draft.is_sandbox(),
             aram: analysis.as_ref().is_some_and(|analysis| analysis.aram)
                 || board.is_some_and(|board| board.queue.is_aram()),
             question,
@@ -211,26 +211,23 @@ impl DraftModel {
             timer_seconds,
             role,
             analysis,
-            meta_loading: state.draft_meta_loading,
-            meta_error: state.draft_meta_error.clone(),
+            meta_loading: state.draft_meta.is_loading(),
+            meta_error: state.draft_meta.error().map(str::to_string),
             status: state.draft_status.clone(),
             import_status: state.import_status.clone(),
             off_meta: state.draft_off_meta,
             pool_only: state.draft_pool_only,
             min_mastery: state.config.draft_min_mastery,
-            build: state
-                .available_builds
-                .get(state.selected_build_idx)
-                .cloned(),
+            build: state.builds.selected().cloned(),
             rune_page: state.current_rune_page(),
             rune_catalog: Arc::clone(&state.rune_catalog),
-            build_loading: state.build_loading,
-            build_error: state.build_error.clone(),
+            build_loading: state.builds.is_loading(),
+            build_error: state.builds.error().map(str::to_string),
             bench,
             faces,
             icons: state.icons.clone(),
             matrix_label: state.draft_matrix_caption(),
-            lcu_connected: state.lcu_connected,
+            lcu_connected: state.lcu.is_connected(),
             flash_on_f: state.config.flash_on_f,
             swap_other_spells: state.config.swap_other_spells,
         }

@@ -48,14 +48,14 @@ impl Render for GoldDiffOverlayView {
         let (cfg, preview, snapshot, win) = {
             let state = self.state.read(cx);
             let win = if state.config.show_live_win_prob_overlay {
-                state.live_win_prob.clone()
+                state.live.win_prob().cloned()
             } else {
                 None
             };
             (
                 state.config.clone(),
-                state.preview_overlay_mode,
-                state.gold_diff.clone(),
+                state.live.preview_overlay(),
+                state.live.gold_diff().cloned(),
                 win,
             )
         };
@@ -129,8 +129,9 @@ impl Render for BuildOverlayView {
                 icon: state.icons.path(&IconKey::Item(id)),
             };
             let detail = state
-                .available_builds
-                .get(state.selected_build_idx)
+                .builds
+                .builds()
+                .get(state.builds.selected_index())
                 .map(|build| {
                     let situational = build
                         .fourth_options
@@ -169,7 +170,7 @@ impl Render for BuildOverlayView {
             let next_icon = next_id.and_then(|id| state.icons.path(&IconKey::Item(id)));
             BuildRender {
                 opacity: state.config.overlay_opacity,
-                preview: state.preview_overlay_mode,
+                preview: state.live.preview_overlay(),
                 detail,
                 progress: state.build_progress.clone(),
                 next_icon,
@@ -218,7 +219,10 @@ impl Render for SkillUpOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (preview, advice) = {
             let state = self.state.read(cx);
-            (state.preview_overlay_mode, state.live_skill_trinket.clone())
+            (
+                state.live.preview_overlay(),
+                state.live.skill_trinket().cloned(),
+            )
         };
         let s = viewport_scale(window, SKILL_OVERLAY_WIDTH);
         let active = advice.as_ref().and_then(|advice| advice.next_skill);
@@ -258,10 +262,10 @@ impl Render for TrinketOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (opacity, preview, hint, icon) = {
             let state = self.state.read(cx);
-            let preview = state.preview_overlay_mode;
+            let preview = state.live.preview_overlay();
             let hint = state
-                .live_skill_trinket
-                .as_ref()
+                .live
+                .skill_trinket()
                 .and_then(|advice| advice.trinket.clone());
             let icon = hint
                 .as_ref()
@@ -343,8 +347,8 @@ impl Render for BenchmarkOverlayView {
         let (opacity, bench, portrait) = {
             let state = self.state.read(cx);
             let opponent = state
-                .live_benchmark
-                .as_ref()
+                .live
+                .benchmark()
                 .and_then(|bench| bench.opponent_champion.clone());
             let portrait = opponent.and_then(|name| {
                 let key = {
@@ -358,7 +362,7 @@ impl Render for BenchmarkOverlayView {
             });
             (
                 state.config.overlay_opacity,
-                state.live_benchmark.clone(),
+                state.live.benchmark().cloned(),
                 portrait,
             )
         };
@@ -1143,7 +1147,7 @@ struct LiveOverlayModel {
 
 fn live_overlay_model(state: &AppState) -> LiveOverlayModel {
     let hotkey = state.config.live_overlay_hotkey.display();
-    let Some(roster) = state.live.roster.as_ref() else {
+    let Some(roster) = state.live_board.roster.as_ref() else {
         return LiveOverlayModel {
             hotkey,
             queue_clock: None,

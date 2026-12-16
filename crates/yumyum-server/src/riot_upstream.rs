@@ -1544,6 +1544,87 @@ fn json_str(value: Option<&Value>) -> &str {
     value.and_then(Value::as_str).unwrap_or("")
 }
 
+/// App or method throttle. `Penalized` blocks until `until`; a past deadline
+/// behaves as active again without a separate reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ThrottleState {
+    #[default]
+    Active,
+    Penalized {
+        until: Instant,
+    },
+}
+
+impl ThrottleState {
+    fn blocked_wait(&self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Penalized { until } if *until > now => Some(until.saturating_duration_since(now)),
+            _ => None,
+        }
+    }
+
+    fn penalize(&mut self, until: Instant) {
+        *self = Self::Penalized { until };
+    }
+}
+
+/// Consecutive upstream failures open the breaker. Success, or the first
+/// check after `until` elapses, returns to a fresh closed streak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CircuitBreaker {
+    Closed { consecutive_failures: u32 },
+    Open { until: Instant },
+}
+
+impl Default for CircuitBreaker {
+    fn default() -> Self {
+        Self::Closed {
+            consecutive_failures: 0,
+        }
+    }
+}
+
+impl CircuitBreaker {
+    fn is_open(&self, now: Instant) -> bool {
+        matches!(self, Self::Open { until } if *until > now)
+    }
+
+    fn record_success(&mut self) {
+        *self = Self::Closed {
+            consecutive_failures: 0,
+        };
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        if matches!(self, Self::Open { until } if *until <= now) {
+            *self = Self::Closed {
+                consecutive_failures: 0,
+            };
+        }
+        match *self {
+            Self::Open { .. } => {
+                *self = Self::Open {
+                    until: now + OPEN_FOR,
+                };
+            }
+            Self::Closed {
+                consecutive_failures,
+            } => {
+                let next = consecutive_failures.saturating_add(1);
+                if next >= FAILURES_TO_OPEN {
+                    *self = Self::Open {
+                        until: now + OPEN_FOR,
+                    };
+                } else {
+                    *self = Self::Closed {
+                        consecutive_failures: next,
+                    };
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Budget {
     short_limit: u32,
@@ -1551,7 +1632,7 @@ struct Budget {
     long_limit: u32,
     long_secs: u64,
     hits: VecDeque<Instant>,
-    blocked_until: Option<Instant>,
+    throttle: ThrottleState,
 }
 
 impl Budget {
@@ -1562,14 +1643,12 @@ impl Budget {
             long_limit: 95,
             long_secs: 120,
             hits: VecDeque::new(),
-            blocked_until: None,
+            throttle: ThrottleState::Active,
         }
     }
 
     fn blocked_wait(&self, now: Instant) -> Option<Duration> {
-        self.blocked_until
-            .filter(|until| *until > now)
-            .map(|until| until.saturating_duration_since(now))
+        self.throttle.blocked_wait(now)
     }
 
     fn needs_wait(&mut self, now: Instant) -> Option<Duration> {
@@ -1614,8 +1693,7 @@ impl Budget {
 struct RouteState {
     app: Budget,
     method: Budget,
-    failures: u32,
-    open_until: Option<Instant>,
+    breaker: CircuitBreaker,
 }
 
 impl RouteState {
@@ -1623,8 +1701,7 @@ impl RouteState {
         Self {
             app: Budget::personal(),
             method: Budget::personal(),
-            failures: 0,
-            open_until: None,
+            breaker: CircuitBreaker::default(),
         }
     }
 }
@@ -1695,24 +1772,23 @@ impl UpstreamGate {
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .unwrap_or(1);
             let until = Instant::now() + Duration::from_secs(seconds.max(1));
-            state.app.blocked_until = Some(until);
-            state.method.blocked_until = Some(until);
+            state.app.throttle.penalize(until);
+            state.method.throttle.penalize(until);
         }
     }
 
     fn is_open(&self, host: &str, method: &str) -> bool {
+        let now = Instant::now();
         let routes = self.routes.lock().unwrap_or_else(|err| err.into_inner());
         routes
             .get(&(host.to_string(), method.to_string()))
-            .and_then(|state| state.open_until)
-            .is_some_and(|until| until > Instant::now())
+            .is_some_and(|state| state.breaker.is_open(now))
     }
 
     fn record_success(&self, host: &str, method: &str) {
         let mut routes = self.routes.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(state) = routes.get_mut(&(host.to_string(), method.to_string())) {
-            state.failures = 0;
-            state.open_until = None;
+            state.breaker.record_success();
         }
     }
 
@@ -1721,10 +1797,7 @@ impl UpstreamGate {
         let state = routes
             .entry((host.to_string(), method.to_string()))
             .or_insert_with(RouteState::new);
-        state.failures = state.failures.saturating_add(1);
-        if state.failures >= FAILURES_TO_OPEN {
-            state.open_until = Some(Instant::now() + OPEN_FOR);
-        }
+        state.breaker.record_failure(Instant::now());
     }
 }
 
@@ -1793,6 +1866,76 @@ mod tests {
         budget.observe("100:1,1000:120");
         assert_eq!(budget.short_limit, 90);
         assert_eq!(budget.long_limit, 900);
+    }
+
+    #[test]
+    fn circuit_breaker_opens_at_five_and_closes_on_success_or_expiry() {
+        let start = Instant::now();
+        let mut breaker = CircuitBreaker::default();
+        assert!(!breaker.is_open(start));
+        for _ in 0..4 {
+            breaker.record_failure(start);
+            assert!(!breaker.is_open(start));
+        }
+        breaker.record_failure(start);
+        assert!(matches!(breaker, CircuitBreaker::Open { .. }));
+        assert!(breaker.is_open(start + OPEN_FOR - Duration::from_millis(1)));
+        assert!(!breaker.is_open(start + OPEN_FOR));
+
+        breaker.record_failure(start + Duration::from_secs(10));
+        assert!(
+            breaker.is_open(start + Duration::from_secs(10) + OPEN_FOR - Duration::from_millis(1))
+        );
+        assert!(!breaker.is_open(start + Duration::from_secs(10) + OPEN_FOR));
+
+        let expired = start + Duration::from_secs(10) + OPEN_FOR;
+        breaker.record_failure(expired);
+        assert!(matches!(
+            breaker,
+            CircuitBreaker::Closed {
+                consecutive_failures: 1
+            }
+        ));
+        assert!(!breaker.is_open(expired));
+
+        breaker.record_success();
+        assert_eq!(
+            breaker,
+            CircuitBreaker::Closed {
+                consecutive_failures: 0
+            }
+        );
+        for _ in 0..4 {
+            breaker.record_failure(expired);
+        }
+        assert!(!breaker.is_open(expired));
+        breaker.record_failure(expired);
+        assert!(breaker.is_open(expired));
+        breaker.record_success();
+        assert!(!breaker.is_open(expired));
+    }
+
+    #[test]
+    fn throttle_penalizes_until_the_deadline_then_recovers() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(3);
+        let mut throttle = ThrottleState::Active;
+        assert_eq!(throttle.blocked_wait(now), None);
+        throttle.penalize(until);
+        assert_eq!(throttle.blocked_wait(now), Some(Duration::from_secs(3)));
+        assert!(
+            throttle
+                .blocked_wait(until - Duration::from_millis(1))
+                .is_some()
+        );
+        assert_eq!(throttle.blocked_wait(until), None);
+        assert_eq!(throttle.blocked_wait(until + Duration::from_secs(1)), None);
+
+        let mut budget = Budget::personal();
+        assert_eq!(budget.blocked_wait(now), None);
+        budget.throttle.penalize(until);
+        assert_eq!(budget.blocked_wait(now), Some(Duration::from_secs(3)));
+        assert_eq!(budget.blocked_wait(until), None);
     }
 
     fn sample_bundle() -> (Value, Value) {

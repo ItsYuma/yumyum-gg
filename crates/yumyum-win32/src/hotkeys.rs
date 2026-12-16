@@ -3,7 +3,7 @@
 //! `RegisterHotKey` covers the toggle chords. Tab is observed with
 //! `GetAsyncKeyState` so the game still receives the scoreboard key.
 //! The thread blocks in `MsgWaitForMultipleObjects` (no spin). It wakes every
-//! 35ms only while League is focused and hold-tab is enabled.
+//! 16ms only while League is focused and hold-tab is enabled.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,10 +57,14 @@ const HOTKEY_GOLD: i32 = 1;
 const HOTKEY_BUILD: i32 = 2;
 #[cfg(windows)]
 const HOTKEY_MAIN: i32 = 3;
-#[cfg_attr(not(windows), allow(dead_code))]
-const HOTKEY_LIVE: i32 = 4;
 #[cfg(windows)]
+const HOTKEY_LIVE: i32 = 4;
 const TAB_POLL_MS: u32 = 16;
+/// Win32 `INFINITE` wait. Sampling uses [`TAB_POLL_MS`] instead.
+const IDLE_WAIT_MS: u32 = 0xFFFF_FFFF;
+
+#[cfg(windows)]
+const _: () = assert!(IDLE_WAIT_MS == INFINITE);
 
 struct ListenerState {
     stop: AtomicBool,
@@ -169,7 +173,8 @@ impl Drop for HotkeyHandle {
 ///
 /// The live chord defaults to `Ctrl+Shift+L`. Replace the mutex value and call
 /// [`HotkeyHandle::notify`] to re-register it. `Alt+X` is rejected before it
-/// is stored.
+/// is stored. After storing focus or hold flags, call [`HotkeyHandle::notify`]
+/// so an idle listener (blocked with `INFINITE`) wakes and starts the 16ms cadence.
 pub fn spawn_hotkey_listener(
     is_league_focused: Arc<AtomicBool>,
     hold_enabled: Arc<AtomicBool>,
@@ -247,8 +252,8 @@ fn run_listener<F>(
         return;
     }
 
-    let mut tab_down = false;
-    let mut live_down = false;
+    let mut tab = TabKeyState::default();
+    let mut live = HoldKeyState::default();
     let mut registered_live = HotkeyChord::default();
     sync_live_hotkey(&live_chord, &mut registered_live);
     loop {
@@ -259,12 +264,9 @@ fn run_listener<F>(
         let sample_tab =
             is_league_focused.load(Ordering::Relaxed) && hold_enabled.load(Ordering::Relaxed);
         // Idle: block until a hotkey, notify, or WM_QUIT. No timer, no spin.
-        // Tab sampling: 35ms kernel timeout, and only while both flags are set.
-        let timeout = if sample_tab || live_down {
-            TAB_POLL_MS
-        } else {
-            INFINITE
-        };
+        // Sampling: TAB_POLL_MS while Tab hold is active, or while the live chord is down.
+        let wait = ListenerWaitMode::from_flags(sample_tab, live.is_held());
+        let timeout = wait.timeout_ms();
         let wake =
             unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), FALSE, timeout, QS_ALLINPUT) };
         if state.stop.load(Ordering::Acquire) {
@@ -274,15 +276,14 @@ fn run_listener<F>(
         let mut quit = false;
         let mut drained = false;
         if wake != WAIT_TIMEOUT && wake != WAIT_FAILED {
-            let outcome = drain_messages(&on_hotkey, &mut live_down);
+            let outcome = drain_messages(&on_hotkey, &mut live);
             quit = outcome.quit;
             drained = outcome.drained;
         }
-        if live_down {
+        if live.is_held() {
             let chord = live_chord.lock().unwrap().clone();
-            if !chord_held(&chord) {
-                live_down = false;
-                on_hotkey(AppHotkey::LiveOverlayUp);
+            if let Some(edge) = live.poll_release(chord_held(&chord)) {
+                on_hotkey(edge);
             }
         }
         if quit || state.stop.load(Ordering::Acquire) {
@@ -293,7 +294,7 @@ fn run_listener<F>(
             thread::sleep(Duration::from_millis(15));
         }
 
-        sample_tab_edge(&is_league_focused, &hold_enabled, &mut tab_down, &on_hotkey);
+        sample_tab_edge(&is_league_focused, &hold_enabled, &mut tab, &on_hotkey);
     }
 }
 
@@ -337,7 +338,7 @@ struct Drain {
 }
 
 #[cfg(windows)]
-fn drain_messages(on_hotkey: &impl Fn(AppHotkey), live_down: &mut bool) -> Drain {
+fn drain_messages(on_hotkey: &impl Fn(AppHotkey), live: &mut HoldKeyState) -> Drain {
     let mut quit = false;
     let mut drained = false;
     loop {
@@ -349,8 +350,9 @@ fn drain_messages(on_hotkey: &impl Fn(AppHotkey), live_down: &mut bool) -> Drain
         match msg.message {
             WM_QUIT => quit = true,
             WM_HOTKEY if msg.wParam as i32 == HOTKEY_LIVE => {
-                *live_down = true;
-                on_hotkey(AppHotkey::LiveOverlayDown);
+                if let Some(edge) = live.press() {
+                    on_hotkey(edge);
+                }
             }
             WM_HOTKEY => dispatch_hotkey(msg.wParam, on_hotkey),
             _ => {}
@@ -398,20 +400,13 @@ fn dispatch_hotkey(id: usize, on_hotkey: &impl Fn(AppHotkey)) {
 fn sample_tab_edge(
     is_league_focused: &AtomicBool,
     hold_enabled: &AtomicBool,
-    tab_down: &mut bool,
+    tab: &mut TabKeyState,
     on_hotkey: &impl Fn(AppHotkey),
 ) {
-    let sample = is_league_focused.load(Ordering::Relaxed) && hold_enabled.load(Ordering::Relaxed);
-    if !sample {
-        if *tab_down {
-            *tab_down = false;
-            on_hotkey(AppHotkey::HoldTabUp);
-        }
-        return;
-    }
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_TAB)) } < 0;
-    if let Some(edge) = tab_transition(*tab_down, down) {
-        *tab_down = down;
+    let sampling_enabled =
+        is_league_focused.load(Ordering::Relaxed) && hold_enabled.load(Ordering::Relaxed);
+    let raw_key_down = sampling_enabled && unsafe { GetAsyncKeyState(i32::from(VK_TAB)) } < 0;
+    if let Some(edge) = tab.step(sampling_enabled, raw_key_down) {
         on_hotkey(edge);
     }
 }
@@ -487,6 +482,102 @@ fn register(id: i32, modifiers: u32, vk: u32, chord: &str) {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TabKeyState {
+    #[default]
+    Released,
+    Held,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl TabKeyState {
+    fn step(&mut self, sampling_enabled: bool, raw_key_down: bool) -> Option<AppHotkey> {
+        if !sampling_enabled {
+            return match self {
+                Self::Held => {
+                    *self = Self::Released;
+                    Some(AppHotkey::HoldTabUp)
+                }
+                Self::Released => None,
+            };
+        }
+        let was_held = matches!(*self, Self::Held);
+        let edge = tab_transition(was_held, raw_key_down);
+        if edge.is_some() {
+            *self = if raw_key_down {
+                Self::Held
+            } else {
+                Self::Released
+            };
+        }
+        edge
+    }
+}
+
+/// Live overlay chord. Down arrives from `WM_HOTKEY`; up is polled because
+/// `RegisterHotKey` does not report key release.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HoldKeyState {
+    #[default]
+    Released,
+    Held,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl HoldKeyState {
+    fn is_held(self) -> bool {
+        matches!(self, Self::Held)
+    }
+
+    fn press(&mut self) -> Option<AppHotkey> {
+        match self {
+            Self::Released => {
+                *self = Self::Held;
+                Some(AppHotkey::LiveOverlayDown)
+            }
+            Self::Held => None,
+        }
+    }
+
+    fn poll_release(&mut self, still_down: bool) -> Option<AppHotkey> {
+        match (*self, still_down) {
+            (Self::Held, false) => {
+                *self = Self::Released;
+                Some(AppHotkey::LiveOverlayUp)
+            }
+            (Self::Released, _) | (Self::Held, true) => None,
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerWaitMode {
+    Idle,
+    /// 16ms poll while Tab sampling is on, or while the live chord is held.
+    Sampling,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ListenerWaitMode {
+    fn from_flags(sample_tab: bool, live_held: bool) -> Self {
+        if sample_tab || live_held {
+            Self::Sampling
+        } else {
+            Self::Idle
+        }
+    }
+
+    fn timeout_ms(self) -> u32 {
+        match self {
+            Self::Sampling => TAB_POLL_MS,
+            Self::Idle => IDLE_WAIT_MS,
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn tab_transition(was_down: bool, is_down: bool) -> Option<AppHotkey> {
     match (was_down, is_down) {
         (false, true) => Some(AppHotkey::HoldTabDown),
@@ -503,7 +594,10 @@ mod tests {
 
     use yumyum_core::AppHotkey;
 
-    use super::{spawn_hotkey_listener, tab_transition};
+    use super::{
+        HoldKeyState, IDLE_WAIT_MS, ListenerWaitMode, TAB_POLL_MS, TabKeyState,
+        spawn_hotkey_listener, tab_transition,
+    };
 
     struct ThreadExit(Arc<AtomicBool>);
 
@@ -559,6 +653,63 @@ mod tests {
     }
 
     #[test]
+    fn tab_key_state_emits_edges_and_releases_when_sampling_stops() {
+        let mut tab = TabKeyState::default();
+        assert_eq!(tab, TabKeyState::Released);
+        assert_eq!(tab.step(true, false), None);
+        assert_eq!(tab, TabKeyState::Released);
+        assert_eq!(tab.step(true, true), Some(AppHotkey::HoldTabDown));
+        assert_eq!(tab, TabKeyState::Held);
+        assert_eq!(tab.step(true, true), None);
+        assert_eq!(tab.step(true, false), Some(AppHotkey::HoldTabUp));
+        assert_eq!(tab, TabKeyState::Released);
+        assert_eq!(tab.step(true, false), None);
+
+        assert_eq!(tab.step(true, true), Some(AppHotkey::HoldTabDown));
+        assert_eq!(tab.step(false, true), Some(AppHotkey::HoldTabUp));
+        assert_eq!(tab, TabKeyState::Released);
+        assert_eq!(tab.step(false, true), None);
+        assert_eq!(tab.step(false, false), None);
+    }
+
+    #[test]
+    fn live_hold_key_presses_once_and_releases_when_the_chord_lifts() {
+        let mut live = HoldKeyState::default();
+        assert_eq!(live, HoldKeyState::Released);
+        assert!(!live.is_held());
+        assert_eq!(live.press(), Some(AppHotkey::LiveOverlayDown));
+        assert!(live.is_held());
+        assert_eq!(live.press(), None);
+        assert_eq!(live.poll_release(true), None);
+        assert!(live.is_held());
+        assert_eq!(live.poll_release(false), Some(AppHotkey::LiveOverlayUp));
+        assert_eq!(live, HoldKeyState::Released);
+        assert_eq!(live.poll_release(false), None);
+    }
+
+    #[test]
+    fn listener_waits_forever_until_tab_sampling_or_the_live_chord_is_held() {
+        assert_eq!(
+            ListenerWaitMode::from_flags(false, false),
+            ListenerWaitMode::Idle
+        );
+        assert_eq!(ListenerWaitMode::Idle.timeout_ms(), IDLE_WAIT_MS);
+        assert_eq!(
+            ListenerWaitMode::from_flags(true, false),
+            ListenerWaitMode::Sampling
+        );
+        assert_eq!(
+            ListenerWaitMode::from_flags(false, true),
+            ListenerWaitMode::Sampling
+        );
+        assert_eq!(
+            ListenerWaitMode::from_flags(true, true),
+            ListenerWaitMode::Sampling
+        );
+        assert_eq!(ListenerWaitMode::Sampling.timeout_ms(), TAB_POLL_MS);
+    }
+
+    #[test]
     fn hotkey_listener_samples_tab_poll_then_joins() {
         let _lock = hotkey_test_lock();
         let exited = Arc::new(AtomicBool::new(false));
@@ -570,7 +721,7 @@ mod tests {
                 let _hold_flag = &flag;
             });
 
-        // Both flags start true, so the listener is on the 35ms tab cadence.
+        // Both flags start true, so the listener is on the 16ms tab cadence.
         thread_sleep_ms(90);
         focused.store(false, Ordering::Relaxed);
         hold.store(false, Ordering::Relaxed);

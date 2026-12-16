@@ -426,7 +426,7 @@ impl ProfileModel {
             .as_deref()
             .and_then(|id| app.match_details.get(id))
             .cloned();
-        let (icons, expanded_item_labels) = match app.current_profile.as_ref() {
+        let (icons, expanded_item_labels) = match app.profile.data() {
             Some(profile) => {
                 let catalog = app
                     .champ_catalog
@@ -444,11 +444,13 @@ impl ProfileModel {
             }
             None => (None, FxHashMap::default()),
         };
-        let match_detail_loading =
-            app.expanded_match_id.is_some() && app.match_detail_loading == app.expanded_match_id;
-        let dashboard = app
-            .current_profile
+        let match_detail_loading = app
+            .expanded_match_id
             .as_ref()
+            .is_some_and(|id| app.match_detail.is_loading_match(id));
+        let dashboard = app
+            .profile
+            .data()
             .map(|profile| app.profile_dashboard(&profile.riot_id));
         Self {
             queue_filter: app.profile_queue_filter,
@@ -457,10 +459,10 @@ impl ProfileModel {
             expanded_match_tab: app.expanded_match_tab,
             expanded_match_detail: expanded_detail,
             match_detail_loading,
-            match_detail_error: app.match_detail_error.clone(),
-            loading: app.profile_loading,
-            error: app.profile_error.clone(),
-            profile: app.current_profile.clone(),
+            match_detail_error: app.match_detail.error().map(str::to_string),
+            loading: app.profile.is_loading(),
+            error: app.profile.error().map(str::to_string),
+            profile: app.profile.data().cloned(),
             dashboard,
             history: app.lp_history.clone(),
             icons,

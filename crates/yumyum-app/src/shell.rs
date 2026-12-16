@@ -20,7 +20,7 @@ use yumyum_win32::{
     set_overlay_visible,
 };
 
-use crate::overlay_layout::{OverlayCalibration, overlay_frames};
+use crate::overlay_layout::{OverlayCalibration, OverlayFrame, overlay_frames};
 use crate::state::{AppEvent, AppState, should_hibernate, should_restore_main};
 use crate::ui::{
     BENCHMARK_OVERLAY_HEIGHT, BENCHMARK_OVERLAY_WIDTH, BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH,
@@ -86,7 +86,7 @@ pub(crate) fn launch(args: LaunchArgs) {
 
 struct AppShell {
     state: Entity<AppState>,
-    main_window: Option<WindowHandle<MainWindowView>>,
+    main_window: MainWindowState<WindowHandle<MainWindowView>>,
     #[allow(dead_code)]
     hotkeys: HotkeyHandle,
     #[allow(dead_code)]
@@ -100,16 +100,7 @@ struct AppShell {
     trinket_hwnd: Arc<AtomicIsize>,
     benchmark_hwnd: Arc<AtomicIsize>,
     live_hwnd: Arc<AtomicIsize>,
-    rect_key: Option<RectKey>,
-    gold_shown: bool,
-    build_shown: bool,
-    skill_shown: bool,
-    trinket_shown: bool,
-    benchmark_shown: bool,
-    live_shown: bool,
-    opening_main: bool,
-    want_main: bool,
-    hibernated: bool,
+    overlay_sync: OverlaySyncState,
     seen_phase: GameflowPhase,
     seen_toggle: u64,
     seen_hibernate: u64,
@@ -117,7 +108,7 @@ struct AppShell {
     subscription: Option<Subscription>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RectKey {
     anchor_left: i32,
     anchor_top: i32,
@@ -153,7 +144,7 @@ impl AppShell {
         let seen_hibernate = state.read(cx).hibernate_request();
         let mut shell = Self {
             state: state.clone(),
-            main_window: None,
+            main_window: MainWindowState::Closed(CloseReason::UserClosed),
             hotkeys: platform.hotkeys,
             tracker: platform.tracker,
             is_league_focused: platform.is_league_focused,
@@ -165,16 +156,7 @@ impl AppShell {
             trinket_hwnd: Arc::new(AtomicIsize::new(0)),
             benchmark_hwnd: Arc::new(AtomicIsize::new(0)),
             live_hwnd: Arc::new(AtomicIsize::new(0)),
-            rect_key: None,
-            gold_shown: false,
-            build_shown: false,
-            skill_shown: false,
-            trinket_shown: false,
-            benchmark_shown: false,
-            live_shown: false,
-            opening_main: false,
-            want_main: false,
-            hibernated: false,
+            overlay_sync: OverlaySyncState::Unpositioned,
             seen_phase,
             seen_toggle,
             seen_hibernate,
@@ -252,13 +234,21 @@ impl AppShell {
         if phase != self.seen_phase {
             let previous = self.seen_phase;
             self.seen_phase = phase;
-            if should_hibernate(phase, previous, hibernate_enabled) {
-                tracing::info!("hibernating the main window for the match");
-                self.close_main(cx, true);
-            } else if should_restore_main(phase) && self.hibernated {
-                tracing::info!("restoring the main window");
-                self.hibernated = false;
-                self.open_main(cx);
+            match main_phase_action(
+                phase,
+                previous,
+                hibernate_enabled,
+                self.main_window.is_hibernated(),
+            ) {
+                MainPhaseAction::Hibernate => {
+                    tracing::info!("hibernating the main window for the match");
+                    self.close_main(cx, true);
+                }
+                MainPhaseAction::Restore => {
+                    tracing::info!("restoring the main window");
+                    self.open_main(cx);
+                }
+                MainPhaseAction::Ignore => {}
             }
         }
         self.poke_hotkeys(focused, hold);
@@ -274,27 +264,23 @@ impl AppShell {
     }
 
     fn toggle_main(&mut self, cx: &mut Context<Self>) {
-        if self.main_window.is_some() || self.opening_main {
-            let (in_game, enabled) = {
-                let state = self.state.read(cx);
-                (
-                    state.gameflow_phase == GameflowPhase::InProgress,
-                    state.config.hibernate_main_window_in_game,
-                )
-            };
-            self.close_main(cx, in_game && enabled);
-        } else {
-            self.open_main(cx);
+        match self.main_window.toggle_decision() {
+            ToggleDecision::Close => {
+                let hibernate = {
+                    let state = self.state.read(cx);
+                    state.gameflow_phase == GameflowPhase::InProgress
+                        && state.config.hibernate_main_window_in_game
+                };
+                self.close_main(cx, hibernate);
+            }
+            ToggleDecision::Open => self.open_main(cx),
         }
     }
 
     fn open_main(&mut self, cx: &mut Context<Self>) {
-        self.want_main = true;
-        self.hibernated = false;
-        if self.main_window.is_some() || self.opening_main {
+        if !self.main_window.request_open() {
             return;
         }
-        self.opening_main = true;
         let suppress = Arc::new(AtomicBool::new(false));
         self.suppress_quit = Arc::clone(&suppress);
         let state = self.state.clone();
@@ -306,18 +292,18 @@ impl AppShell {
         cx.spawn(async move |this, async_cx| {
             let result = opened.await;
             this.update(async_cx, |shell, cx| {
-                shell.opening_main = false;
                 match result {
-                    Ok(handle) => {
-                        shell.main_window = Some(handle);
-                        if shell.want_main {
-                            cx.activate(true);
-                        } else {
-                            let hibernate = shell.hibernated;
-                            shell.close_main(cx, hibernate);
+                    Ok(handle) => match shell.main_window.on_open_succeeded(handle) {
+                        OpenOutcome::Activate => cx.activate(true),
+                        OpenOutcome::CloseImmediately(handle) => {
+                            shell.suppress_quit.store(true, Ordering::Relaxed);
+                            shell.remove_main_window(cx, handle);
                         }
+                    },
+                    Err(err) => {
+                        tracing::error!("main window failed to open: {err:#}");
+                        shell.main_window.on_open_failed();
                     }
-                    Err(err) => tracing::error!("main window failed to open: {err:#}"),
                 }
                 shell.sync_overlays(cx);
             })
@@ -327,12 +313,19 @@ impl AppShell {
     }
 
     fn close_main(&mut self, cx: &mut Context<Self>, hibernate: bool) {
-        self.want_main = false;
-        self.hibernated = hibernate;
+        let reason = if hibernate {
+            CloseReason::Hibernated
+        } else {
+            CloseReason::UserClosed
+        };
         self.suppress_quit.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.main_window.take()
-            && let Err(err) = handle.update(cx, |_, window, _| window.remove_window())
-        {
+        if let Some(handle) = self.main_window.request_close(reason) {
+            self.remove_main_window(cx, handle);
+        }
+    }
+
+    fn remove_main_window(&self, cx: &mut Context<Self>, handle: WindowHandle<MainWindowView>) {
+        if let Err(err) = handle.update(cx, |_, window, _| window.remove_window()) {
             tracing::debug!("main window was already closed: {err:#}");
         }
     }
@@ -463,102 +456,35 @@ impl AppShell {
             };
             (state.overlay_plan(), cal)
         };
-        let gold_hwnd = self.gold_hwnd.load(Ordering::Acquire);
-        let build_hwnd = self.build_hwnd.load(Ordering::Acquire);
-        let skill_hwnd = self.skill_hwnd.load(Ordering::Acquire);
-        let trinket_hwnd = self.trinket_hwnd.load(Ordering::Acquire);
-        let benchmark_hwnd = self.benchmark_hwnd.load(Ordering::Acquire);
-        let live_hwnd = self.live_hwnd.load(Ordering::Acquire);
-        let key = rect_key(
-            plan.anchor,
-            [
-                gold_hwnd,
-                build_hwnd,
-                skill_hwnd,
-                trinket_hwnd,
-                benchmark_hwnd,
-                live_hwnd,
-            ],
-            &cal,
-        );
-        let mut ops: Vec<Win32OverlayOp> = Vec::new();
-        let frames = plan.anchor.map(|rect| overlay_frames(rect, &cal));
-        let surfaces = [
-            (gold_hwnd, plan.gold_show, frames.map(|frame| frame.gold)),
-            (build_hwnd, plan.build_show, frames.map(|frame| frame.build)),
-            (skill_hwnd, plan.skill_show, frames.map(|frame| frame.skill)),
-            (
-                trinket_hwnd,
-                plan.trinket_show,
-                frames.map(|frame| frame.trinket),
-            ),
-            (
-                benchmark_hwnd,
-                plan.benchmark_show,
-                frames.map(|frame| frame.benchmark),
-            ),
-            (live_hwnd, plan.live_show, frames.map(|frame| frame.live)),
+        let hwnds = [
+            self.gold_hwnd.load(Ordering::Acquire),
+            self.build_hwnd.load(Ordering::Acquire),
+            self.skill_hwnd.load(Ordering::Acquire),
+            self.trinket_hwnd.load(Ordering::Acquire),
+            self.benchmark_hwnd.load(Ordering::Acquire),
+            self.live_hwnd.load(Ordering::Acquire),
         ];
-        let shown = [
-            self.gold_shown,
-            self.build_shown,
-            self.skill_shown,
-            self.trinket_shown,
-            self.benchmark_shown,
-            self.live_shown,
+        let key = rect_key(plan.anchor, hwnds, &cal);
+        let built = plan.anchor.map(|rect| overlay_frames(rect, &cal));
+        let frames = [
+            built.map(|frame| frame.gold),
+            built.map(|frame| frame.build),
+            built.map(|frame| frame.skill),
+            built.map(|frame| frame.trinket),
+            built.map(|frame| frame.benchmark),
+            built.map(|frame| frame.live),
         ];
-        if self.rect_key != Some(key) {
-            self.rect_key = Some(key);
-            for (hwnd, visible, frame) in surfaces {
-                if hwnd == 0 {
-                    continue;
-                }
-                match frame {
-                    Some(frame) => ops.push(Win32OverlayOp::SetRect {
-                        hwnd,
-                        x: frame.x,
-                        y: frame.y,
-                        width: frame.width,
-                        height: frame.height,
-                        visible,
-                    }),
-                    None => ops.push(Win32OverlayOp::SetVisible {
-                        hwnd,
-                        visible: false,
-                    }),
-                }
-            }
-            let anchored = plan.anchor.is_some();
-            self.gold_shown = anchored && plan.gold_show;
-            self.build_shown = anchored && plan.build_show;
-            self.skill_shown = anchored && plan.skill_show;
-            self.trinket_shown = anchored && plan.trinket_show;
-            self.benchmark_shown = anchored && plan.benchmark_show;
-            self.live_shown = anchored && plan.live_show;
-        } else if plan.anchor.is_some() {
-            let wants = [
-                plan.gold_show,
-                plan.build_show,
-                plan.skill_show,
-                plan.trinket_show,
-                plan.benchmark_show,
-                plan.live_show,
-            ];
-            for (index, (hwnd, _, _)) in surfaces.into_iter().enumerate() {
-                if shown[index] != wants[index] && hwnd != 0 {
-                    ops.push(Win32OverlayOp::SetVisible {
-                        hwnd,
-                        visible: wants[index],
-                    });
-                }
-            }
-            self.gold_shown = plan.gold_show;
-            self.build_shown = plan.build_show;
-            self.skill_shown = plan.skill_show;
-            self.trinket_shown = plan.trinket_show;
-            self.benchmark_shown = plan.benchmark_show;
-            self.live_shown = plan.live_show;
-        }
+        let wants = [
+            plan.gold_show,
+            plan.build_show,
+            plan.skill_show,
+            plan.trinket_show,
+            plan.benchmark_show,
+            plan.live_show,
+        ];
+        let ops = self
+            .overlay_sync
+            .sync(key, plan.anchor.is_some(), hwnds, wants, frames);
         if !ops.is_empty() {
             // Execute Win32 SetWindowPos / ShowWindow outside any mutable `App`
             // borrow so synchronous WndProc callbacks do not re-enter RefCell.
@@ -572,6 +498,7 @@ impl AppShell {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Win32OverlayOp {
     SetRect {
         hwnd: isize,
@@ -737,5 +664,684 @@ fn capture_overlay_hwnd(window: &Window, hwnd_slot: &AtomicIsize) {
     };
     if let RawWindowHandle::Win32(win32) = handle.as_raw() {
         hwnd_slot.store(win32.hwnd.get(), Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseReason {
+    UserClosed,
+    Hibernated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingOpenGoal {
+    KeepOpen,
+    CloseOnReady(CloseReason),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MainWindowState<H> {
+    Closed(CloseReason),
+    Opening { goal: PendingOpenGoal },
+    Open(H),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpenOutcome<H> {
+    Activate,
+    CloseImmediately(H),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToggleDecision {
+    Close,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainPhaseAction {
+    Hibernate,
+    Restore,
+    Ignore,
+}
+
+impl<H> MainWindowState<H> {
+    /// `true` when the caller should spawn a window.
+    ///
+    /// A close that is already in flight is flipped back to [`PendingOpenGoal::KeepOpen`]
+    /// without a second spawn.
+    fn request_open(&mut self) -> bool {
+        match self {
+            Self::Closed(_) => {
+                *self = Self::Opening {
+                    goal: PendingOpenGoal::KeepOpen,
+                };
+                true
+            }
+            Self::Opening {
+                goal: goal @ PendingOpenGoal::CloseOnReady(_),
+            } => {
+                *goal = PendingOpenGoal::KeepOpen;
+                false
+            }
+            Self::Opening {
+                goal: PendingOpenGoal::KeepOpen,
+            }
+            | Self::Open(_) => false,
+        }
+    }
+
+    /// Returns the handle the caller must close, when a live window exists.
+    fn request_close(&mut self, reason: CloseReason) -> Option<H> {
+        match std::mem::replace(self, Self::Closed(reason)) {
+            Self::Open(handle) => Some(handle),
+            Self::Opening { .. } => {
+                *self = Self::Opening {
+                    goal: PendingOpenGoal::CloseOnReady(reason),
+                };
+                None
+            }
+            Self::Closed(_) => None,
+        }
+    }
+
+    fn on_open_succeeded(&mut self, handle: H) -> OpenOutcome<H> {
+        let goal = match self {
+            Self::Opening { goal } => *goal,
+            Self::Closed(_) | Self::Open(_) => return OpenOutcome::CloseImmediately(handle),
+        };
+        match goal {
+            PendingOpenGoal::KeepOpen => {
+                *self = Self::Open(handle);
+                OpenOutcome::Activate
+            }
+            PendingOpenGoal::CloseOnReady(reason) => {
+                *self = Self::Closed(reason);
+                OpenOutcome::CloseImmediately(handle)
+            }
+        }
+    }
+
+    fn on_open_failed(&mut self) {
+        let reason = match self {
+            Self::Opening {
+                goal: PendingOpenGoal::CloseOnReady(reason),
+            } => *reason,
+            Self::Opening {
+                goal: PendingOpenGoal::KeepOpen,
+            } => CloseReason::UserClosed,
+            Self::Closed(_) | Self::Open(_) => return,
+        };
+        *self = Self::Closed(reason);
+    }
+
+    fn is_hibernated(&self) -> bool {
+        matches!(
+            self,
+            Self::Closed(CloseReason::Hibernated)
+                | Self::Opening {
+                    goal: PendingOpenGoal::CloseOnReady(CloseReason::Hibernated),
+                }
+        )
+    }
+
+    fn is_open_or_opening(&self) -> bool {
+        matches!(self, Self::Open(_) | Self::Opening { .. })
+    }
+
+    fn toggle_decision(&self) -> ToggleDecision {
+        if self.is_open_or_opening() {
+            ToggleDecision::Close
+        } else {
+            ToggleDecision::Open
+        }
+    }
+}
+
+fn main_phase_action(
+    phase: GameflowPhase,
+    previous: GameflowPhase,
+    hibernate_enabled: bool,
+    hibernated: bool,
+) -> MainPhaseAction {
+    if should_hibernate(phase, previous, hibernate_enabled) {
+        MainPhaseAction::Hibernate
+    } else if should_restore_main(phase) && hibernated {
+        MainPhaseAction::Restore
+    } else {
+        MainPhaseAction::Ignore
+    }
+}
+
+/// Gold, build, skill, trinket, benchmark, and the live roster overlay.
+const OVERLAY_SURFACES: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlaySyncState {
+    Unpositioned,
+    Positioned {
+        key: RectKey,
+        visible: [bool; OVERLAY_SURFACES],
+    },
+}
+
+impl OverlaySyncState {
+    fn sync(
+        &mut self,
+        key: RectKey,
+        anchored: bool,
+        hwnds: [isize; OVERLAY_SURFACES],
+        wants: [bool; OVERLAY_SURFACES],
+        frames: [Option<OverlayFrame>; OVERLAY_SURFACES],
+    ) -> Vec<Win32OverlayOp> {
+        match *self {
+            Self::Positioned {
+                key: current,
+                visible,
+            } if current == key && anchored => {
+                let ops = diff_overlay_visibility(visible, hwnds, wants);
+                *self = Self::Positioned {
+                    key,
+                    visible: wants,
+                };
+                ops
+            }
+            Self::Positioned { key: current, .. } if current == key => Vec::new(),
+            Self::Unpositioned | Self::Positioned { .. } => {
+                let ops = place_overlays(hwnds, wants, frames);
+                *self = Self::Positioned {
+                    key,
+                    visible: wants.map(|want| anchored && want),
+                };
+                ops
+            }
+        }
+    }
+}
+
+fn diff_overlay_visibility(
+    shown: [bool; OVERLAY_SURFACES],
+    hwnds: [isize; OVERLAY_SURFACES],
+    wants: [bool; OVERLAY_SURFACES],
+) -> Vec<Win32OverlayOp> {
+    let mut ops = Vec::new();
+    for ((hwnd, was_visible), want) in hwnds.into_iter().zip(shown).zip(wants) {
+        if hwnd != 0 && was_visible != want {
+            ops.push(Win32OverlayOp::SetVisible {
+                hwnd,
+                visible: want,
+            });
+        }
+    }
+    ops
+}
+
+fn place_overlays(
+    hwnds: [isize; OVERLAY_SURFACES],
+    wants: [bool; OVERLAY_SURFACES],
+    frames: [Option<OverlayFrame>; OVERLAY_SURFACES],
+) -> Vec<Win32OverlayOp> {
+    let mut ops = Vec::new();
+    for ((hwnd, frame), want) in hwnds.into_iter().zip(frames).zip(wants) {
+        if hwnd == 0 {
+            continue;
+        }
+        ops.push(match frame {
+            Some(placed) => Win32OverlayOp::SetRect {
+                hwnd,
+                x: placed.x,
+                y: placed.y,
+                width: placed.width,
+                height: placed.height,
+                visible: want,
+            },
+            None => Win32OverlayOp::SetVisible {
+                hwnd,
+                visible: false,
+            },
+        });
+    }
+    ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn closed() -> MainWindowState<u32> {
+        MainWindowState::Closed(CloseReason::UserClosed)
+    }
+
+    fn anchor_at(left: i32) -> yumyum_core::LeagueWindowRect {
+        yumyum_core::LeagueWindowRect {
+            left,
+            top: 20,
+            width: 1920,
+            height: 1080,
+            is_foreground: true,
+        }
+    }
+
+    fn frame(x: i32) -> OverlayFrame {
+        OverlayFrame {
+            x,
+            y: 8,
+            width: 40,
+            height: 24,
+        }
+    }
+
+    fn frames(xs: [i32; OVERLAY_SURFACES]) -> [Option<OverlayFrame>; OVERLAY_SURFACES] {
+        [
+            Some(frame(xs[0])),
+            Some(frame(xs[1])),
+            Some(frame(xs[2])),
+            Some(frame(xs[3])),
+            Some(frame(xs[4])),
+            Some(frame(xs[5])),
+        ]
+    }
+
+    #[test]
+    fn main_window_opens_closes_and_opens_again() {
+        let mut state = closed();
+        assert_eq!(state.toggle_decision(), ToggleDecision::Open);
+        assert!(state.request_open());
+        assert!(!state.request_open());
+        assert_eq!(
+            state,
+            MainWindowState::Opening {
+                goal: PendingOpenGoal::KeepOpen,
+            }
+        );
+        assert_eq!(state.on_open_succeeded(7), OpenOutcome::Activate);
+        assert_eq!(state, MainWindowState::Open(7));
+        assert_eq!(state.toggle_decision(), ToggleDecision::Close);
+        assert!(!state.is_hibernated());
+
+        assert_eq!(state.request_close(CloseReason::UserClosed), Some(7));
+        assert_eq!(state, MainWindowState::Closed(CloseReason::UserClosed));
+        assert_eq!(state.toggle_decision(), ToggleDecision::Open);
+        assert!(!state.is_open_or_opening());
+
+        assert!(state.request_open());
+        assert_eq!(state.on_open_succeeded(8), OpenOutcome::Activate);
+        assert_eq!(state, MainWindowState::Open(8));
+    }
+
+    #[test]
+    fn close_while_opening_covers_user_close_and_hibernate() {
+        let mut state = closed();
+        assert!(state.request_open());
+        assert_eq!(state.request_close(CloseReason::UserClosed), None);
+        assert!(state.is_open_or_opening());
+        assert!(!state.is_hibernated());
+        assert_eq!(
+            state,
+            MainWindowState::Opening {
+                goal: PendingOpenGoal::CloseOnReady(CloseReason::UserClosed),
+            }
+        );
+        assert_eq!(state.on_open_succeeded(1), OpenOutcome::CloseImmediately(1));
+        assert_eq!(state, MainWindowState::Closed(CloseReason::UserClosed));
+
+        assert!(state.request_open());
+        assert_eq!(state.request_close(CloseReason::Hibernated), None);
+        assert!(state.is_hibernated());
+        assert_eq!(state.toggle_decision(), ToggleDecision::Close);
+        state.on_open_failed();
+        assert_eq!(state, MainWindowState::Closed(CloseReason::Hibernated));
+        assert!(state.is_hibernated());
+        assert!(!state.is_open_or_opening());
+    }
+
+    #[test]
+    fn reopen_while_close_is_in_flight_keeps_the_pending_window() {
+        let mut state = closed();
+        assert!(state.request_open());
+        assert_eq!(state.request_close(CloseReason::Hibernated), None);
+        assert!(state.is_hibernated());
+        assert!(!state.request_open());
+        assert!(!state.is_hibernated());
+        assert_eq!(
+            state,
+            MainWindowState::Opening {
+                goal: PendingOpenGoal::KeepOpen,
+            }
+        );
+        assert_eq!(state.on_open_succeeded(4), OpenOutcome::Activate);
+        assert_eq!(state, MainWindowState::Open(4));
+    }
+
+    #[test]
+    fn open_failure_settles_to_closed() {
+        let mut state = closed();
+        assert!(state.request_open());
+        state.on_open_failed();
+        assert_eq!(state, MainWindowState::Closed(CloseReason::UserClosed));
+        assert!(!state.is_hibernated());
+
+        let mut stray = MainWindowState::Open(3);
+        assert_eq!(stray.on_open_succeeded(9), OpenOutcome::CloseImmediately(9));
+        assert_eq!(stray, MainWindowState::Open(3));
+        stray.on_open_failed();
+        assert_eq!(stray, MainWindowState::Open(3));
+    }
+
+    #[test]
+    fn hibernate_restores_on_end_of_game_and_idle() {
+        let mut state = closed();
+        assert!(state.request_open());
+        assert_eq!(state.on_open_succeeded(1), OpenOutcome::Activate);
+        assert_eq!(
+            main_phase_action(
+                GameflowPhase::InProgress,
+                GameflowPhase::GameStart,
+                true,
+                state.is_hibernated(),
+            ),
+            MainPhaseAction::Hibernate
+        );
+        assert_eq!(state.request_close(CloseReason::Hibernated), Some(1));
+        assert!(state.is_hibernated());
+
+        assert_eq!(
+            main_phase_action(
+                GameflowPhase::EndOfGame,
+                GameflowPhase::WaitingForStats,
+                true,
+                state.is_hibernated(),
+            ),
+            MainPhaseAction::Restore
+        );
+        assert_eq!(
+            main_phase_action(
+                GameflowPhase::None,
+                GameflowPhase::EndOfGame,
+                true,
+                state.is_hibernated(),
+            ),
+            MainPhaseAction::Restore
+        );
+        assert_eq!(
+            main_phase_action(
+                GameflowPhase::EndOfGame,
+                GameflowPhase::InProgress,
+                true,
+                false,
+            ),
+            MainPhaseAction::Ignore
+        );
+        assert_eq!(
+            main_phase_action(
+                GameflowPhase::WaitingForStats,
+                GameflowPhase::InProgress,
+                true,
+                true,
+            ),
+            MainPhaseAction::Ignore
+        );
+        assert_eq!(
+            main_phase_action(
+                GameflowPhase::InProgress,
+                GameflowPhase::InProgress,
+                true,
+                false,
+            ),
+            MainPhaseAction::Ignore
+        );
+        assert_eq!(
+            main_phase_action(
+                GameflowPhase::InProgress,
+                GameflowPhase::Lobby,
+                false,
+                false,
+            ),
+            MainPhaseAction::Ignore
+        );
+
+        assert!(state.request_open());
+        assert!(!state.is_hibernated());
+        assert_eq!(state.on_open_succeeded(2), OpenOutcome::Activate);
+
+        assert_eq!(state.request_close(CloseReason::UserClosed), Some(2));
+        assert_eq!(state.request_close(CloseReason::Hibernated), None);
+        assert!(state.is_hibernated());
+        assert_eq!(state.toggle_decision(), ToggleDecision::Open);
+    }
+
+    #[test]
+    fn toggle_closes_an_open_or_opening_window_and_opens_a_closed_one() {
+        let mut state = closed();
+        assert_eq!(state.toggle_decision(), ToggleDecision::Open);
+        assert!(state.request_open());
+        assert_eq!(state.toggle_decision(), ToggleDecision::Close);
+        assert_eq!(state.request_close(CloseReason::UserClosed), None);
+        assert_eq!(state.toggle_decision(), ToggleDecision::Close);
+        assert_eq!(state.on_open_succeeded(9), OpenOutcome::CloseImmediately(9));
+        assert_eq!(state.toggle_decision(), ToggleDecision::Open);
+
+        assert!(state.request_open());
+        assert_eq!(state.on_open_succeeded(3), OpenOutcome::Activate);
+        assert_eq!(state.toggle_decision(), ToggleDecision::Close);
+        assert_eq!(state.request_close(CloseReason::Hibernated), Some(3));
+        assert_eq!(state.toggle_decision(), ToggleDecision::Open);
+    }
+
+    #[test]
+    fn overlay_sync_places_on_first_anchor_and_skips_missing_hwnds() {
+        let hwnds = [0, 2, 0, 4, 0, 8];
+        let wants = [true, false, true, true, false, true];
+        let key = rect_key(Some(anchor_at(10)), hwnds, &OverlayCalibration::default());
+        let mut sync = OverlaySyncState::Unpositioned;
+        let ops = sync.sync(key, true, hwnds, wants, frames([1, 2, 3, 4, 5, 6]));
+        assert_eq!(
+            ops,
+            vec![
+                Win32OverlayOp::SetRect {
+                    hwnd: 2,
+                    x: 2,
+                    y: 8,
+                    width: 40,
+                    height: 24,
+                    visible: false,
+                },
+                Win32OverlayOp::SetRect {
+                    hwnd: 4,
+                    x: 4,
+                    y: 8,
+                    width: 40,
+                    height: 24,
+                    visible: true,
+                },
+                Win32OverlayOp::SetRect {
+                    hwnd: 8,
+                    x: 6,
+                    y: 8,
+                    width: 40,
+                    height: 24,
+                    visible: true,
+                },
+            ]
+        );
+        assert_eq!(
+            sync,
+            OverlaySyncState::Positioned {
+                key,
+                visible: wants,
+            }
+        );
+    }
+
+    #[test]
+    fn overlay_sync_visibility_only_diff_keeps_the_rect() {
+        let hwnds = [1, 2, 3, 4, 5, 0];
+        let key = rect_key(Some(anchor_at(10)), hwnds, &OverlayCalibration::default());
+        let mut sync = OverlaySyncState::Unpositioned;
+        let initial = [true, false, true, false, true, false];
+        let _ = sync.sync(key, true, hwnds, initial, frames([1, 2, 3, 4, 5, 6]));
+
+        let wants = [false, false, true, true, true, false];
+        let ops = sync.sync(key, true, hwnds, wants, frames([9, 9, 9, 9, 9, 9]));
+        assert_eq!(
+            ops,
+            vec![
+                Win32OverlayOp::SetVisible {
+                    hwnd: 1,
+                    visible: false,
+                },
+                Win32OverlayOp::SetVisible {
+                    hwnd: 4,
+                    visible: true,
+                },
+            ]
+        );
+        assert_eq!(
+            sync,
+            OverlaySyncState::Positioned {
+                key,
+                visible: wants,
+            }
+        );
+
+        let zero_hwnds = [0, 2, 3, 4, 5, 0];
+        let next = [true, false, true, false, true, false];
+        let ops = sync.sync(key, true, zero_hwnds, next, frames([1, 2, 3, 4, 5, 6]));
+        assert_eq!(
+            ops,
+            vec![Win32OverlayOp::SetVisible {
+                hwnd: 4,
+                visible: false,
+            }]
+        );
+        assert_eq!(sync, OverlaySyncState::Positioned { key, visible: next });
+    }
+
+    #[test]
+    fn overlay_sync_hides_when_the_anchor_is_lost_and_stays_idle() {
+        let hwnds = [1, 2, 3, 4, 5, 0];
+        let cal = OverlayCalibration::default();
+        let key = rect_key(Some(anchor_at(10)), hwnds, &cal);
+        let mut sync = OverlaySyncState::Unpositioned;
+        let wants = [true, true, false, true, false, false];
+        let _ = sync.sync(key, true, hwnds, wants, frames([1, 2, 3, 4, 5, 6]));
+
+        let lost = rect_key(None, hwnds, &cal);
+        let ops = sync.sync(lost, false, hwnds, wants, [None; OVERLAY_SURFACES]);
+        assert_eq!(
+            ops,
+            vec![
+                Win32OverlayOp::SetVisible {
+                    hwnd: 1,
+                    visible: false,
+                },
+                Win32OverlayOp::SetVisible {
+                    hwnd: 2,
+                    visible: false,
+                },
+                Win32OverlayOp::SetVisible {
+                    hwnd: 3,
+                    visible: false,
+                },
+                Win32OverlayOp::SetVisible {
+                    hwnd: 4,
+                    visible: false,
+                },
+                Win32OverlayOp::SetVisible {
+                    hwnd: 5,
+                    visible: false,
+                },
+            ]
+        );
+        assert_eq!(
+            sync,
+            OverlaySyncState::Positioned {
+                key: lost,
+                visible: [false; OVERLAY_SURFACES],
+            }
+        );
+
+        let again = sync.sync(lost, false, hwnds, wants, [None; OVERLAY_SURFACES]);
+        assert!(again.is_empty());
+        assert_eq!(
+            sync,
+            OverlaySyncState::Positioned {
+                key: lost,
+                visible: [false; OVERLAY_SURFACES],
+            }
+        );
+    }
+
+    #[test]
+    fn overlay_sync_recalibrates_when_the_position_key_changes() {
+        let hwnds = [5, 6, 7, 8, 9, 0];
+        let wants = [true, false, true, false, true, false];
+        let mut cal = OverlayCalibration::default();
+        let key = rect_key(Some(anchor_at(0)), hwnds, &cal);
+        let mut sync = OverlaySyncState::Unpositioned;
+        let _ = sync.sync(key, true, hwnds, wants, frames([1, 2, 3, 4, 5, 6]));
+
+        cal.scoreboard_offset_x = 14;
+        let recalibrated = rect_key(Some(anchor_at(0)), hwnds, &cal);
+        assert_ne!(key, recalibrated);
+        let ops = sync.sync(
+            recalibrated,
+            true,
+            hwnds,
+            wants,
+            frames([11, 12, 13, 14, 15, 16]),
+        );
+        assert_eq!(
+            ops,
+            vec![
+                Win32OverlayOp::SetRect {
+                    hwnd: 5,
+                    x: 11,
+                    y: 8,
+                    width: 40,
+                    height: 24,
+                    visible: true,
+                },
+                Win32OverlayOp::SetRect {
+                    hwnd: 6,
+                    x: 12,
+                    y: 8,
+                    width: 40,
+                    height: 24,
+                    visible: false,
+                },
+                Win32OverlayOp::SetRect {
+                    hwnd: 7,
+                    x: 13,
+                    y: 8,
+                    width: 40,
+                    height: 24,
+                    visible: true,
+                },
+                Win32OverlayOp::SetRect {
+                    hwnd: 8,
+                    x: 14,
+                    y: 8,
+                    width: 40,
+                    height: 24,
+                    visible: false,
+                },
+                Win32OverlayOp::SetRect {
+                    hwnd: 9,
+                    x: 15,
+                    y: 8,
+                    width: 40,
+                    height: 24,
+                    visible: true,
+                },
+            ]
+        );
+        assert_eq!(
+            sync,
+            OverlaySyncState::Positioned {
+                key: recalibrated,
+                visible: wants,
+            }
+        );
     }
 }

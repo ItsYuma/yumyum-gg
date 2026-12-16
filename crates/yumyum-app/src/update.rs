@@ -84,6 +84,113 @@ pub(crate) enum UpdatePhase {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadOutcome {
+    Stale,
+    ReadyToInstall {
+        path: PathBuf,
+        retry: Option<UpdateOffer>,
+    },
+    Failed,
+}
+
+/// Update check/download phase plus the request id that rejects stale replies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UpdateState {
+    phase: UpdatePhase,
+    request: u64,
+}
+
+impl UpdateState {
+    pub(crate) fn phase(&self) -> &UpdatePhase {
+        &self.phase
+    }
+
+    /// Starts a check unless a download or a non-preemptible check is already running.
+    /// A loud check replaces an in-flight quiet check and bumps the request id.
+    pub(crate) fn begin_check(&mut self, quiet: bool) -> Option<u64> {
+        let blocked = match &self.phase {
+            UpdatePhase::Downloading(_) | UpdatePhase::Checking { quiet: false } => true,
+            UpdatePhase::Checking { quiet: true } => quiet,
+            UpdatePhase::Idle | UpdatePhase::Ready(_) | UpdatePhase::Failed { .. } => false,
+        };
+        if blocked {
+            return None;
+        }
+        self.request = self.request.wrapping_add(1);
+        self.phase = UpdatePhase::Checking { quiet };
+        Some(self.request)
+    }
+
+    /// Applies a check result for `request`. Quiet failures return to idle.
+    pub(crate) fn finish_check(
+        &mut self,
+        request: u64,
+        result: Result<UpdateOffer, String>,
+    ) -> bool {
+        if request != self.request {
+            return false;
+        }
+        let quiet = matches!(self.phase, UpdatePhase::Checking { quiet: true });
+        match result {
+            Ok(offer) => self.phase = UpdatePhase::Ready(offer),
+            Err(_) if quiet => self.phase = UpdatePhase::Idle,
+            Err(message) => {
+                self.phase = UpdatePhase::Failed {
+                    message,
+                    retry: None,
+                };
+            }
+        }
+        true
+    }
+
+    /// Starts a download when the current phase can install.
+    pub(crate) fn begin_download(&mut self) -> Option<(u64, UpdateOffer)> {
+        if phase_busy(&self.phase) || !phase_can_install(&self.phase) {
+            return None;
+        }
+        let offer = phase_offer(&self.phase)?.clone();
+        self.request = self.request.wrapping_add(1);
+        self.phase = UpdatePhase::Downloading(offer.clone());
+        Some((self.request, offer))
+    }
+
+    /// Applies a download result. A successful path stays in `Downloading` until relaunch.
+    pub(crate) fn finish_download(
+        &mut self,
+        request: u64,
+        result: Result<PathBuf, String>,
+    ) -> DownloadOutcome {
+        if request != self.request {
+            return DownloadOutcome::Stale;
+        }
+        let retry = match &self.phase {
+            UpdatePhase::Downloading(offer) => Some(offer.clone()),
+            UpdatePhase::Idle
+            | UpdatePhase::Checking { .. }
+            | UpdatePhase::Ready(_)
+            | UpdatePhase::Failed { .. } => None,
+        };
+        match result {
+            Ok(path) => DownloadOutcome::ReadyToInstall { path, retry },
+            Err(message) => {
+                self.phase = UpdatePhase::Failed { message, retry };
+                DownloadOutcome::Failed
+            }
+        }
+    }
+
+    pub(crate) fn fail_relaunch(&mut self, message: String, retry: Option<UpdateOffer>) {
+        self.phase = UpdatePhase::Failed { message, retry };
+    }
+
+    pub(crate) fn note_error(&mut self, message: String) {
+        let retry = phase_offer(&self.phase).cloned();
+        self.phase = UpdatePhase::Failed { message, retry };
+    }
+}
+
 pub(crate) fn local_commit() -> &'static str {
     env!("YUMYUM_GIT_SHA")
 }
@@ -1055,5 +1162,108 @@ mod tests {
             digest,
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    fn sample_offer(status: UpdateStatus) -> UpdateOffer {
+        UpdateOffer {
+            status,
+            summary: "GitHub build".into(),
+            exe_url: "https://github.com/ItsYuma/yumyum-gg/releases/download/latest/yumyum-gg.exe"
+                .into(),
+            sha256: None,
+            sha256_url: None,
+            remote_commit: Some("abc123".into()),
+        }
+    }
+
+    #[test]
+    fn update_checks_reject_busy_work_and_let_a_loud_check_preempt_a_quiet_one() {
+        let mut state = UpdateState::default();
+        assert!(matches!(state.phase(), UpdatePhase::Idle));
+        let quiet = state.begin_check(true).expect("quiet check");
+        assert_eq!(quiet, 1);
+        assert!(state.begin_check(true).is_none());
+        let loud = state.begin_check(false).expect("loud replaces quiet");
+        assert_eq!(loud, 2);
+        assert!(matches!(
+            state.phase(),
+            UpdatePhase::Checking { quiet: false }
+        ));
+        assert!(state.begin_check(false).is_none());
+        assert!(state.begin_check(true).is_none());
+
+        state.finish_check(quiet, Ok(sample_offer(UpdateStatus::Available)));
+        assert!(
+            matches!(state.phase(), UpdatePhase::Checking { quiet: false }),
+            "stale quiet result must not clobber the loud check"
+        );
+        state.finish_check(loud, Err("offline".into()));
+        assert!(matches!(
+            state.phase(),
+            UpdatePhase::Failed { retry: None, .. }
+        ));
+
+        let again = state.begin_check(true).expect("retry");
+        assert!(!state.finish_check(loud, Err("late".into())));
+        state.finish_check(again, Err("still offline".into()));
+        assert!(matches!(state.phase(), UpdatePhase::Idle));
+
+        let ready = state.begin_check(false).expect("check");
+        state.finish_check(ready, Ok(sample_offer(UpdateStatus::UpToDate)));
+        assert!(matches!(
+            state.phase(),
+            UpdatePhase::Ready(offer) if offer.status == UpdateStatus::UpToDate
+        ));
+    }
+
+    #[test]
+    fn downloads_ignore_stale_results_and_keep_a_retry_offer_on_failure() {
+        let mut state = UpdateState::default();
+        assert!(state.begin_download().is_none());
+        let request = state.begin_check(false).expect("check");
+        let available = sample_offer(UpdateStatus::Available);
+        state.finish_check(request, Ok(available.clone()));
+        let (download, offer) = state.begin_download().expect("download");
+        assert_eq!(offer, available);
+        assert!(state.begin_download().is_none());
+        assert!(state.begin_check(false).is_none());
+        assert!(matches!(
+            state.finish_download(request, Ok(PathBuf::from("stale.exe"))),
+            DownloadOutcome::Stale
+        ));
+        assert!(matches!(state.phase(), UpdatePhase::Downloading(_)));
+
+        let path = PathBuf::from("yumyum-gg.exe");
+        match state.finish_download(download, Ok(path.clone())) {
+            DownloadOutcome::ReadyToInstall {
+                path: staged,
+                retry,
+            } => {
+                assert_eq!(staged, path);
+                assert_eq!(retry.as_ref(), Some(&available));
+                state.fail_relaunch("couldn't restart".into(), retry);
+            }
+            other => panic!("expected install path, got {other:?}"),
+        }
+        assert!(matches!(
+            state.phase(),
+            UpdatePhase::Failed { retry: Some(offer), .. } if offer.status == UpdateStatus::Available
+        ));
+
+        let (again, _) = state.begin_download().expect("retry download");
+        assert!(matches!(
+            state.finish_download(again, Err("disk full".into())),
+            DownloadOutcome::Failed
+        ));
+        assert!(matches!(
+            state.phase(),
+            UpdatePhase::Failed { retry: Some(_), .. }
+        ));
+
+        state.note_error("manual".into());
+        assert!(matches!(
+            state.phase(),
+            UpdatePhase::Failed { retry: Some(_), .. }
+        ));
     }
 }
