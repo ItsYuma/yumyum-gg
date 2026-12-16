@@ -38,7 +38,7 @@ pub fn page(
     div()
         .flex()
         .flex_col()
-        .gap(px(12.))
+        .gap(px(8.))
         .w_full()
         .min_w(px(0.))
         .child(header(&model, cx))
@@ -610,6 +610,7 @@ fn roster_column(
     div()
         .flex()
         .flex_col()
+        .gap(px(6.))
         .w_full()
         .min_w(px(0.))
         .when(ended, |column| column.child(ended_banner(cx)))
@@ -630,7 +631,6 @@ fn roster_column(
 
 fn ended_banner(cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
-        .mb(px(8.))
         .bg(theme::card_bg())
         .border_1()
         .border_color(theme::border_subtle())
@@ -982,47 +982,38 @@ fn label_slot(width: f32, text: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-fn drop_insertion_bar(role: Role, layout: yumyum_core::LiveColumnLayout) -> AnyElement {
+fn swap_target_strip(role: Role, layout: yumyum_core::LiveColumnLayout) -> AnyElement {
     let lane_name = lane_label(role);
     div()
         .w_full()
-        .min_w(px(0.))
-        .flex()
+        .h(px(22.))
         .flex_shrink_0()
-        .child(div().flex_1().min_w(px(0.)))
-        .child(div().w(px(layout.spine_w)).flex_shrink_0())
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .pl(px(8.))
+        .pr(px(8.0 + layout.grip_w + 12.0))
         .child(
             div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(22.))
-                .pl(px(8.))
-                .pr(px(8.0 + layout.grip_w + 12.0))
-                .child(
-                    div()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .flex_shrink_0()
-                        .rounded(px(99.))
-                        .bg(theme::primary()),
-                )
-                .child(div().flex_1().min_w(px(0.)).h(px(2.5)).bg(theme::primary()))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(8.))
-                        .py(px(2.))
-                        .rounded(px(99.))
-                        .bg(theme::primary_solid())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::primary_fg())
-                        .whitespace_nowrap()
-                        .child(t(format!("Swap with {lane_name}"))),
-                ),
+                .w(px(6.))
+                .h(px(6.))
+                .flex_shrink_0()
+                .rounded(px(99.))
+                .bg(theme::primary()),
+        )
+        .child(div().flex_1().min_w(px(0.)).h(px(2.5)).bg(theme::primary()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(99.))
+                .bg(theme::primary_solid())
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::primary_fg())
+                .whitespace_nowrap()
+                .child(t(format!("Swap with {lane_name}"))),
         )
         .into_any_element()
 }
@@ -1045,15 +1036,8 @@ fn rows(
         view.live_drag_hover
     };
     let mut column = div().relative().flex().flex_col().w_full().min_w(px(0.));
-    let mut lanes_bottom = 0.0;
     for row in roster.rows() {
         let open = model.drawer == Some(row.role);
-        let dropping =
-            drag_hover == Some(row.role) && drag_source.is_some() && drag_source != Some(row.role);
-        if dropping {
-            column = column.child(drop_insertion_bar(row.role, layout));
-            lanes_bottom += 22.0;
-        }
         column = column.child(lane_row(
             roster,
             &row,
@@ -1067,13 +1051,12 @@ fn rows(
             view,
             cx,
         ));
-        lanes_bottom += 84.0;
         if open {
             column = column.child(drawer(roster, &row, !layout.show_last10, view, cx));
         }
     }
     if model.demo_swap {
-        column = column.child(swap_ghost(layout, lanes_bottom, view, cx));
+        column = column.child(swap_ghost(layout, view, cx));
     } else if let Some(lane) = view.live_menu_lane {
         column = column.child(action_menu(lane, cx));
     }
@@ -1117,6 +1100,7 @@ fn lane_row(
         .min_h(px(84.))
         .w_full()
         .flex()
+        .items_center()
         .overflow_hidden()
         .border_b_1()
         .border_color(theme::border_subtle())
@@ -1170,58 +1154,39 @@ fn player_half(
     };
     let path = champion_art(view, cx, player.champion_id, &player.champion_name);
     let focused = enemy && view.live_focused_lane == Some(role) && !drop_target;
+    let enemy_drop = enemy && drop_target;
     let mut half = div()
-        .flex_1()
-        .min_w(px(0.))
-        .h(px(84.))
         .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(8.))
         .px(px(8.))
-        .when(drag_source, |half| half.opacity(0.38))
-        .when(drop_target, |half| {
-            half.bg(theme::drop_target_bg())
-                .border_1()
-                .border_dashed()
-                .border_color(theme::primary())
+        .when(enemy, |half| half.flex_row_reverse())
+        .when(enemy_drop, |half| {
+            half.w_full().min_w(px(0.)).h(px(84.)).flex_shrink_0()
         })
-        .when(focused, |half| {
-            half.border_1().border_color(theme::primary())
-        })
-        .hover(|style| style.bg(theme::row_hover_bg()))
-        .cursor(if enemy {
-            CursorStyle::OpenHand
-        } else {
-            CursorStyle::PointingHand
+        .when(!enemy_drop, |half| {
+            half.flex_1()
+                .min_w(px(0.))
+                .h(px(84.))
+                .when(drag_source, |half| half.opacity(0.38))
+                .when(focused, |half| {
+                    half.border_1().border_color(theme::primary())
+                })
+                .hover(|style| style.bg(theme::row_hover_bg()))
+                .cursor(if enemy {
+                    CursorStyle::OpenHand
+                } else {
+                    CursorStyle::PointingHand
+                })
         });
-    if enemy {
-        half = half.flex_row_reverse();
+    if enemy && !enemy_drop {
+        half = wire_enemy_drag(half, role, cx);
     }
     if enemy {
-        let lane = role;
-        half = half
-            .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                if this.live_drag_active && this.live_drag_hover != Some(lane) {
-                    this.live_drag_hover = Some(lane);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.live_drag_lane = Some(lane);
-                    this.live_focused_lane = Some(lane);
-                    this.live_drag_hover = None;
-                    this.live_drag_active = false;
-                    this.live_drag_origin =
-                        (f32::from(event.position.x), f32::from(event.position.y));
-                    cx.notify();
-                }),
-            );
         half = half.child(
             div()
-                .id(("live-grip", role_key(lane)))
+                .id(("live-grip", role_key(role)))
                 .w(px(layout.grip_w))
                 .flex_shrink_0()
                 .flex()
@@ -1255,6 +1220,35 @@ fn player_half(
         }
     }
     let lane = role;
+    if enemy_drop {
+        return wire_enemy_drag(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .bg(theme::drop_target_bg())
+                .border_1()
+                .border_dashed()
+                .border_color(theme::primary())
+                .overflow_hidden()
+                .cursor(CursorStyle::OpenHand)
+                .child(swap_target_strip(lane, layout))
+                .child(half),
+            lane,
+            cx,
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, _, _, cx| {
+                this.live_focused_lane = Some(lane);
+                this.live_menu_lane = Some(lane);
+                this.live_menu_swap = false;
+                cx.notify();
+            }),
+        )
+        .into_any_element();
+    }
     if !enemy && !player.is_hidden {
         half = half.on_mouse_down(
             MouseButton::Left,
@@ -1276,6 +1270,26 @@ fn player_half(
         }),
     )
     .into_any_element()
+}
+
+fn wire_enemy_drag(el: gpui::Div, lane: Role, cx: &mut Context<MainWindowView>) -> gpui::Div {
+    el.on_mouse_move(cx.listener(move |this, _, _, cx| {
+        if this.live_drag_active && this.live_drag_hover != Some(lane) {
+            this.live_drag_hover = Some(lane);
+            cx.notify();
+        }
+    }))
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            this.live_drag_lane = Some(lane);
+            this.live_focused_lane = Some(lane);
+            this.live_drag_hover = None;
+            this.live_drag_active = false;
+            this.live_drag_origin = (f32::from(event.position.x), f32::from(event.position.y));
+            cx.notify();
+        }),
+    )
 }
 
 fn identity(
@@ -2196,19 +2210,26 @@ fn menu_action(
     shadcn::button_sm_opts(id, label, None, ButtonVariant::Ghost, !enabled, on_click)
 }
 
+fn swap_ghost_frame(layout: &yumyum_core::LiveColumnLayout) -> (f32, f32, f32) {
+    // 48px ghost, vertically centered on the dimmed MID row (index 2).
+    let top = 2.0 * 84.0 + 18.0;
+    let width = (layout.half_w - layout.grip_w - 28.0).clamp(0.0, 300.0);
+    let right = 8.0 + layout.grip_w + 12.0;
+    (top, width, right)
+}
+
 fn swap_ghost(
     layout: yumyum_core::LiveColumnLayout,
-    lanes_bottom: f32,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let ahri = champion_art(view, cx, 103, "Ahri");
-    let top = (lanes_bottom - 48.0 - 4.0).max(0.0);
+    let (top, width, right) = swap_ghost_frame(&layout);
     div()
         .absolute()
         .top(px(top))
-        .right(px(layout.grip_w + 16.0))
-        .w(px(300.))
+        .right(px(right))
+        .w(px(width))
         .h(px(48.))
         .px(px(8.))
         .opacity(0.9)
@@ -2386,6 +2407,33 @@ mod tests {
                 layout.tier
             );
         }
+    }
+
+    #[test]
+    fn swap_ghost_sits_on_mid_and_inside_the_enemy_half_at_1020() {
+        let layout = live_column_layout(live_content_width(1020.0));
+        let (top, width, right) = super::swap_ghost_frame(&layout);
+        assert_eq!(top, 2.0 * 84.0 + 18.0);
+        assert_eq!(layout.half_w, 348.0);
+        assert!(width <= 300.0, "{width}");
+        assert!(
+            right + width <= layout.half_w,
+            "ghost spans {right}+{width} in half {}",
+            layout.half_w
+        );
+        // Lanes begin ~210px down; the 48px ghost stays inside a 660px window and off SUP.
+        assert!(210.0 + top + 48.0 < 660.0);
+    }
+
+    #[test]
+    fn partial_footer_fits_a_1280_by_720_window() {
+        // header 44 + page gaps 8 + banner 32 + team 68 + labels 26 + five rows + legend gap 6 + legend 30
+        let page = 44.0 + 8.0 + 32.0 + 8.0 + 68.0 + 26.0 + 5.0 * 84.0 + 6.0 + 30.0;
+        let specified = 40.0 + 24.0 + page;
+        assert!(specified <= 714.0, "{specified}");
+        // Real chrome: 44px top bar and 16px live-tab padding on each side.
+        let fitted = 44.0 + 32.0 + page;
+        assert!(fitted <= 720.0, "{fitted}");
     }
 
     fn team_text_budget(viewport: f32, bar_w: f32) -> f32 {

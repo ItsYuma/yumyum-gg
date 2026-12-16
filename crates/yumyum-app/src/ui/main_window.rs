@@ -749,7 +749,11 @@ impl Render for MainWindowView {
                                     .min_w(px(0.))
                                     .h_full()
                                     .px(px(24.))
-                                    .py(px(20.))
+                                    .py(px(if snapshot.tab == AppTab::LiveGame {
+                                        16.
+                                    } else {
+                                        20.
+                                    }))
                                     .child(
                                         div()
                                             .w_full()
