@@ -113,7 +113,7 @@ fn live_read(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement 
         .win
         .as_ref()
         .map(|prob| prob.summary.clone())
-        .unwrap_or_else(|| "Statistical estimate".into());
+        .unwrap_or_default();
     shadcn::card()
         .w_full()
         .min_w(px(0.))

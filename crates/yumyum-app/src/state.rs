@@ -13,8 +13,8 @@ use yumyum_core::{
     AppConfig, AppHotkey, AppRuntimeEvent, BuildProgress, BuildProvider, ChampSelectState,
     ChampionBuild, ChampionCatalog, ChampionMatchupIntel, ChampionPoolEntry, DataSourceMode,
     DraftMatrixIndex, DraftMetaTable, DraftQuestion, EditableRunePage, GameId, GameflowPhase,
-    GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect,
-    LiveAbilityLevels, LiveBenchmark, LiveGameScouting, LiveGameState, LiveItem,
+    GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LaneGoldDiff,
+    LeagueWindowRect, LiveAbilityLevels, LiveBenchmark, LiveGameScouting, LiveGameState, LiveItem,
     LiveObjectiveSummary, LivePlayer, LiveWinInput, LiveWinProbability, LocalMasteryEntry,
     LocalSummoner, LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary,
     OverlayDisplayMode, PlayerProfile, PlayerTag, PostGameSummary, ProfileLossColor,
@@ -545,6 +545,125 @@ fn demo_live_win_probability() -> LiveWinProbability {
     })
 }
 
+/// Shen top at 12:34, ahead of Iron Brush's Malphite. Role baselines are top lane.
+fn demo_live_benchmark() -> LiveBenchmark {
+    LiveBenchmark {
+        cs_per_min: 7.8,
+        gold_per_min: 412.0,
+        kill_participation: 62.0,
+        vision_per_min: 0.70,
+        opponent_cs_per_min: Some(6.8),
+        cs_per_min_delta: 1.0,
+        opponent_champion: Some("Malphite".into()),
+        comparing_opponent: true,
+        gpm_delta: 42.0,
+        vision_delta: 0.15,
+        pace_label: "Ahead".into(),
+    }
+}
+
+/// Blue +1,280 at 12:34 across the five demo lanes. Local player is Night Courier (Shen, top).
+fn demo_gold_diff() -> GoldDiffSnapshot {
+    let specs = [
+        (
+            Role::Top,
+            "Night Courier",
+            "Shen",
+            9_200u32,
+            "Iron Brush",
+            "Malphite",
+            8_100u32,
+            true,
+        ),
+        (
+            Role::Jungle,
+            "Moss Lantern",
+            "Kindred",
+            8_600,
+            "Hidden",
+            "Viego",
+            8_400,
+            false,
+        ),
+        (
+            Role::Mid,
+            "Paper Kite",
+            "Syndra",
+            8_900,
+            "Silk Comet",
+            "Ahri",
+            9_100,
+            false,
+        ),
+        (
+            Role::Adc,
+            "Static Bloom",
+            "Jinx",
+            9_400,
+            "Low Tide",
+            "Caitlyn",
+            8_800,
+            false,
+        ),
+        (
+            Role::Support,
+            "Quiet Ferry",
+            "Nami",
+            6_700,
+            "Honey Ink",
+            "Soraka",
+            7_120,
+            false,
+        ),
+    ];
+    let lanes: Vec<LaneGoldDiff> = specs
+        .into_iter()
+        .map(
+            |(
+                role,
+                order_player,
+                order_champion,
+                order_gold,
+                chaos_player,
+                chaos_champion,
+                chaos_gold,
+                local,
+            )| {
+                let order_diff = order_gold as i32 - chaos_gold as i32;
+                LaneGoldDiff {
+                    role,
+                    order_player: order_player.into(),
+                    order_champion: order_champion.into(),
+                    order_gold,
+                    chaos_player: chaos_player.into(),
+                    chaos_champion: chaos_champion.into(),
+                    chaos_gold,
+                    ally_diff: order_diff,
+                    order_diff,
+                    is_local_lane: local,
+                }
+            },
+        )
+        .collect();
+    let order_total_gold = lanes.iter().map(|lane| lane.order_gold).sum();
+    let chaos_total_gold = lanes.iter().map(|lane| lane.chaos_gold).sum();
+    GoldDiffSnapshot {
+        game_time_secs: (12 * 60 + 34) as f64,
+        local_team: TeamSide::Order,
+        order_total_gold,
+        chaos_total_gold,
+        ally_total_gold: order_total_gold,
+        enemy_total_gold: chaos_total_gold,
+        team_gold_diff: order_total_gold as i32 - chaos_total_gold as i32,
+        lanes,
+        local_gold_per_min: 412.0,
+        local_cs_per_min: 7.8,
+        local_kill_participation: 62.0,
+        local_vision_per_min: 0.70,
+        local_level: 11,
+    }
+}
+
 impl AppState {
     pub fn new(deps: AppDeps) -> Self {
         let AppDeps {
@@ -721,6 +840,9 @@ impl AppState {
             state.live.read_expanded = launch.expand_live_read;
             if state.live.roster.is_some() {
                 state.live_win_prob = Some(demo_live_win_probability());
+                state.live_benchmark = Some(demo_live_benchmark());
+                state.gold_diff = Some(demo_gold_diff());
+                state.live_state = None;
             }
             state.active_tab = AppTab::LiveGame;
             if launch.kind == crate::live_demo::LiveDemoKind::Overlay {
@@ -3235,6 +3357,9 @@ impl AppState {
                 Change::Overlay
             }
             AppRuntimeEvent::LiveGameUpdated { state, gold_diff } => {
+                if self.live.demo.is_some() {
+                    return Change::Silent;
+                }
                 if self.using_preview_samples {
                     self.available_builds.clear();
                     self.selected_build_idx = 0;
@@ -3250,6 +3375,9 @@ impl AppState {
                 Change::Overlay
             }
             AppRuntimeEvent::LiveGameEnded => {
+                if self.live.demo.is_some() {
+                    return Change::Silent;
+                }
                 if self.preview_overlay_mode {
                     self.install_preview_samples();
                 } else {
@@ -4539,6 +4667,9 @@ impl AppState {
     }
 
     fn clear_live_session(&mut self) {
+        if self.live.demo.is_some() {
+            return;
+        }
         let preview = self.using_preview_samples;
         self.live_state = None;
         self.gold_diff = None;
@@ -4563,6 +4694,9 @@ impl AppState {
     }
 
     fn recompute_live_intel_with(&mut self, swaps: &[(usize, usize)]) {
+        if self.live.demo.is_some() {
+            return;
+        }
         if let Some(state) = self.live_state.clone() {
             let inventory = self.local_inventory_gold(&state);
             self.live_benchmark = Some(live_benchmark(&state, swaps, inventory));
@@ -6308,6 +6442,25 @@ async fn load_matrix_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_live_fixtures_match_the_loaded_roster_clock() {
+        let win = demo_live_win_probability();
+        assert_eq!(win.summary, "Gold +1.3k · 2 Dragons");
+        let bench = demo_live_benchmark();
+        assert_eq!(bench.opponent_champion.as_deref(), Some("Malphite"));
+        assert!(bench.comparing_opponent);
+        assert_eq!(bench.pace_label, "Ahead");
+        assert!((bench.cs_per_min - 7.8).abs() < f32::EPSILON);
+        let gold = demo_gold_diff();
+        assert_eq!(gold.game_time_secs, (12 * 60 + 34) as f64);
+        assert_eq!(gold.team_gold_diff, 1_280);
+        assert_eq!(gold.lanes.len(), 5);
+        assert!(gold.lanes[0].is_local_lane);
+        assert_eq!(gold.lanes[0].chaos_player, "Iron Brush");
+        assert_eq!(gold.order_total_gold, 42_800);
+        assert_eq!(gold.chaos_total_gold, 41_520);
+    }
 
     #[test]
     fn hibernate_only_on_the_transition_into_a_game() {

@@ -1204,7 +1204,7 @@ fn overlay_header(model: &LiveOverlayModel) -> AnyElement {
                 .min_w(px(0.))
                 .flex()
                 .justify_end()
-                .child(crate::ui::shadcn::keycap(model.hotkey.clone())),
+                .child(overlay_keycap(model.hotkey.clone())),
         )
         .into_any_element()
 }
@@ -1231,7 +1231,7 @@ fn overlay_header_lead(model: &LiveOverlayModel) -> AnyElement {
                 .h(px(7.))
                 .flex_shrink_0()
                 .rounded(px(4.))
-                .bg(theme::positive()),
+                .bg(theme::live_overlay_positive()),
         );
     }
     if let Some(clock) = &model.queue_clock {
@@ -1413,7 +1413,7 @@ fn overlay_spine(row: &OverlayLane) -> AnyElement {
                 .w(px(5.))
                 .h(px(5.))
                 .rounded(px(1.))
-                .bg(theme::primary())
+                .bg(theme::live_overlay_primary())
         } else {
             overlay_dots(row.dots)
         })
@@ -1503,7 +1503,7 @@ fn overlay_half(seat: &OverlaySeat, enemy: bool) -> AnyElement {
     if let Some((kanji, label, tone)) = seat.kanji.as_ref() {
         stats = stats.child(overlay_mini_stamp(kanji, label, *tone));
     } else if !seat.ticks.is_empty() {
-        stats = stats.child(crate::ui::shadcn::last_10_ticks(&seat.ticks));
+        stats = stats.child(overlay_ticks(&seat.ticks));
     }
     half.child(identity).child(stats).into_any_element()
 }
@@ -1535,8 +1535,7 @@ fn overlay_caption(text: &str, color: Rgba) -> AnyElement {
 
 fn overlay_record(seat: &OverlaySeat) -> AnyElement {
     let color = match seat.win_rate {
-        Some(wr) if (49.0..53.0).contains(&wr) => theme::live_overlay_fg(),
-        Some(wr) => theme::winrate_color(wr),
+        Some(wr) => theme::live_overlay_winrate_color(wr),
         None => theme::live_overlay_muted(),
     };
     div()
@@ -1561,12 +1560,44 @@ fn rank_seal(path: Option<PathBuf>, size: f32) -> AnyElement {
         .into_any_element()
 }
 
+fn overlay_keycap(label: String) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .h(px(18.))
+        .px(px(5.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(theme::live_overlay_border())
+        .bg(theme::live_overlay_keycap_bg())
+        .flex()
+        .items_center()
+        .font_family(theme::mono())
+        .text_size(px(10.5))
+        .whitespace_nowrap()
+        .text_color(theme::live_overlay_fg())
+        .child(t(label))
+        .into_any_element()
+}
+
+fn overlay_ticks(results: &[bool]) -> AnyElement {
+    let (win, loss) = theme::live_overlay_tick_colors();
+    let mut row = div().flex().items_end().gap(px(2.)).h(px(12.));
+    for won in results.iter().take(10) {
+        let height = if *won { 12.0 } else { 7.0 };
+        row = row.child(
+            div()
+                .w(px(5.))
+                .h(px(height))
+                .flex_shrink_0()
+                .rounded(px(1.))
+                .bg(if *won { win } else { loss }),
+        );
+    }
+    row.into_any_element()
+}
+
 fn overlay_mini_stamp(kanji: &str, label: &str, tone: crate::theme::TagTone) -> AnyElement {
-    let ink = if tone == crate::theme::TagTone::Danger {
-        theme::red_chaos()
-    } else {
-        theme::tone(tone).1
-    };
+    let ink = theme::live_overlay_tone_ink(tone);
     div()
         .flex()
         .flex_shrink_0()

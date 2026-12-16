@@ -1219,6 +1219,7 @@ pub fn mastery_chip(level: u32) -> AnyElement {
         .items_center()
         .font_family(theme::mono())
         .text_size(px(10.))
+        .whitespace_nowrap()
         .text_color(theme::subtle_fg())
         .child(t(format!("M{level}")))
         .into_any_element()

@@ -904,6 +904,50 @@ fn label_slot(width: f32, text: &'static str) -> AnyElement {
         .into_any_element()
 }
 
+fn drop_insertion_bar(role: Role, layout: yumyum_core::LiveColumnLayout) -> AnyElement {
+    let lane_name = lane_label(role);
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_shrink_0()
+        .child(div().flex_1().min_w(px(0.)))
+        .child(div().w(px(layout.spine_w)).flex_shrink_0())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(22.))
+                .px(px(4.))
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .flex_shrink_0()
+                        .rounded(px(99.))
+                        .bg(theme::primary()),
+                )
+                .child(div().flex_1().min_w(px(0.)).h(px(2.5)).bg(theme::primary()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(99.))
+                        .bg(theme::primary_solid())
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::primary_fg())
+                        .whitespace_nowrap()
+                        .child(t(format!("Swap with {lane_name}"))),
+                ),
+        )
+        .into_any_element()
+}
+
 fn rows(
     model: &PageModel,
     roster: &LiveRoster,
@@ -924,6 +968,11 @@ fn rows(
     let mut column = div().flex().flex_col().w_full().min_w(px(0.));
     for row in roster.rows() {
         let open = model.drawer == Some(row.role);
+        let dropping =
+            drag_hover == Some(row.role) && drag_source.is_some() && drag_source != Some(row.role);
+        if dropping {
+            column = column.child(drop_insertion_bar(row.role, layout));
+        }
         column = column.child(lane_row(
             roster,
             &row,
@@ -1050,8 +1099,7 @@ fn player_half(
         .px(px(8.))
         .when(drag_source, |half| half.opacity(0.38))
         .when(drop_target, |half| {
-            half.relative()
-                .bg(theme::drop_target_bg())
+            half.bg(theme::drop_target_bg())
                 .border_1()
                 .border_dashed()
                 .border_color(theme::primary())
@@ -1123,44 +1171,6 @@ fn player_half(
                 half = half.child(form_stats(player, layout));
             }
         }
-    }
-    if drop_target {
-        let lane_name = lane_label(role);
-        half = half
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.5))
-                    .bg(theme::primary()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w(px(6.))
-                    .h(px(6.))
-                    .rounded(px(99.))
-                    .bg(theme::primary()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(4.))
-                    .right(px(4.))
-                    .px(px(8.))
-                    .py(px(2.))
-                    .rounded(px(99.))
-                    .bg(theme::primary_solid())
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::primary_fg())
-                    .whitespace_nowrap()
-                    .child(t(format!("Swap with {lane_name}"))),
-            );
     }
     let lane = role;
     if !enemy && !player.is_hidden {
