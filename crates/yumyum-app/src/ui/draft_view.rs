@@ -550,8 +550,17 @@ fn timer_bar(fraction: f32) -> AnyElement {
         .h(px(2.))
         .flex()
         .bg(theme::accent())
-        .child(div().h_full().flex_grow((fraction * 100.0).max(0.01)).bg(fill))
-        .child(div().h_full().flex_grow(((1.0 - fraction) * 100.0).max(0.01)))
+        .child(
+            div()
+                .h_full()
+                .flex_grow((fraction * 100.0).max(0.01))
+                .bg(fill),
+        )
+        .child(
+            div()
+                .h_full()
+                .flex_grow(((1.0 - fraction) * 100.0).max(0.01)),
+        )
         .into_any_element()
 }
 
@@ -942,9 +951,11 @@ fn team_seats(
         .justify_center()
         .gap(px(6.))
         .items_stretch()
-        .children(seats.iter().enumerate().map(|(index, seat)| {
-            seat_card(model, seat, allies, index, card_h, show_role_text, cx)
-        }))
+        .children(
+            seats.iter().enumerate().map(|(index, seat)| {
+                seat_card(model, seat, allies, index, card_h, show_role_text, cx)
+            }),
+        )
         .into_any_element()
 }
 
@@ -1930,27 +1941,27 @@ fn build_panel(model: &DraftModel, cx: &mut Context<MainWindowView>) -> AnyEleme
                                 .flex_col()
                                 .gap(px(8.))
                                 .when(!build.starting_items.is_empty(), |col| {
-                                    col.child(item_strip(model, "Start", &build.starting_items, false))
+                                    col.child(item_strip(
+                                        model,
+                                        "Start",
+                                        &build.starting_items,
+                                        false,
+                                    ))
                                 })
                                 .when(!build.core_items.is_empty(), |col| {
                                     col.child(item_strip(model, "Core", &build.core_items, true))
                                 }),
                         )
                         .when(model.lcu_connected, |col| {
-                            col.child(
-                                div()
-                                    .pt(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(import_button(
-                                        "draft-import-all",
-                                        "Import to Client",
-                                        ImportRequest::all(),
-                                        ButtonVariant::Primary,
-                                        cx,
-                                    )),
-                            )
+                            col.child(div().pt(px(4.)).flex().items_center().gap(px(8.)).child(
+                                import_button(
+                                    "draft-import-all",
+                                    "Import to Client",
+                                    ImportRequest::all(),
+                                    ButtonVariant::Primary,
+                                    cx,
+                                ),
+                            ))
                         }),
                 ),
         )
@@ -2068,11 +2079,7 @@ fn skill_line(build: &ChampionBuild) -> String {
 }
 
 fn item_strip(model: &DraftModel, title: &str, ids: &[u32], arrows: bool) -> AnyElement {
-    let mut row = div()
-        .flex()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.));
+    let mut row = div().flex().items_center().flex_wrap().gap(px(6.));
     let valid: Vec<u32> = ids.iter().copied().filter(|id| *id != 0).collect();
     for (idx, id) in valid.into_iter().enumerate() {
         if arrows && idx > 0 {

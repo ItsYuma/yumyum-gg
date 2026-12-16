@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 
 use gpui::{AnyElement, FontWeight, ObjectFit, Rgba, div, img, prelude::*, px};
-use yumyum_core::{ChampionBuild, EditableRunePage, RuneOption, RuneTree, RuneTreeCatalog, STAT_SHARD_ROWS};
+use yumyum_core::{
+    ChampionBuild, EditableRunePage, RuneOption, RuneTree, RuneTreeCatalog, STAT_SHARD_ROWS,
+};
 
 use crate::icons::{IconKey, IconStore};
 use crate::theme;
@@ -220,13 +222,7 @@ fn secondary_and_shards_column(
                 .children(row.iter().map(|shard| {
                     let is_selected = shard.id == chosen;
                     let path = icons.path(&IconKey::Rune(shard.id));
-                    rune_chip(
-                        path,
-                        shard.short,
-                        m.shard,
-                        is_selected,
-                        theme::gold(),
-                    )
+                    rune_chip(path, shard.short, m.shard, is_selected, theme::gold())
                 })),
         );
     }

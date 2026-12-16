@@ -25,8 +25,9 @@ use crate::state::{AppEvent, AppState, should_hibernate, should_restore_main};
 use crate::ui::{
     BENCHMARK_OVERLAY_HEIGHT, BENCHMARK_OVERLAY_WIDTH, BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH,
     BenchmarkOverlayView, BuildOverlayView, GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH, GoldDiffOverlayView,
-    MainWindowView, SKILL_OVERLAY_HEIGHT, SKILL_OVERLAY_WIDTH, SkillUpOverlayView,
-    TRINKET_OVERLAY_HEIGHT, TRINKET_OVERLAY_WIDTH, TrinketOverlayView,
+    LIVE_OVERLAY_HEIGHT, LIVE_OVERLAY_WIDTH, LiveOverlayView, MainWindowView, SKILL_OVERLAY_HEIGHT,
+    SKILL_OVERLAY_WIDTH, SkillUpOverlayView, TRINKET_OVERLAY_HEIGHT, TRINKET_OVERLAY_WIDTH,
+    TrinketOverlayView,
 };
 
 struct ShellKeepAlive(Entity<AppShell>);
@@ -98,12 +99,14 @@ struct AppShell {
     skill_hwnd: Arc<AtomicIsize>,
     trinket_hwnd: Arc<AtomicIsize>,
     benchmark_hwnd: Arc<AtomicIsize>,
+    live_hwnd: Arc<AtomicIsize>,
     rect_key: Option<RectKey>,
     gold_shown: bool,
     build_shown: bool,
     skill_shown: bool,
     trinket_shown: bool,
     benchmark_shown: bool,
+    live_shown: bool,
     opening_main: bool,
     want_main: bool,
     hibernated: bool,
@@ -127,6 +130,8 @@ struct RectKey {
     skill_hwnd: isize,
     trinket_hwnd: isize,
     benchmark_hwnd: isize,
+    live_hwnd: isize,
+    live_scale_bits: u32,
     scoreboard_scale_bits: u32,
     scoreboard_offset_x: i32,
     scoreboard_offset_y: i32,
@@ -159,12 +164,14 @@ impl AppShell {
             skill_hwnd: Arc::new(AtomicIsize::new(0)),
             trinket_hwnd: Arc::new(AtomicIsize::new(0)),
             benchmark_hwnd: Arc::new(AtomicIsize::new(0)),
+            live_hwnd: Arc::new(AtomicIsize::new(0)),
             rect_key: None,
             gold_shown: false,
             build_shown: false,
             skill_shown: false,
             trinket_shown: false,
             benchmark_shown: false,
+            live_shown: false,
             opening_main: false,
             want_main: false,
             hibernated: false,
@@ -391,6 +398,16 @@ impl AppShell {
                 cx.new(|cx| BenchmarkOverlayView::new(state, cx))
             },
         );
+        let state = self.state.clone();
+        let live_hwnd = Arc::clone(&self.live_hwnd);
+        self.open_overlay_window(
+            cx,
+            overlay_options(px(200.), px(120.), LIVE_OVERLAY_WIDTH, LIVE_OVERLAY_HEIGHT),
+            move |window, cx| {
+                capture_overlay_hwnd(window, &live_hwnd);
+                cx.new(|cx| LiveOverlayView::new(state, cx))
+            },
+        );
     }
 
     fn open_overlay_window<V>(
@@ -428,6 +445,7 @@ impl AppShell {
             Arc::clone(&self.skill_hwnd),
             Arc::clone(&self.trinket_hwnd),
             Arc::clone(&self.benchmark_hwnd),
+            Arc::clone(&self.live_hwnd),
         ]
     }
 
@@ -441,6 +459,7 @@ impl AppShell {
                 skill_bar_offset_x: state.config.skill_bar_offset_x,
                 skill_bar_offset_y: state.config.skill_bar_offset_y,
                 skill_bar_scale: state.config.skill_bar_scale,
+                live_overlay_scale: state.config.live_overlay_scale,
             };
             (state.overlay_plan(), cal)
         };
@@ -449,6 +468,7 @@ impl AppShell {
         let skill_hwnd = self.skill_hwnd.load(Ordering::Acquire);
         let trinket_hwnd = self.trinket_hwnd.load(Ordering::Acquire);
         let benchmark_hwnd = self.benchmark_hwnd.load(Ordering::Acquire);
+        let live_hwnd = self.live_hwnd.load(Ordering::Acquire);
         let key = rect_key(
             plan.anchor,
             [
@@ -457,6 +477,7 @@ impl AppShell {
                 skill_hwnd,
                 trinket_hwnd,
                 benchmark_hwnd,
+                live_hwnd,
             ],
             &cal,
         );
@@ -476,6 +497,7 @@ impl AppShell {
                 plan.benchmark_show,
                 frames.map(|frame| frame.benchmark),
             ),
+            (live_hwnd, plan.live_show, frames.map(|frame| frame.live)),
         ];
         let shown = [
             self.gold_shown,
@@ -483,6 +505,7 @@ impl AppShell {
             self.skill_shown,
             self.trinket_shown,
             self.benchmark_shown,
+            self.live_shown,
         ];
         if self.rect_key != Some(key) {
             self.rect_key = Some(key);
@@ -511,6 +534,7 @@ impl AppShell {
             self.skill_shown = anchored && plan.skill_show;
             self.trinket_shown = anchored && plan.trinket_show;
             self.benchmark_shown = anchored && plan.benchmark_show;
+            self.live_shown = anchored && plan.live_show;
         } else if plan.anchor.is_some() {
             let wants = [
                 plan.gold_show,
@@ -518,6 +542,7 @@ impl AppShell {
                 plan.skill_show,
                 plan.trinket_show,
                 plan.benchmark_show,
+                plan.live_show,
             ];
             for (index, (hwnd, _, _)) in surfaces.into_iter().enumerate() {
                 if shown[index] != wants[index] && hwnd != 0 {
@@ -532,6 +557,7 @@ impl AppShell {
             self.skill_shown = plan.skill_show;
             self.trinket_shown = plan.trinket_show;
             self.benchmark_shown = plan.benchmark_show;
+            self.live_shown = plan.live_show;
         }
         if !ops.is_empty() {
             // Execute Win32 SetWindowPos / ShowWindow outside any mutable `App`
@@ -585,7 +611,7 @@ impl Win32OverlayOp {
 
 fn rect_key(
     anchor: Option<yumyum_core::LeagueWindowRect>,
-    hwnds: [isize; 5],
+    hwnds: [isize; 6],
     cal: &OverlayCalibration,
 ) -> RectKey {
     let [
@@ -594,9 +620,32 @@ fn rect_key(
         skill_hwnd,
         trinket_hwnd,
         benchmark_hwnd,
+        live_hwnd,
     ] = hwnds;
     let scoreboard_scale_bits = cal.scoreboard_scale.to_bits();
     let skill_bar_scale_bits = cal.skill_bar_scale.to_bits();
+    let live_scale_bits = cal.live_overlay_scale.to_bits();
+    let base = RectKey {
+        anchor_left: 0,
+        anchor_top: 0,
+        anchor_width: 0,
+        anchor_height: 0,
+        anchor_foreground: false,
+        has_anchor: false,
+        gold_hwnd,
+        build_hwnd,
+        skill_hwnd,
+        trinket_hwnd,
+        benchmark_hwnd,
+        live_hwnd,
+        live_scale_bits,
+        scoreboard_scale_bits,
+        scoreboard_offset_x: cal.scoreboard_offset_x,
+        scoreboard_offset_y: cal.scoreboard_offset_y,
+        skill_bar_offset_x: cal.skill_bar_offset_x,
+        skill_bar_offset_y: cal.skill_bar_offset_y,
+        skill_bar_scale_bits,
+    };
     match anchor {
         Some(rect) => RectKey {
             anchor_left: rect.left,
@@ -605,43 +654,25 @@ fn rect_key(
             anchor_height: rect.height,
             anchor_foreground: rect.is_foreground,
             has_anchor: true,
-            gold_hwnd,
-            build_hwnd,
-            skill_hwnd,
-            trinket_hwnd,
-            benchmark_hwnd,
-            scoreboard_scale_bits,
-            scoreboard_offset_x: cal.scoreboard_offset_x,
-            scoreboard_offset_y: cal.scoreboard_offset_y,
-            skill_bar_offset_x: cal.skill_bar_offset_x,
-            skill_bar_offset_y: cal.skill_bar_offset_y,
-            skill_bar_scale_bits,
+            ..base
         },
-        None => RectKey {
-            anchor_left: 0,
-            anchor_top: 0,
-            anchor_width: 0,
-            anchor_height: 0,
-            anchor_foreground: false,
-            has_anchor: false,
-            gold_hwnd,
-            build_hwnd,
-            skill_hwnd,
-            trinket_hwnd,
-            benchmark_hwnd,
-            scoreboard_scale_bits,
-            scoreboard_offset_x: cal.scoreboard_offset_x,
-            scoreboard_offset_y: cal.scoreboard_offset_y,
-            skill_bar_offset_x: cal.skill_bar_offset_x,
-            skill_bar_offset_y: cal.skill_bar_offset_y,
-            skill_bar_scale_bits,
-        },
+        None => base,
     }
 }
 
 fn main_window_options(cx: &App) -> WindowOptions {
+    let explicit = crate::live_demo::live_demo().and_then(|launch| launch.window);
+    let (width, height) = explicit.unwrap_or((1360.0, 860.0));
+    let window_bounds = if explicit.is_some() {
+        WindowBounds::Windowed(Bounds::new(
+            gpui::point(px(0.), px(0.)),
+            size(px(width), px(height)),
+        ))
+    } else {
+        WindowBounds::centered(None, size(px(1360.), px(860.)), cx)
+    };
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
+        window_bounds: Some(window_bounds),
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("YumBao".into()),
             appears_transparent: true,

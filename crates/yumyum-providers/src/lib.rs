@@ -7,6 +7,7 @@
 //! [`StubTftProvider`] keeps the TFT trait wired before comp data exists.
 
 mod hybrid;
+mod live_scheduler;
 mod opgg_mcp;
 mod riot_api;
 mod tft;
@@ -18,7 +19,8 @@ pub use hybrid::{
     LiveRoute, MAX_CACHED_BUILDS, MAX_CACHED_LIVE, MAX_CACHED_PROFILES, PROFILE_DISK_CACHE_TTL,
     PROFILE_RAM_CACHE_TTL, ProfileRoute, route_builds, route_live, route_profile,
 };
+pub use live_scheduler::{LiveDataSource, LiveFetchPlan, LiveFetchUpdate, run_live_fetch};
 pub use opgg_mcp::{OpggMcpProvider, opgg_champion_slug, parse_opgg_compact_text};
-pub use riot_api::RiotApiProvider;
+pub use riot_api::{RiotApiError, RiotApiProvider};
 pub use tft::StubTftProvider;
 pub use yumyum_api::YumyumApiProvider;

@@ -2,7 +2,7 @@
 //! The GPUI task applies an event and calls `cx.notify` when something visible changed.
 
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 
 use crate::matrix_io::{self, MatrixFetchFailure};
 use gpui::Context;
@@ -13,20 +13,21 @@ use yumyum_core::{
     AppConfig, AppHotkey, AppRuntimeEvent, BuildProgress, BuildProvider, ChampSelectState,
     ChampionBuild, ChampionCatalog, ChampionMatchupIntel, ChampionPoolEntry, DataSourceMode,
     DraftMatrixIndex, DraftMetaTable, DraftQuestion, EditableRunePage, GameId, GameflowPhase,
-    GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LeagueWindowRect,
-    LiveAbilityLevels, LiveBenchmark, LiveGameScouting, LiveGameState, LiveItem,
-    LiveObjectiveSummary, LivePlayer, LiveWinProbability, LocalMasteryEntry, LocalSummoner,
-    LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary, OverlayDisplayMode,
-    PlayerProfile, PlayerTag, PostGameSummary, ProfileLossColor, ProfileProvider, ProfileWinColor,
-    QueueType, RankBucket, RankedEntry, Region, RiotId, Role, RuneTreeCatalog,
-    SkillAndTrinketAdvice, TagSentiment, TeamObjectives, TeamSide, ThemeId, TierGrade,
-    TierListFilter, TierListRegion, TierListSort, apply_sandbox_bench_swap, apply_sandbox_champion,
-    build_tier_list, compute_build_progress, compute_cs_per_min, compute_gold_diff,
-    compute_player_inventory_gold, default_draft_matrix_url, draft_stage, find_local_player,
-    live_benchmark, live_win_input, live_win_probability, next_lane, patch_family, same_patch,
-    sample_draft_state, sample_post_game_summary, skill_and_trinket_advice, strip_riot_tag,
+    GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LaneGoldDiff,
+    LeagueWindowRect, LiveAbilityLevels, LiveBenchmark, LiveGameScouting, LiveGameState, LiveItem,
+    LiveObjectiveSummary, LivePlayer, LiveWinInput, LiveWinProbability, LocalMasteryEntry,
+    LocalSummoner, LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary,
+    OverlayDisplayMode, PlayerProfile, PlayerTag, PostGameSummary, ProfileLossColor,
+    ProfileProvider, ProfileWinColor, QueueType, RankBucket, RankedEntry, Region, RiotId, Role,
+    RuneTreeCatalog, SkillAndTrinketAdvice, TagSentiment, TeamObjectives, TeamSide, ThemeId,
+    TierGrade, TierListFilter, TierListRegion, TierListSort, apply_sandbox_bench_swap,
+    apply_sandbox_champion, build_tier_list, compute_build_progress, compute_cs_per_min,
+    compute_gold_diff, compute_player_inventory_gold, default_draft_matrix_url, draft_stage,
+    find_local_player, live_benchmark, live_win_input, live_win_probability, next_lane,
+    patch_family, same_patch, sample_draft_state, sample_post_game_summary,
+    skill_and_trinket_advice, strip_riot_tag,
 };
-use yumyum_providers::HybridProvider;
+use yumyum_providers::{HybridProvider, LiveFetchPlan, LiveFetchUpdate};
 use yumyum_riot::LcuClient;
 use yumyum_storage::Storage;
 
@@ -280,9 +281,10 @@ pub(crate) enum AppEvent {
         match_id: String,
         result: std::result::Result<MatchDetail, String>,
     },
-    ScoutingReady {
+    LiveFetch {
         request: u64,
-        result: std::result::Result<Option<LiveGameScouting>, String>,
+        local_puuid: String,
+        update: LiveFetchUpdate,
     },
     BuildsReady {
         request: u64,
@@ -353,6 +355,7 @@ pub(crate) struct OverlayPlan {
     pub anchor: Option<LeagueWindowRect>,
     pub gold_show: bool,
     pub build_show: bool,
+    pub live_show: bool,
     pub skill_show: bool,
     pub trinket_show: bool,
     pub benchmark_show: bool,
@@ -378,6 +381,8 @@ pub(crate) struct AppDeps {
     pub icons: IconStore,
     pub config: AppConfig,
     pub patch: String,
+    pub live_hotkey: Arc<Mutex<yumyum_core::HotkeyChord>>,
+    pub hotkey_wake: yumyum_win32::HotkeyWake,
 }
 
 pub(crate) struct AppState {
@@ -393,6 +398,8 @@ pub(crate) struct AppState {
     pub config_tx: watch::Sender<AppConfig>,
     rt: Handle,
     ui_tx: mpsc::Sender<AppEvent>,
+    live_hotkey: Arc<Mutex<yumyum_core::HotkeyChord>>,
+    hotkey_wake: yumyum_win32::HotkeyWake,
 
     pub active_tab: AppTab,
     pub active_game: GameId,
@@ -457,8 +464,7 @@ pub(crate) struct AppState {
     /// Draft win share captured when champ select becomes a live game.
     pub draft_win_prob_for_match: Option<f32>,
     pub live_scouting: Option<LiveGameScouting>,
-    pub scouting_loading: bool,
-    pub scouting_error: Option<String>,
+    pub live: crate::live_demo::LiveSession,
     pub preview_overlay_mode: bool,
 
     pub available_builds: Vec<ChampionBuild>,
@@ -510,7 +516,6 @@ pub(crate) struct AppState {
     main_toggle_generation: u64,
     hibernate_request: u64,
     profile_request: u64,
-    scouting_request: u64,
     build_request: u64,
     live_build_fetch_key: Option<(u32, Role)>,
     tier_list_request: u64,
@@ -524,6 +529,139 @@ pub(crate) struct AppState {
     draft_matchup_inflight: FxHashSet<(u32, Role)>,
     draft_matchup_failed: FxHashSet<(u32, Role)>,
     draft_matrix_request: u64,
+}
+
+/// Offline stand-in for the Live read block. The clock matches the loaded demo roster.
+fn demo_live_win_probability() -> LiveWinProbability {
+    live_win_probability(LiveWinInput {
+        ally_gold_diff: 1_280,
+        ally_kill_diff: 4,
+        ally_turret_diff: 1,
+        ally_dragon_diff: 2,
+        ally_baron_diff: 0,
+        ally_grub_diff: 1,
+        game_time_secs: (12 * 60 + 34) as f64,
+        draft_win_prob: Some(0.56),
+    })
+}
+
+/// Shen top at 12:34, ahead of Iron Brush's Malphite. Role baselines are top lane.
+fn demo_live_benchmark() -> LiveBenchmark {
+    LiveBenchmark {
+        cs_per_min: 7.8,
+        gold_per_min: 412.0,
+        kill_participation: 62.0,
+        vision_per_min: 0.70,
+        opponent_cs_per_min: Some(6.8),
+        cs_per_min_delta: 1.0,
+        opponent_champion: Some("Malphite".into()),
+        comparing_opponent: true,
+        gpm_delta: 42.0,
+        vision_delta: 0.15,
+        pace_label: "Ahead".into(),
+    }
+}
+
+/// Blue +1,280 at 12:34 across the five demo lanes. Local player is Night Courier (Shen, top).
+fn demo_gold_diff() -> GoldDiffSnapshot {
+    let specs = [
+        (
+            Role::Top,
+            "Night Courier",
+            "Shen",
+            9_200u32,
+            "Iron Brush",
+            "Malphite",
+            8_100u32,
+            true,
+        ),
+        (
+            Role::Jungle,
+            "Moss Lantern",
+            "Kindred",
+            8_600,
+            "Hidden",
+            "Viego",
+            8_400,
+            false,
+        ),
+        (
+            Role::Mid,
+            "Paper Kite",
+            "Syndra",
+            8_900,
+            "Silk Comet",
+            "Ahri",
+            9_100,
+            false,
+        ),
+        (
+            Role::Adc,
+            "Static Bloom",
+            "Jinx",
+            9_400,
+            "Low Tide",
+            "Caitlyn",
+            8_800,
+            false,
+        ),
+        (
+            Role::Support,
+            "Quiet Ferry",
+            "Nami",
+            6_700,
+            "Honey Ink",
+            "Soraka",
+            7_120,
+            false,
+        ),
+    ];
+    let lanes: Vec<LaneGoldDiff> = specs
+        .into_iter()
+        .map(
+            |(
+                role,
+                order_player,
+                order_champion,
+                order_gold,
+                chaos_player,
+                chaos_champion,
+                chaos_gold,
+                local,
+            )| {
+                let order_diff = order_gold as i32 - chaos_gold as i32;
+                LaneGoldDiff {
+                    role,
+                    order_player: order_player.into(),
+                    order_champion: order_champion.into(),
+                    order_gold,
+                    chaos_player: chaos_player.into(),
+                    chaos_champion: chaos_champion.into(),
+                    chaos_gold,
+                    ally_diff: order_diff,
+                    order_diff,
+                    is_local_lane: local,
+                }
+            },
+        )
+        .collect();
+    let order_total_gold = lanes.iter().map(|lane| lane.order_gold).sum();
+    let chaos_total_gold = lanes.iter().map(|lane| lane.chaos_gold).sum();
+    GoldDiffSnapshot {
+        game_time_secs: (12 * 60 + 34) as f64,
+        local_team: TeamSide::Order,
+        order_total_gold,
+        chaos_total_gold,
+        ally_total_gold: order_total_gold,
+        enemy_total_gold: chaos_total_gold,
+        team_gold_diff: order_total_gold as i32 - chaos_total_gold as i32,
+        lanes,
+        local_gold_per_min: 412.0,
+        local_cs_per_min: 7.8,
+        local_kill_participation: 62.0,
+        local_vision_per_min: 0.70,
+        local_level: 11,
+    }
 }
 
 impl AppState {
@@ -542,6 +680,8 @@ impl AppState {
             icons,
             config,
             patch,
+            live_hotkey,
+            hotkey_wake,
         } = deps;
         let recent_searches = storage
             .get_recent_searches(config.active_game, 8)
@@ -571,6 +711,8 @@ impl AppState {
             config_tx,
             rt,
             ui_tx,
+            live_hotkey,
+            hotkey_wake,
             active_tab: AppTab::Profile,
             active_game,
             client_game: active_game,
@@ -630,8 +772,7 @@ impl AppState {
             live_win_prob: None,
             draft_win_prob_for_match: None,
             live_scouting: None,
-            scouting_loading: false,
-            scouting_error: None,
+            live: crate::live_demo::LiveSession::idle(),
             preview_overlay_mode: false,
             available_builds: Vec::new(),
             selected_build_idx: 0,
@@ -678,7 +819,6 @@ impl AppState {
             main_toggle_generation: 0,
             hibernate_request: 0,
             profile_request: 0,
-            scouting_request: 0,
             build_request: 0,
             live_build_fetch_key: None,
             tier_list_request: 0,
@@ -695,6 +835,20 @@ impl AppState {
         };
         state.load_cached_draft_matrix();
         state.refresh_overlay_flags();
+        if let Some(launch) = crate::live_demo::live_demo() {
+            state.live = crate::live_demo::LiveSession::from_demo(launch);
+            state.live.read_expanded = launch.expand_live_read;
+            if state.live.roster.is_some() {
+                state.live_win_prob = Some(demo_live_win_probability());
+                state.live_benchmark = Some(demo_live_benchmark());
+                state.gold_diff = Some(demo_gold_diff());
+                state.live_state = None;
+            }
+            state.active_tab = AppTab::LiveGame;
+            if launch.kind == crate::live_demo::LiveDemoKind::Overlay {
+                state.live.overlay_held = true;
+            }
+        }
         state
     }
 
@@ -706,7 +860,11 @@ impl AppState {
             AppEvent::MatchDetailReady { match_id, result } => {
                 self.apply_match_detail(match_id, result)
             }
-            AppEvent::ScoutingReady { request, result } => self.apply_scouting(request, result),
+            AppEvent::LiveFetch {
+                request,
+                local_puuid,
+                update,
+            } => self.apply_live_fetch(request, local_puuid, update),
             AppEvent::BuildsReady { request, result } => self.apply_builds(request, result),
             AppEvent::TierListMetaReady {
                 request,
@@ -781,6 +939,7 @@ impl AppState {
         OverlayPlan {
             gold_show: self.gold_overlay_visible && placed,
             build_show: self.build_overlay_visible && placed,
+            live_show: self.live_overlay_should_show() && placed,
             skill_show: self.skill_overlay_visible && placed,
             trinket_show: self.trinket_overlay_visible && placed,
             benchmark_show: self.benchmark_overlay_visible && placed,
@@ -1377,7 +1536,164 @@ impl AppState {
         self.open_profile_dashboard(RiotId::new(name, tag, region), cx);
     }
 
-    pub fn fetch_live_scouting(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_live(&mut self, cx: &mut Context<Self>) {
+        self.queue_live_roster();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn toggle_live_drawer(&mut self, role: Role, cx: &mut Context<Self>) {
+        self.live.open_lane = if self.live.open_lane == Some(role) {
+            None
+        } else {
+            Some(role)
+        };
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn swap_live_lanes(&mut self, left: Role, right: Role, cx: &mut Context<Self>) {
+        self.live.swap_enemy(left, right);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn nudge_live_lane(&mut self, role: Role, delta: i32, cx: &mut Context<Self>) {
+        self.live.nudge_enemy(role, delta);
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn reset_live_lanes(&mut self, cx: &mut Context<Self>) {
+        self.live.reset_enemy();
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn toggle_live_read(&mut self, cx: &mut Context<Self>) {
+        self.live.read_expanded = !self.live.read_expanded;
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn set_live_overlay_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.live_overlay_enabled = enabled;
+        let _ = self.persist_config();
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_live_overlay_mode(
+        &mut self,
+        mode: yumyum_core::LiveOverlayMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.live_overlay_mode = mode;
+        let _ = self.persist_config();
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_live_hotkey(&mut self, chord: yumyum_core::HotkeyChord, cx: &mut Context<Self>) {
+        match yumyum_win32::publish_live_chord(&self.live_hotkey, chord) {
+            Ok(chord) => {
+                self.config.live_overlay_hotkey = chord;
+                self.hotkey_wake.notify();
+                self.settings_status = Some(format!(
+                    "Live overlay hotkey set to {}.",
+                    self.config.live_overlay_hotkey.display()
+                ));
+                let _ = self.persist_config();
+            }
+            Err(_) => {
+                self.settings_status = Some(
+                    "That shortcut is reserved. Ctrl+G, Ctrl+K, Ctrl+Shift+Y, and Alt+X are unavailable."
+                        .into(),
+                );
+            }
+        }
+        self.finish(Change::Desktop, cx);
+    }
+
+    pub fn clear_live_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.live.open_lane.take().is_some() {
+            self.finish(Change::Desktop, cx);
+        }
+    }
+
+    fn sync_live_phase(&mut self, phase: GameflowPhase) {
+        if self.live.demo.is_some() {
+            return;
+        }
+        match phase {
+            GameflowPhase::ChampSelect => {
+                self.live.screen = yumyum_core::LiveScreen::ChampSelect;
+                self.live.roster = None;
+                self.live.fetching = false;
+                self.live.open_lane = None;
+            }
+            GameflowPhase::GameStart | GameflowPhase::InProgress | GameflowPhase::Reconnect => {
+                if !self.live.fetching && self.live.roster.is_none() {
+                    self.queue_live_roster();
+                }
+            }
+            GameflowPhase::EndOfGame
+            | GameflowPhase::PreEndOfGame
+            | GameflowPhase::WaitingForStats => {
+                self.live.screen = yumyum_core::LiveScreen::Ended;
+                if let Some(roster) = self.live.roster.as_mut() {
+                    roster.screen = yumyum_core::LiveScreen::Ended;
+                }
+            }
+            GameflowPhase::None
+            | GameflowPhase::Lobby
+            | GameflowPhase::Matchmaking
+            | GameflowPhase::ReadyCheck => {
+                self.live.screen = yumyum_core::LiveScreen::Empty;
+                self.live.roster = None;
+                self.live.fetching = false;
+                self.live.open_lane = None;
+            }
+        }
+    }
+
+    fn absorb_lcd_roster(&mut self, snapshot: &LiveGameState) {
+        if self.live.demo.is_some() {
+            return;
+        }
+        if let Some(roster) = self.live.roster.as_mut() {
+            if !roster.lcd_fallback {
+                roster.confirm_lcd_positions(snapshot);
+            }
+            return;
+        }
+        if self.live.fetching {
+            return;
+        }
+        let in_game = matches!(
+            self.gameflow_phase,
+            GameflowPhase::GameStart | GameflowPhase::InProgress | GameflowPhase::Reconnect
+        );
+        let blocked = self.provider.riot_api().is_none()
+            || matches!(
+                self.live.screen,
+                yumyum_core::LiveScreen::Error | yumyum_core::LiveScreen::Partial
+            );
+        if !in_game && !blocked {
+            return;
+        }
+        if let Some(roster) = yumyum_core::roster_from_lcd(snapshot, self.search_region) {
+            self.live.screen = roster.screen;
+            self.live.notice =
+                Some("In-game client roster. Rank and match history need the Riot API.".into());
+            self.live.roster = Some(roster);
+        }
+    }
+
+    fn queue_live_roster(&mut self) {
+        if self.live.demo.is_some() {
+            return;
+        }
+        let Some(riot) = self.provider.riot_api() else {
+            self.live.screen = yumyum_core::LiveScreen::Error;
+            self.live.notice = Some(
+                "Add a Riot API key in Settings. Live scouting uses official Riot APIs only."
+                    .into(),
+            );
+            return;
+        };
         let target = self
             .local_summoner
             .as_ref()
@@ -1386,16 +1702,136 @@ impl AppState {
                 self.current_profile
                     .as_ref()
                     .map(|profile| profile.riot_id.clone())
-            })
-            .or_else(|| RiotId::parse(&self.search_text, self.search_region));
+            });
         let Some(riot_id) = target else {
-            self.scouting_error =
-                Some("Search a player or connect to the League client first.".into());
-            self.finish(Change::Desktop, cx);
+            self.live.screen = yumyum_core::LiveScreen::Error;
+            self.live.notice = Some("Connect to the League client or open a profile first.".into());
             return;
         };
-        self.queue_scouting(riot_id);
-        self.finish(Change::Desktop, cx);
+        self.live.local_puuid = self.current_profile.as_ref().and_then(|profile| {
+            yumyum_core::matching_profile_puuid(
+                &riot_id,
+                &profile.riot_id,
+                profile.puuid.as_deref().unwrap_or(""),
+            )
+        });
+        self.live.hints = self
+            .last_draft_snapshot
+            .as_ref()
+            .map(|draft| {
+                draft
+                    .allies
+                    .iter()
+                    .map(|seat| yumyum_core::AllyLaneHint {
+                        champion_id: if seat.champion_id > 0 {
+                            seat.champion_id
+                        } else {
+                            seat.pick_intent
+                        },
+                        cell_id: seat.cell_id,
+                        role: seat.role,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.live.meta = self.draft_meta.clone().or(self.tier_list_meta.clone());
+        self.live.request = self.live.request.wrapping_add(1);
+        let request = self.live.request;
+        self.live.fetching = true;
+        self.live.screen = yumyum_core::LiveScreen::Loading;
+        let hints = self.live.hints.clone();
+        let meta = self.live.meta.clone();
+        let catalog = Arc::clone(&self.champ_catalog);
+        let storage = self.storage.clone();
+        let tx = self.ui_tx.clone();
+        let known_puuid = self.live.local_puuid.clone();
+        self.rt.spawn(async move {
+            let puuid = if let Some(puuid) = known_puuid {
+                puuid
+            } else {
+                match riot.puuid_for(&riot_id).await {
+                    Ok(puuid) => puuid,
+                    Err(error) => {
+                        let _ = tx
+                            .send(AppEvent::LiveFetch {
+                                request,
+                                local_puuid: String::new(),
+                                update: LiveFetchUpdate::Failed {
+                                    message: error.to_string(),
+                                },
+                            })
+                            .await;
+                        return;
+                    }
+                }
+            };
+            let (send, mut recv) = tokio::sync::mpsc::channel(64);
+            let plan = LiveFetchPlan {
+                region: riot_id.region,
+                puuid: puuid.clone(),
+                catalog,
+                storage: Some(storage),
+                meta,
+                hints,
+            };
+            let fetch = yumyum_providers::run_live_fetch(riot, plan, send);
+            let forward = async {
+                while let Some(update) = recv.recv().await {
+                    if tx
+                        .send(AppEvent::LiveFetch {
+                            request,
+                            local_puuid: puuid.clone(),
+                            update,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(fetch, forward);
+        });
+    }
+
+    fn apply_live_fetch(
+        &mut self,
+        request: u64,
+        local_puuid: String,
+        update: LiveFetchUpdate,
+    ) -> Change {
+        if request != self.live.request {
+            return Change::Silent;
+        }
+        if !local_puuid.is_empty() {
+            self.live.local_puuid = Some(local_puuid);
+        }
+        self.live.apply_fetch(update);
+        Change::Desktop
+    }
+
+    fn live_overlay_should_show(&self) -> bool {
+        if self.live.demo == Some(crate::live_demo::LiveDemoKind::Overlay) {
+            return true;
+        }
+        if self.gameflow_phase == GameflowPhase::ChampSelect {
+            return false;
+        }
+        if !self.config.overlays_enabled
+            || !self.config.live_overlay_enabled
+            || self.config.live_overlay_mode == yumyum_core::LiveOverlayMode::Never
+        {
+            return false;
+        }
+        let session = self.gameflow_phase.is_in_game() || self.live.roster.is_some();
+        if !session {
+            return false;
+        }
+        match self.config.live_overlay_mode {
+            yumyum_core::LiveOverlayMode::Hold => self.live.overlay_held,
+            yumyum_core::LiveOverlayMode::Toggle => self.live.overlay_toggled,
+            yumyum_core::LiveOverlayMode::Never => false,
+        }
     }
 
     #[allow(dead_code)]
@@ -2848,11 +3284,7 @@ impl AppState {
                     self.queue_draft_meta(false);
                     self.queue_draft_roster();
                 }
-                if matches!(phase, GameflowPhase::GameStart | GameflowPhase::InProgress)
-                    && (previous == GameflowPhase::ChampSelect || self.active_tab == AppTab::Draft)
-                {
-                    self.active_tab = AppTab::LiveGame;
-                }
+                self.sync_live_phase(phase);
                 if self.config.post_game_auto_switch
                     && matches!(
                         phase,
@@ -2925,12 +3357,16 @@ impl AppState {
                 Change::Overlay
             }
             AppRuntimeEvent::LiveGameUpdated { state, gold_diff } => {
+                if self.live.demo.is_some() {
+                    return Change::Silent;
+                }
                 if self.using_preview_samples {
                     self.available_builds.clear();
                     self.selected_build_idx = 0;
                     self.live_build_fetch_key = None;
                 }
                 self.using_preview_samples = false;
+                self.absorb_lcd_roster(&state);
                 self.maybe_queue_live_build(&state);
                 self.live_state = Some(state);
                 self.gold_diff = gold_diff;
@@ -2939,6 +3375,9 @@ impl AppState {
                 Change::Overlay
             }
             AppRuntimeEvent::LiveGameEnded => {
+                if self.live.demo.is_some() {
+                    return Change::Silent;
+                }
                 if self.preview_overlay_mode {
                     self.install_preview_samples();
                 } else {
@@ -2984,6 +3423,24 @@ impl AppState {
                     self.tab_held = false;
                     Change::Overlay
                 }
+            }
+            AppRuntimeEvent::HotkeyTriggered(AppHotkey::LiveOverlayDown) => {
+                match self.config.live_overlay_mode {
+                    yumyum_core::LiveOverlayMode::Hold => self.live.overlay_held = true,
+                    yumyum_core::LiveOverlayMode::Toggle => {
+                        self.live.overlay_toggled = !self.live.overlay_toggled;
+                    }
+                    yumyum_core::LiveOverlayMode::Never => {}
+                }
+                Change::Overlay
+            }
+            AppRuntimeEvent::HotkeyTriggered(AppHotkey::LiveOverlayUp) => {
+                self.live.overlay_held = false;
+                Change::Overlay
+            }
+            AppRuntimeEvent::HotkeyTriggered(AppHotkey::ToggleLiveOverlay) => {
+                self.live.overlay_toggled = !self.live.overlay_toggled;
+                Change::Overlay
             }
             AppRuntimeEvent::LeagueWindowChanged(rect) => {
                 if self.league_window_rect == rect {
@@ -3185,28 +3642,6 @@ impl AppState {
         }
     }
 
-    fn apply_scouting(
-        &mut self,
-        request: u64,
-        result: std::result::Result<Option<LiveGameScouting>, String>,
-    ) -> Change {
-        if request != self.scouting_request {
-            return Change::Silent;
-        }
-        self.scouting_loading = false;
-        match result {
-            Ok(scouting) => {
-                self.live_scouting = scouting;
-                self.scouting_error = None;
-                Change::Desktop
-            }
-            Err(err) => {
-                self.scouting_error = Some(err);
-                Change::Desktop
-            }
-        }
-    }
-
     fn apply_builds(
         &mut self,
         request: u64,
@@ -3356,22 +3791,6 @@ impl AppState {
         self.rt.spawn(async move {
             let result = fetch_profile_bundle(provider, storage, game, riot_id).await;
             let _ = tx.send(AppEvent::ProfileReady { request, result }).await;
-        });
-    }
-
-    fn queue_scouting(&mut self, riot_id: RiotId) {
-        self.scouting_request = self.scouting_request.wrapping_add(1);
-        let request = self.scouting_request;
-        self.scouting_loading = true;
-        self.scouting_error = None;
-        let provider = Arc::clone(&self.provider);
-        let tx = self.ui_tx.clone();
-        self.rt.spawn(async move {
-            let result = provider
-                .fetch_live_scouting(&riot_id)
-                .await
-                .map_err(|err| err.to_string());
-            let _ = tx.send(AppEvent::ScoutingReady { request, result }).await;
         });
     }
 
@@ -4195,6 +4614,7 @@ impl AppState {
             || self.benchmark_overlay_visible
             || self.skill_overlay_visible
             || self.trinket_overlay_visible
+            || self.live_overlay_should_show()
         {
             self.overlay_repaint_count = self.overlay_repaint_count.saturating_add(1);
         }
@@ -4205,6 +4625,15 @@ impl AppState {
     }
 
     fn overlay_anchor(&self) -> Option<LeagueWindowRect> {
+        if self.live.demo == Some(crate::live_demo::LiveDemoKind::Overlay) {
+            return Some(LeagueWindowRect {
+                left: 80,
+                top: 40,
+                width: 1920,
+                height: 1080,
+                is_foreground: true,
+            });
+        }
         if let Some(rect) = self.league_window_rect {
             return Some(rect);
         }
@@ -4238,6 +4667,9 @@ impl AppState {
     }
 
     fn clear_live_session(&mut self) {
+        if self.live.demo.is_some() {
+            return;
+        }
         let preview = self.using_preview_samples;
         self.live_state = None;
         self.gold_diff = None;
@@ -4262,6 +4694,9 @@ impl AppState {
     }
 
     fn recompute_live_intel_with(&mut self, swaps: &[(usize, usize)]) {
+        if self.live.demo.is_some() {
+            return;
+        }
         if let Some(state) = self.live_state.clone() {
             let inventory = self.local_inventory_gold(&state);
             self.live_benchmark = Some(live_benchmark(&state, swaps, inventory));
@@ -4898,7 +5333,7 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
         champion_pool: pool,
         tags: vec![
             PlayerTag {
-                label: "Hot Streak (3W)".into(),
+                label: "3W streak".into(),
                 tooltip: "Won the last 3 ranked games".into(),
                 sentiment: TagSentiment::Positive,
             },
@@ -4906,11 +5341,6 @@ fn demo_profile(riot_id: &RiotId) -> PlayerProfile {
                 label: "Ahri Main".into(),
                 tooltip: "64.6% win rate over 48 games".into(),
                 sentiment: TagSentiment::Positive,
-            },
-            PlayerTag {
-                label: "High CS (7.6/m)".into(),
-                tooltip: "Consistently out-farms lane opponents".into(),
-                sentiment: TagSentiment::Neutral,
             },
         ],
         source_label: "Demo Snapshot".into(),
@@ -6012,6 +6442,25 @@ async fn load_matrix_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_live_fixtures_match_the_loaded_roster_clock() {
+        let win = demo_live_win_probability();
+        assert_eq!(win.summary, "Gold +1.3k · 2 Dragons");
+        let bench = demo_live_benchmark();
+        assert_eq!(bench.opponent_champion.as_deref(), Some("Malphite"));
+        assert!(bench.comparing_opponent);
+        assert_eq!(bench.pace_label, "Ahead");
+        assert!((bench.cs_per_min - 7.8).abs() < f32::EPSILON);
+        let gold = demo_gold_diff();
+        assert_eq!(gold.game_time_secs, (12 * 60 + 34) as f64);
+        assert_eq!(gold.team_gold_diff, 1_280);
+        assert_eq!(gold.lanes.len(), 5);
+        assert!(gold.lanes[0].is_local_lane);
+        assert_eq!(gold.lanes[0].chaos_player, "Iron Brush");
+        assert_eq!(gold.order_total_gold, 42_800);
+        assert_eq!(gold.chaos_total_gold, 41_520);
+    }
 
     #[test]
     fn hibernate_only_on_the_transition_into_a_game() {

@@ -33,6 +33,12 @@ pub const TRINKET_OVERLAY_HEIGHT: f32 = 68.0;
 pub const BENCHMARK_OVERLAY_WIDTH: f32 = 372.0;
 pub const BENCHMARK_OVERLAY_HEIGHT: f32 = 76.0;
 
+/// Live roster card. 760×318 at 1080p, then `live_overlay_scale`.
+pub const LIVE_OVERLAY_WIDTH: f32 = 760.0;
+pub const LIVE_OVERLAY_HEIGHT: f32 = 318.0;
+/// Top of the live roster, measured down from the top of a 1080p client.
+pub const LIVE_OVERLAY_TOP: f32 = 120.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct OverlayCalibration {
     pub scoreboard_scale: f32,
@@ -41,6 +47,7 @@ pub(crate) struct OverlayCalibration {
     pub skill_bar_offset_x: i32,
     pub skill_bar_offset_y: i32,
     pub skill_bar_scale: f32,
+    pub live_overlay_scale: f32,
 }
 
 impl Default for OverlayCalibration {
@@ -52,6 +59,7 @@ impl Default for OverlayCalibration {
             skill_bar_offset_x: 0,
             skill_bar_offset_y: 0,
             skill_bar_scale: 1.0,
+            live_overlay_scale: 1.0,
         }
     }
 }
@@ -71,6 +79,7 @@ pub(crate) struct OverlayFrames {
     pub skill: OverlayFrame,
     pub trinket: OverlayFrame,
     pub benchmark: OverlayFrame,
+    pub live: OverlayFrame,
 }
 
 pub(crate) fn overlay_frames(window: LeagueWindowRect, cal: &OverlayCalibration) -> OverlayFrames {
@@ -81,6 +90,27 @@ pub(crate) fn overlay_frames(window: LeagueWindowRect, cal: &OverlayCalibration)
         skill: skill_frame(window, cal),
         trinket: trinket_frame(window),
         benchmark: benchmark_frame(window),
+        live: live_frame(window, cal),
+    }
+}
+
+fn live_frame(window: LeagueWindowRect, cal: &OverlayCalibration) -> OverlayFrame {
+    let scale = resolution_scale(window) * live_overlay_factor(cal.live_overlay_scale);
+    let width = (LIVE_OVERLAY_WIDTH * scale).round() as i32;
+    let height = (LIVE_OVERLAY_HEIGHT * scale).round() as i32;
+    OverlayFrame {
+        x: window.left + (window.width - width) / 2,
+        y: window.top + (LIVE_OVERLAY_TOP * scale).round() as i32,
+        width,
+        height,
+    }
+}
+
+fn live_overlay_factor(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.max(0.5)
+    } else {
+        1.0
     }
 }
 
@@ -270,5 +300,39 @@ mod tests {
             clamped.skill.y + clamped.skill.height,
             window.top + window.height
         );
+    }
+
+    #[test]
+    fn live_roster_is_760_by_318_at_1080p_and_follows_live_overlay_scale() {
+        let window = client();
+        let frames = overlay_frames(window, &OverlayCalibration::default());
+        assert_eq!(frames.live.width, 760);
+        assert_eq!(frames.live.height, 318);
+        assert_eq!(frames.live.x, window.left + (window.width - 760) / 2);
+        assert_eq!(frames.live.y, window.top + 120);
+
+        let scaled = overlay_frames(
+            window,
+            &OverlayCalibration {
+                live_overlay_scale: 1.5,
+                ..OverlayCalibration::default()
+            },
+        );
+        assert_eq!(scaled.live.width, (760.0_f32 * 1.5).round() as i32);
+        assert_eq!(scaled.live.height, (318.0_f32 * 1.5).round() as i32);
+        assert_eq!(scaled.live.y, window.top + (120.0_f32 * 1.5).round() as i32);
+        assert_eq!(
+            scaled.live.x,
+            window.left + (window.width - scaled.live.width) / 2
+        );
+
+        let taller = LeagueWindowRect {
+            height: 1440,
+            ..window
+        };
+        let res = overlay_frames(taller, &OverlayCalibration::default());
+        let factor = 1440.0_f32 / 1080.0;
+        assert_eq!(res.live.width, (760.0_f32 * factor).round() as i32);
+        assert_eq!(res.live.height, (318.0_f32 * factor).round() as i32);
     }
 }

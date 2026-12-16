@@ -8,6 +8,7 @@ mod charts;
 mod draft_view;
 mod format;
 pub mod glyph;
+mod live_roster;
 mod live_view;
 mod main_window;
 mod names;
@@ -24,8 +25,9 @@ pub use main_window::MainWindowView;
 pub use overlays::{
     BENCHMARK_OVERLAY_HEIGHT, BENCHMARK_OVERLAY_WIDTH, BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH,
     BenchmarkOverlayView, BuildOverlayView, GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH, GoldDiffOverlayView,
-    SKILL_OVERLAY_HEIGHT, SKILL_OVERLAY_WIDTH, SkillUpOverlayView, TRINKET_OVERLAY_HEIGHT,
-    TRINKET_OVERLAY_WIDTH, TrinketOverlayView,
+    LIVE_OVERLAY_HEIGHT, LIVE_OVERLAY_WIDTH, LiveOverlayView, SKILL_OVERLAY_HEIGHT,
+    SKILL_OVERLAY_WIDTH, SkillUpOverlayView, TRINKET_OVERLAY_HEIGHT, TRINKET_OVERLAY_WIDTH,
+    TrinketOverlayView,
 };
 
 pub(crate) fn t(text: impl Into<SharedString>) -> SharedString {

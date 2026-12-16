@@ -11,37 +11,131 @@ use gpui::{AssetSource, SharedString};
 pub struct Assets;
 
 static ICONS: &[(&str, &[u8])] = &[
-    ("icons/user.svg", include_bytes!("../../../assets/icons/user.svg")),
-    ("icons/swords.svg", include_bytes!("../../../assets/icons/swords.svg")),
-    ("icons/radio.svg", include_bytes!("../../../assets/icons/radio.svg")),
-    ("icons/chart-line.svg", include_bytes!("../../../assets/icons/chart-line.svg")),
-    ("icons/book-marked.svg", include_bytes!("../../../assets/icons/book-marked.svg")),
-    ("icons/settings.svg", include_bytes!("../../../assets/icons/settings.svg")),
-    ("icons/search.svg", include_bytes!("../../../assets/icons/search.svg")),
-    ("icons/refresh-cw.svg", include_bytes!("../../../assets/icons/refresh-cw.svg")),
-    ("icons/arrow-left-right.svg", include_bytes!("../../../assets/icons/arrow-left-right.svg")),
-    ("icons/ban.svg", include_bytes!("../../../assets/icons/ban.svg")),
-    ("icons/check.svg", include_bytes!("../../../assets/icons/check.svg")),
-    ("icons/chevron-down.svg", include_bytes!("../../../assets/icons/chevron-down.svg")),
-    ("icons/chevron-up.svg", include_bytes!("../../../assets/icons/chevron-up.svg")),
-    ("icons/shield.svg", include_bytes!("../../../assets/icons/shield.svg")),
-    ("icons/trees.svg", include_bytes!("../../../assets/icons/trees.svg")),
-    ("icons/wand-sparkles.svg", include_bytes!("../../../assets/icons/wand-sparkles.svg")),
-    ("icons/crosshair.svg", include_bytes!("../../../assets/icons/crosshair.svg")),
-    ("icons/hand-heart.svg", include_bytes!("../../../assets/icons/hand-heart.svg")),
-    ("icons/castle.svg", include_bytes!("../../../assets/icons/castle.svg")),
-    ("icons/flame.svg", include_bytes!("../../../assets/icons/flame.svg")),
-    ("icons/crown.svg", include_bytes!("../../../assets/icons/crown.svg")),
-    ("icons/eye.svg", include_bytes!("../../../assets/icons/eye.svg")),
-    ("icons/gem.svg", include_bytes!("../../../assets/icons/gem.svg")),
-    ("icons/github.svg", include_bytes!("../../../assets/icons/github.svg")),
-    ("icons/lock.svg", include_bytes!("../../../assets/icons/lock.svg")),
-    ("icons/zap.svg", include_bytes!("../../../assets/icons/zap.svg")),
-    ("icons/trending-up.svg", include_bytes!("../../../assets/icons/trending-up.svg")),
-    ("icons/trending-down.svg", include_bytes!("../../../assets/icons/trending-down.svg")),
+    (
+        "icons/user.svg",
+        include_bytes!("../../../assets/icons/user.svg"),
+    ),
+    (
+        "icons/swords.svg",
+        include_bytes!("../../../assets/icons/swords.svg"),
+    ),
+    (
+        "icons/radio.svg",
+        include_bytes!("../../../assets/icons/radio.svg"),
+    ),
+    (
+        "icons/chart-line.svg",
+        include_bytes!("../../../assets/icons/chart-line.svg"),
+    ),
+    (
+        "icons/book-marked.svg",
+        include_bytes!("../../../assets/icons/book-marked.svg"),
+    ),
+    (
+        "icons/settings.svg",
+        include_bytes!("../../../assets/icons/settings.svg"),
+    ),
+    (
+        "icons/search.svg",
+        include_bytes!("../../../assets/icons/search.svg"),
+    ),
+    (
+        "icons/refresh-cw.svg",
+        include_bytes!("../../../assets/icons/refresh-cw.svg"),
+    ),
+    (
+        "icons/arrow-left-right.svg",
+        include_bytes!("../../../assets/icons/arrow-left-right.svg"),
+    ),
+    (
+        "icons/ban.svg",
+        include_bytes!("../../../assets/icons/ban.svg"),
+    ),
+    (
+        "icons/check.svg",
+        include_bytes!("../../../assets/icons/check.svg"),
+    ),
+    (
+        "icons/chevron-down.svg",
+        include_bytes!("../../../assets/icons/chevron-down.svg"),
+    ),
+    (
+        "icons/chevron-up.svg",
+        include_bytes!("../../../assets/icons/chevron-up.svg"),
+    ),
+    (
+        "icons/shield.svg",
+        include_bytes!("../../../assets/icons/shield.svg"),
+    ),
+    (
+        "icons/trees.svg",
+        include_bytes!("../../../assets/icons/trees.svg"),
+    ),
+    (
+        "icons/wand-sparkles.svg",
+        include_bytes!("../../../assets/icons/wand-sparkles.svg"),
+    ),
+    (
+        "icons/crosshair.svg",
+        include_bytes!("../../../assets/icons/crosshair.svg"),
+    ),
+    (
+        "icons/hand-heart.svg",
+        include_bytes!("../../../assets/icons/hand-heart.svg"),
+    ),
+    (
+        "icons/castle.svg",
+        include_bytes!("../../../assets/icons/castle.svg"),
+    ),
+    (
+        "icons/flame.svg",
+        include_bytes!("../../../assets/icons/flame.svg"),
+    ),
+    (
+        "icons/crown.svg",
+        include_bytes!("../../../assets/icons/crown.svg"),
+    ),
+    (
+        "icons/eye.svg",
+        include_bytes!("../../../assets/icons/eye.svg"),
+    ),
+    (
+        "icons/gem.svg",
+        include_bytes!("../../../assets/icons/gem.svg"),
+    ),
+    (
+        "icons/github.svg",
+        include_bytes!("../../../assets/icons/github.svg"),
+    ),
+    (
+        "icons/lock.svg",
+        include_bytes!("../../../assets/icons/lock.svg"),
+    ),
+    (
+        "icons/zap.svg",
+        include_bytes!("../../../assets/icons/zap.svg"),
+    ),
+    (
+        "icons/trending-up.svg",
+        include_bytes!("../../../assets/icons/trending-up.svg"),
+    ),
+    (
+        "icons/trending-down.svg",
+        include_bytes!("../../../assets/icons/trending-down.svg"),
+    ),
     ("icons/x.svg", include_bytes!("../../../assets/icons/x.svg")),
-    ("icons/info.svg", include_bytes!("../../../assets/icons/info.svg")),
-    ("icons/sparkles.svg", include_bytes!("../../../assets/icons/sparkles.svg")),
+    (
+        "icons/info.svg",
+        include_bytes!("../../../assets/icons/info.svg"),
+    ),
+    (
+        "icons/sparkles.svg",
+        include_bytes!("../../../assets/icons/sparkles.svg"),
+    ),
+    (
+        "icons/grip-vertical.svg",
+        include_bytes!("../../../assets/icons/grip-vertical.svg"),
+    ),
 ];
 
 impl AssetSource for Assets {
@@ -84,10 +178,7 @@ mod tests {
                 svg.contains("currentColor"),
                 "{name} must paint with currentColor"
             );
-            assert!(
-                !svg.contains("fill=\"#"),
-                "{name} has a hardcoded hex fill"
-            );
+            assert!(!svg.contains("fill=\"#"), "{name} has a hardcoded hex fill");
             assert!(
                 !svg.contains("stroke=\"#"),
                 "{name} has a hardcoded hex stroke"
@@ -99,8 +190,8 @@ mod tests {
     fn every_icon_svg_on_disk_is_registered() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
         let mut on_disk = std::collections::BTreeSet::new();
-        let entries = std::fs::read_dir(&dir)
-            .unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
+        let entries =
+            std::fs::read_dir(&dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
         for entry in entries {
             let entry = entry.unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
             let name = entry.file_name();

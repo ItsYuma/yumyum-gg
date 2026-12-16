@@ -12,7 +12,28 @@ use std::time::Duration;
 #[cfg(windows)]
 use std::time::Instant;
 
-use yumyum_core::AppHotkey;
+use yumyum_core::{AppHotkey, HotkeyChord};
+
+const MOD_ALT_BIT: u32 = 0x0001;
+const MOD_CONTROL_BIT: u32 = 0x0002;
+const MOD_SHIFT_BIT: u32 = 0x0004;
+const MOD_NOREPEAT_BIT: u32 = 0x4000;
+
+/// Maps a chord to `(modifiers | MOD_NOREPEAT, virtual key)`.
+pub fn chord_to_win32(chord: &HotkeyChord) -> (u32, u32) {
+    let mut modifiers = MOD_NOREPEAT_BIT;
+    if chord.alt {
+        modifiers |= MOD_ALT_BIT;
+    }
+    if chord.ctrl {
+        modifiers |= MOD_CONTROL_BIT;
+    }
+    if chord.shift {
+        modifiers |= MOD_SHIFT_BIT;
+    }
+    let vk = u32::from(u8::try_from(chord.key.to_ascii_uppercase()).unwrap_or(b'L'));
+    (modifiers, vk)
+}
 
 #[cfg(windows)]
 use windows_sys::Win32::{
@@ -36,6 +57,8 @@ const HOTKEY_GOLD: i32 = 1;
 const HOTKEY_BUILD: i32 = 2;
 #[cfg(windows)]
 const HOTKEY_MAIN: i32 = 3;
+#[cfg_attr(not(windows), allow(dead_code))]
+const HOTKEY_LIVE: i32 = 4;
 #[cfg(windows)]
 const TAB_POLL_MS: u32 = 16;
 
@@ -49,22 +72,18 @@ struct ListenerState {
 /// The handle is `Sync`, so [`notify`](HotkeyHandle::notify) can run from the
 /// thread that flips `is_league_focused` or `hold_enabled`.
 #[must_use = "dropping the handle unregisters hotkeys and joins the listener"]
-pub struct HotkeyHandle {
+#[derive(Clone)]
+pub struct HotkeyWake {
     state: Arc<ListenerState>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: thread::Thread,
 }
 
-impl HotkeyHandle {
-    /// Wakes an idle listener so it re-reads the focus and hold flags.
-    ///
-    /// While tab sampling is off the thread waits with `INFINITE` (~0% CPU).
-    /// Call this after storing either flag. A registered hotkey also wakes it.
+impl HotkeyWake {
     pub fn notify(&self) {
         if self.state.stop.load(Ordering::Acquire) {
             return;
         }
         let tid = self.state.thread_id.load(Ordering::Acquire);
-        // Only the live listener may be poked. A quit thread id can be reused.
         #[cfg(windows)]
         if tid != 0 && !self.state.stop.load(Ordering::Acquire) {
             unsafe {
@@ -73,9 +92,27 @@ impl HotkeyHandle {
         }
         #[cfg(not(windows))]
         let _ = tid;
-        if let Some(handle) = self.thread.lock().unwrap().as_ref() {
-            handle.thread().unpark();
-        }
+        self.thread.unpark();
+    }
+}
+
+pub struct HotkeyHandle {
+    state: Arc<ListenerState>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    wake: HotkeyWake,
+}
+
+impl HotkeyHandle {
+    /// Wakes an idle listener so it re-reads the focus and hold flags.
+    ///
+    /// While tab sampling is off the thread waits with `INFINITE` (~0% CPU).
+    /// Call this after storing either flag. A registered hotkey also wakes it.
+    pub fn notify(&self) {
+        self.wake.notify();
+    }
+
+    pub fn wake(&self) -> HotkeyWake {
+        self.wake.clone()
     }
 
     /// Unregisters hotkeys, posts `WM_QUIT`, and joins the listener.
@@ -128,14 +165,29 @@ impl Drop for HotkeyHandle {
     }
 }
 
-/// Registers `Ctrl+G`, `Ctrl+K`, and `Ctrl+Shift+Y`, and samples Tab while
-/// both `is_league_focused` and `hold_enabled` are true.
+/// Registers `Ctrl+G`, `Ctrl+K`, `Ctrl+Shift+Y`, and the Live overlay chord.
 ///
-/// After storing either flag, call [`HotkeyHandle::notify`] so an idle listener
-/// (blocked with `INFINITE`) wakes and starts the 35ms Tab cadence.
+/// The live chord defaults to `Ctrl+Shift+L`. Replace the mutex value and call
+/// [`HotkeyHandle::notify`] to re-register it. `Alt+X` is rejected before it
+/// is stored.
 pub fn spawn_hotkey_listener(
     is_league_focused: Arc<AtomicBool>,
     hold_enabled: Arc<AtomicBool>,
+    on_hotkey: impl Fn(AppHotkey) + Send + 'static,
+) -> HotkeyHandle {
+    spawn_hotkey_listener_with(
+        is_league_focused,
+        hold_enabled,
+        Arc::new(Mutex::new(HotkeyChord::default())),
+        on_hotkey,
+    )
+}
+
+/// Same as [`spawn_hotkey_listener`] with a shared Live overlay chord.
+pub fn spawn_hotkey_listener_with(
+    is_league_focused: Arc<AtomicBool>,
+    hold_enabled: Arc<AtomicBool>,
+    live_chord: Arc<Mutex<HotkeyChord>>,
     on_hotkey: impl Fn(AppHotkey) + Send + 'static,
 ) -> HotkeyHandle {
     let state = Arc::new(ListenerState {
@@ -145,12 +197,35 @@ pub fn spawn_hotkey_listener(
     let state_thread = Arc::clone(&state);
     let thread = thread::Builder::new()
         .name("yumyum-hotkeys".to_owned())
-        .spawn(move || run_listener(state_thread, is_league_focused, hold_enabled, on_hotkey))
+        .spawn(move || {
+            run_listener(
+                state_thread,
+                is_league_focused,
+                hold_enabled,
+                live_chord,
+                on_hotkey,
+            )
+        })
         .expect("spawn hotkey listener");
+    let wake = HotkeyWake {
+        state: Arc::clone(&state),
+        thread: thread.thread().clone(),
+    };
     HotkeyHandle {
         state,
         thread: Mutex::new(Some(thread)),
+        wake,
     }
+}
+
+/// Stores a validated chord where the listener will read it on the next wake.
+pub fn publish_live_chord(
+    slot: &Mutex<HotkeyChord>,
+    chord: HotkeyChord,
+) -> Result<HotkeyChord, yumyum_core::HotkeyReject> {
+    let chord = chord.validate()?;
+    *slot.lock().unwrap_or_else(|error| error.into_inner()) = chord.clone();
+    Ok(chord)
 }
 
 #[cfg(windows)]
@@ -158,6 +233,7 @@ fn run_listener<F>(
     state: Arc<ListenerState>,
     is_league_focused: Arc<AtomicBool>,
     hold_enabled: Arc<AtomicBool>,
+    live_chord: Arc<Mutex<HotkeyChord>>,
     on_hotkey: F,
 ) where
     F: Fn(AppHotkey) + Send + 'static,
@@ -172,15 +248,23 @@ fn run_listener<F>(
     }
 
     let mut tab_down = false;
+    let mut live_down = false;
+    let mut registered_live = HotkeyChord::default();
+    sync_live_hotkey(&live_chord, &mut registered_live);
     loop {
         if state.stop.load(Ordering::Acquire) {
             break;
         }
+        sync_live_hotkey(&live_chord, &mut registered_live);
         let sample_tab =
             is_league_focused.load(Ordering::Relaxed) && hold_enabled.load(Ordering::Relaxed);
         // Idle: block until a hotkey, notify, or WM_QUIT. No timer, no spin.
         // Tab sampling: 35ms kernel timeout, and only while both flags are set.
-        let timeout = if sample_tab { TAB_POLL_MS } else { INFINITE };
+        let timeout = if sample_tab || live_down {
+            TAB_POLL_MS
+        } else {
+            INFINITE
+        };
         let wake =
             unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), FALSE, timeout, QS_ALLINPUT) };
         if state.stop.load(Ordering::Acquire) {
@@ -190,9 +274,16 @@ fn run_listener<F>(
         let mut quit = false;
         let mut drained = false;
         if wake != WAIT_TIMEOUT && wake != WAIT_FAILED {
-            let outcome = drain_messages(&on_hotkey);
+            let outcome = drain_messages(&on_hotkey, &mut live_down);
             quit = outcome.quit;
             drained = outcome.drained;
+        }
+        if live_down {
+            let chord = live_chord.lock().unwrap().clone();
+            if !chord_held(&chord) {
+                live_down = false;
+                on_hotkey(AppHotkey::LiveOverlayUp);
+            }
         }
         if quit || state.stop.load(Ordering::Acquire) {
             break;
@@ -211,6 +302,7 @@ fn run_listener<F>(
     state: Arc<ListenerState>,
     _is_league_focused: Arc<AtomicBool>,
     _hold_enabled: Arc<AtomicBool>,
+    _live_chord: Arc<Mutex<HotkeyChord>>,
     _on_hotkey: F,
 ) where
     F: Fn(AppHotkey) + Send + 'static,
@@ -245,7 +337,7 @@ struct Drain {
 }
 
 #[cfg(windows)]
-fn drain_messages(on_hotkey: &impl Fn(AppHotkey)) -> Drain {
+fn drain_messages(on_hotkey: &impl Fn(AppHotkey), live_down: &mut bool) -> Drain {
     let mut quit = false;
     let mut drained = false;
     loop {
@@ -256,11 +348,39 @@ fn drain_messages(on_hotkey: &impl Fn(AppHotkey)) -> Drain {
         drained = true;
         match msg.message {
             WM_QUIT => quit = true,
+            WM_HOTKEY if msg.wParam as i32 == HOTKEY_LIVE => {
+                *live_down = true;
+                on_hotkey(AppHotkey::LiveOverlayDown);
+            }
             WM_HOTKEY => dispatch_hotkey(msg.wParam, on_hotkey),
             _ => {}
         }
     }
     Drain { quit, drained }
+}
+
+#[cfg(windows)]
+fn sync_live_hotkey(config: &Mutex<HotkeyChord>, registered: &mut HotkeyChord) {
+    let next = config.lock().unwrap().clone();
+    if next == *registered {
+        return;
+    }
+    unsafe {
+        UnregisterHotKey(std::ptr::null_mut(), HOTKEY_LIVE);
+    }
+    let (modifiers, vk) = chord_to_win32(&next);
+    register(HOTKEY_LIVE, modifiers, vk, &next.display());
+    *registered = next;
+}
+
+#[cfg(windows)]
+fn chord_held(chord: &HotkeyChord) -> bool {
+    let (_modifiers, vk) = chord_to_win32(chord);
+    let key_down = unsafe { GetAsyncKeyState(vk as i32) } < 0;
+    let ctrl_ok = !chord.ctrl || unsafe { GetAsyncKeyState(0x11) } < 0;
+    let shift_ok = !chord.shift || unsafe { GetAsyncKeyState(0x10) } < 0;
+    let alt_ok = !chord.alt || unsafe { GetAsyncKeyState(0x12) } < 0;
+    key_down && ctrl_ok && shift_ok && alt_ok
 }
 
 #[cfg(windows)]
@@ -334,6 +454,12 @@ impl RegisteredHotkeys {
             u32::from(b'Y'),
             "Ctrl+Shift+Y",
         );
+        register(
+            HOTKEY_LIVE,
+            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+            u32::from(b'L'),
+            "Ctrl+Shift+L",
+        );
         Self
     }
 }
@@ -345,6 +471,7 @@ impl Drop for RegisteredHotkeys {
             UnregisterHotKey(std::ptr::null_mut(), HOTKEY_GOLD);
             UnregisterHotKey(std::ptr::null_mut(), HOTKEY_BUILD);
             UnregisterHotKey(std::ptr::null_mut(), HOTKEY_MAIN);
+            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_LIVE);
         }
     }
 }
@@ -397,6 +524,38 @@ mod tests {
         assert_eq!(tab_transition(true, true), None);
         assert_eq!(tab_transition(false, true), Some(AppHotkey::HoldTabDown));
         assert_eq!(tab_transition(true, false), Some(AppHotkey::HoldTabUp));
+    }
+
+    #[test]
+    fn rebound_chord_passes_through_the_shared_slot() {
+        let slot = Mutex::new(yumyum_core::HotkeyChord::default());
+        let stored = super::publish_live_chord(
+            &slot,
+            yumyum_core::HotkeyChord {
+                ctrl: true,
+                shift: false,
+                alt: true,
+                key: 'p',
+            },
+        )
+        .expect("chord");
+        let (modifiers, vk) = super::chord_to_win32(&stored);
+        let (defaults, _) = super::chord_to_win32(&yumyum_core::HotkeyChord::default());
+        assert_ne!(modifiers, defaults);
+        assert_eq!(vk, u32::from(b'P'));
+        assert_ne!(modifiers & 0x0001, 0);
+        assert_eq!(modifiers & 0x0004, 0);
+        assert_eq!(slot.lock().unwrap().key, 'P');
+    }
+
+    #[test]
+    fn ctrl_shift_l_maps_to_the_win32_chord() {
+        let (modifiers, vk) = super::chord_to_win32(&yumyum_core::HotkeyChord::default());
+        assert_eq!(vk, u32::from(b'L'));
+        assert_ne!(modifiers & 0x0002, 0);
+        assert_ne!(modifiers & 0x0004, 0);
+        assert_eq!(modifiers & 0x0001, 0);
+        assert_ne!(modifiers & 0x4000, 0);
     }
 
     #[test]

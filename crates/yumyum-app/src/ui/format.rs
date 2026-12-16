@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use yumyum_core::{DataSourceMode, GameflowPhase, OverlayDisplayMode};
+use yumyum_core::{DataSourceMode, OverlayDisplayMode};
 
 pub fn format_duration(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
@@ -83,22 +83,6 @@ pub fn skill_priority(raw: &str) -> String {
         "—".to_string()
     } else {
         letters.join(" > ")
-    }
-}
-
-pub fn phase_label(phase: GameflowPhase) -> &'static str {
-    match phase {
-        GameflowPhase::None => "Idle",
-        GameflowPhase::Lobby => "Lobby",
-        GameflowPhase::Matchmaking => "Queue",
-        GameflowPhase::ReadyCheck => "Ready Check",
-        GameflowPhase::ChampSelect => "Champ Select",
-        GameflowPhase::GameStart => "Game Start",
-        GameflowPhase::InProgress => "In Game",
-        GameflowPhase::WaitingForStats => "Waiting for Stats",
-        GameflowPhase::PreEndOfGame => "Post Game",
-        GameflowPhase::EndOfGame => "End of Game",
-        GameflowPhase::Reconnect => "Reconnect",
     }
 }
 

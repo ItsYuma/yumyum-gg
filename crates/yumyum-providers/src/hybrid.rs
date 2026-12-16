@@ -748,11 +748,15 @@ impl HybridProvider {
             if trimmed.is_empty() {
                 None
             } else {
-                Some(RiotApiProvider::with_client(
+                let provider = RiotApiProvider::with_client(
                     trimmed,
                     self.client.clone(),
                     Arc::clone(&self.champions),
-                ))
+                );
+                Some(match self.storage.clone() {
+                    Some(storage) => provider.with_storage(storage),
+                    None => provider,
+                })
             }
         });
         *self.riot.write().unwrap_or_else(|error| error.into_inner()) = provider;
@@ -944,6 +948,10 @@ impl HybridProvider {
                 }
             }
         }
+    }
+
+    pub fn riot_api(&self) -> Option<RiotApiProvider> {
+        self.riot()
     }
 
     fn riot(&self) -> Option<RiotApiProvider> {

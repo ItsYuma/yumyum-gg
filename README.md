@@ -40,6 +40,7 @@ You can control the overlays and main window from anywhere in Windows.
 | `Ctrl + G` | Toggle the Gold Difference overlay |
 | `Ctrl + K` | Toggle the Build Advisor overlay |
 | `Ctrl + Shift + Y` | Show or hide the main window |
+| `Ctrl + Shift + L` | Hold to show the Live roster overlay. Rebind it in Settings. Never Alt+X. |
 | Hold `Tab` | Show overlays set to hold mode while League is in focus |
 
 To test the overlays outside a match, click **Preview Overlays** in the top bar.

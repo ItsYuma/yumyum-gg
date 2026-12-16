@@ -16,9 +16,12 @@ const OWNER: &str = "ItsYuma";
 const REPO: &str = "yumyum-gg";
 const ROLLING_TAG: &str = "latest";
 const MAX_UPDATE_BYTES: usize = 100 * 1024 * 1024;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
+#[cfg(any(windows, test))]
 const RELAUNCH_SCRIPT: &str = r#"param(
     [Parameter(Mandatory = $true)][uint32]$WaitPid,
     [Parameter(Mandatory = $true)][string]$Target

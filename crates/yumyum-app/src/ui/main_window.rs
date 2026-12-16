@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, CursorStyle, Entity, FontWeight, IntoElement, MouseButton, ObjectFit,
-    Render, Subscription, Window, WindowControlArea, div, img, prelude::*, px,
+    AnyElement, Context, CursorStyle, Entity, FocusHandle, FontWeight, IntoElement, MouseButton,
+    ObjectFit, Render, Subscription, Window, WindowControlArea, div, img, prelude::*, px,
 };
 use rustc_hash::FxHashMap;
 use yumyum_core::{GameId, GameflowPhase, RiotId, Role};
@@ -144,6 +144,38 @@ pub(crate) fn build_omni_items(
     items
 }
 
+fn step_live_lane(current: Option<Role>, delta: i32) -> Role {
+    let lanes = Role::LANES;
+    let Some(index) = current.and_then(|role| lanes.iter().position(|lane| *lane == role)) else {
+        return if delta < 0 { Role::Support } else { Role::Top };
+    };
+    let last = lanes.len() as i32 - 1;
+    let next = (index as i32 + delta).clamp(0, last) as usize;
+    lanes[next]
+}
+
+fn chord_from_keystroke(stroke: &gpui::Keystroke) -> Option<yumyum_core::HotkeyChord> {
+    let token = stroke
+        .key_char
+        .clone()
+        .unwrap_or_else(|| stroke.key.clone());
+    let mut chars = token.chars();
+    let key = chars.next()?;
+    if chars.next().is_some() || !key.is_ascii_alphanumeric() {
+        return None;
+    }
+    let ctrl = stroke.modifiers.control || stroke.modifiers.platform;
+    if !ctrl && !stroke.modifiers.shift && !stroke.modifiers.alt {
+        return None;
+    }
+    Some(yumyum_core::HotkeyChord {
+        ctrl,
+        shift: stroke.modifiers.shift,
+        alt: stroke.modifiers.alt,
+        key,
+    })
+}
+
 pub struct MainWindowView {
     pub state: Entity<AppState>,
     pub search_input: Entity<TextInput>,
@@ -163,6 +195,17 @@ pub struct MainWindowView {
     pub profile_lp_hover_idx: Option<usize>,
     pub omni_open: bool,
     pub omni_selected: usize,
+    pub live_drag_lane: Option<Role>,
+    pub live_drag_hover: Option<Role>,
+    pub live_drag_active: bool,
+    pub live_drag_origin: (f32, f32),
+    pub live_drag_cursor: (f32, f32),
+    pub live_focused_lane: Option<Role>,
+    pub live_menu_lane: Option<Role>,
+    pub live_menu_swap: bool,
+    pub live_hotkey_capture: bool,
+    live_keys_armed: bool,
+    pub focus: FocusHandle,
     active_image_cache_tab: AppTab,
     image_cache: Entity<gpui::RetainAllImageCache>,
     #[allow(dead_code)]
@@ -303,19 +346,13 @@ impl MainWindowView {
         });
         let draft_state = state.downgrade();
         let draft_search_input = cx.new(move |cx| {
-            TextInput::new(
-                "draft-search",
-                "Search champion…",
-                false,
-                String::new(),
-                cx,
-            )
-            .borderless()
-            .on_change(move |text, cx| {
-                draft_state
-                    .update(cx, |state, cx| state.set_draft_search(text, cx))
-                    .ok();
-            })
+            TextInput::new("draft-search", "Search champion…", false, String::new(), cx)
+                .borderless()
+                .on_change(move |text, cx| {
+                    draft_state
+                        .update(cx, |state, cx| state.set_draft_search(text, cx))
+                        .ok();
+                })
         });
         let initial_tab = state.read(cx).active_tab;
         let image_cache = gpui::RetainAllImageCache::new(cx);
@@ -338,12 +375,102 @@ impl MainWindowView {
             profile_lp_hover_idx: None,
             omni_open: false,
             omni_selected: 0,
+            live_drag_lane: None,
+            live_drag_hover: None,
+            live_drag_active: false,
+            live_drag_origin: (0.0, 0.0),
+            live_drag_cursor: (0.0, 0.0),
+            live_focused_lane: None,
+            live_menu_lane: None,
+            live_menu_swap: false,
+            live_hotkey_capture: false,
+            live_keys_armed: false,
+            focus: cx.focus_handle(),
             active_image_cache_tab: initial_tab,
             image_cache,
             input_sync: None,
         };
         view.install_sync(cx);
         view
+    }
+
+    fn on_app_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if self.live_hotkey_capture {
+            if key == "escape" {
+                self.live_hotkey_capture = false;
+                cx.notify();
+                return;
+            }
+            if let Some(chord) = chord_from_keystroke(&event.keystroke) {
+                self.live_hotkey_capture = false;
+                self.state
+                    .update(cx, |state, cx| state.set_live_hotkey(chord, cx));
+            }
+            return;
+        }
+        let on_live = self.state.read(cx).active_tab == AppTab::LiveGame;
+        if !on_live || self.live_text_focused(window, cx) {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        if key == "escape" {
+            self.live_menu_lane = None;
+            self.live_focused_lane = None;
+            self.live_drag_lane = None;
+            self.live_drag_hover = None;
+            self.live_drag_active = false;
+            self.state
+                .update(cx, |state, cx| state.clear_live_drawer(cx));
+            cx.notify();
+            return;
+        }
+        if mods.alt && (key == "up" || key == "down") {
+            let lane = self
+                .live_focused_lane
+                .or(self.live_menu_lane)
+                .or_else(|| self.state.read(cx).live.open_lane);
+            if let Some(lane) = lane {
+                let delta = if key == "up" { -1 } else { 1 };
+                self.state
+                    .update(cx, |state, cx| state.nudge_live_lane(lane, delta, cx));
+                self.live_focused_lane = Some(step_live_lane(Some(lane), delta));
+                cx.notify();
+            }
+            return;
+        }
+        if !mods.alt && !mods.control && !mods.platform && (key == "up" || key == "down") {
+            let delta = if key == "up" { -1 } else { 1 };
+            self.live_focused_lane = Some(step_live_lane(self.live_focused_lane, delta));
+            cx.notify();
+            return;
+        }
+        if key == "contextmenu" || key == "menu" || (key == "f10" && mods.shift) {
+            if let Some(lane) = self.live_focused_lane.or(self.live_menu_lane) {
+                self.live_menu_lane = Some(lane);
+                self.live_menu_swap = false;
+                cx.notify();
+            }
+            return;
+        }
+        if key == "enter"
+            && let Some(lane) = self.live_focused_lane
+        {
+            self.state
+                .update(cx, |state, cx| state.toggle_live_drawer(lane, cx));
+        }
+    }
+
+    fn live_text_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.search_input.read(cx).is_focused(window)
+            || self.champion_input.read(cx).is_focused(window)
+            || self.opponent_input.read(cx).is_focused(window)
+            || self.draft_search_input.read(cx).is_focused(window)
     }
 
     fn install_sync(&mut self, cx: &mut Context<Self>) {
@@ -525,6 +652,14 @@ impl Render for MainWindowView {
                 loading: state.profile_loading,
                 update_ready: update::phase_update_ready(&state.update_phase),
                 in_champ_select: state.gameflow_phase == GameflowPhase::ChampSelect,
+                in_live_game: state.gameflow_phase.is_in_game()
+                    || (state.live.roster.is_some()
+                        && matches!(
+                            state.live.screen,
+                            yumyum_core::LiveScreen::Loading
+                                | yumyum_core::LiveScreen::Loaded
+                                | yumyum_core::LiveScreen::Partial
+                        )),
                 post_game_ready: state.post_game_unseen(),
                 recent: state.recent_searches.clone(),
             }
@@ -578,10 +713,24 @@ impl Render for MainWindowView {
             None
         };
 
+        if snapshot.tab == AppTab::LiveGame && !self.live_keys_armed {
+            self.live_keys_armed = true;
+            self.focus.focus(window, cx);
+        }
+        if snapshot.tab != AppTab::LiveGame {
+            self.live_keys_armed = false;
+        }
+        if self.live_hotkey_capture {
+            self.focus.focus(window, cx);
+        }
+
         gpui::image_cache(self.image_cache.clone())
             .size_full()
             .child(
                 div()
+                    .id("app-root")
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(MainWindowView::on_app_key))
                     .relative()
                     .flex()
                     .flex_col()
@@ -602,7 +751,13 @@ impl Render for MainWindowView {
                                     .min_w(px(0.))
                                     .h_full()
                                     .px(px(24.))
-                                    .py(px(20.))
+                                    .py(px(if snapshot.tab == AppTab::LiveGame {
+                                        super::live_roster::live_tab_padding_y(f32::from(
+                                            window.viewport_size().height,
+                                        ))
+                                    } else {
+                                        20.
+                                    }))
                                     .child(
                                         div()
                                             .w_full()
@@ -632,6 +787,7 @@ struct TopSnapshot {
     loading: bool,
     update_ready: bool,
     in_champ_select: bool,
+    in_live_game: bool,
     post_game_ready: bool,
     recent: Vec<yumyum_core::RiotId>,
 }
@@ -817,11 +973,7 @@ fn preview_button(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> i
         } else {
             theme::muted_fg()
         })
-        .hover(|style| {
-            style
-                .bg(theme::accent())
-                .text_color(theme::foreground())
-        })
+        .hover(|style| style.bg(theme::accent()).text_color(theme::foreground()))
         .on_click(cx.listener(|this, _, _, cx| {
             this.state.update(cx, |state, cx| state.toggle_preview(cx));
         }))
@@ -1090,13 +1242,13 @@ fn nav_rail(snapshot: &TopSnapshot, cx: &mut Context<MainWindowView>) -> impl In
         ))
         .child(nav_button(
             "nav-live",
-            "Live Game",
+            "Live",
             Glyph::Radio,
             AppTab::LiveGame,
             snapshot.tab,
             None,
             false,
-            false,
+            snapshot.in_live_game,
             cx,
         ))
         .child(nav_button(
@@ -1282,7 +1434,7 @@ fn body(
     match snapshot.tab {
         AppTab::Profile => profile_view(view, window, cx),
         AppTab::Draft => draft_view(view, window, cx),
-        AppTab::LiveGame => live_view(view, cx),
+        AppTab::LiveGame => live_view(view, window, cx),
         AppTab::PostGame => post_game_view(view, window, cx),
         AppTab::Builds => builds_view(view, cx),
         AppTab::Settings => settings_view(view, cx),
@@ -1385,8 +1537,7 @@ fn omni_search_overlay(
                     .items_center()
                     .justify_center();
                 if let Some(path) = icon {
-                    portrait =
-                        portrait.child(img(path).size_full().object_fit(ObjectFit::Cover));
+                    portrait = portrait.child(img(path).size_full().object_fit(ObjectFit::Cover));
                 } else {
                     portrait = portrait
                         .text_size(px(9.))

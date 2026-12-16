@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{Rgba, rgb};
-use yumyum_core::{ProfileLossColor, ProfileWinColor, TagSentiment, ThemeId, TierGrade};
+use yumyum_core::{ProfileLossColor, ProfileWinColor, ThemeId, TierGrade};
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 static PROFILE_WIN_COLOR: AtomicU8 = AtomicU8::new(0);
@@ -489,8 +489,12 @@ pub fn gold_accent() -> Rgba {
     gold()
 }
 
-pub fn green_win() -> Rgba {
+pub fn positive() -> Rgba {
     rgb(palette().positive)
+}
+
+pub fn green_win() -> Rgba {
+    positive()
 }
 
 pub fn amber_warn() -> Rgba {
@@ -528,14 +532,6 @@ pub fn outcome_ink(win: bool, remake: bool) -> Rgba {
         profile_win()
     } else {
         profile_loss()
-    }
-}
-
-pub fn sentiment_ink(sentiment: &TagSentiment) -> Rgba {
-    match sentiment {
-        TagSentiment::Positive => green_win(),
-        TagSentiment::Warning => amber_warn(),
-        TagSentiment::Neutral => muted_fg(),
     }
 }
 
@@ -685,6 +681,123 @@ pub fn overlay_fill(opacity: f32) -> Rgba {
     with_alpha(palette().card, opacity)
 }
 
+/// AD share of a live damage-split bar. Dark themes use the spec orange at 85%.
+pub fn damage_ad() -> Rgba {
+    if light_surface(active_theme()) {
+        rgb(0xC2410C)
+    } else {
+        with_alpha(0xFB923C, 0.85)
+    }
+}
+
+/// AP share of a live damage-split bar. Dark themes use the spec violet at 55%.
+pub fn damage_ap() -> Rgba {
+    if light_surface(active_theme()) {
+        rgb(0x6D28D9)
+    } else {
+        with_alpha(0xA78BFA, 0.55)
+    }
+}
+
+pub fn row_hover_bg() -> Rgba {
+    if light_surface(active_theme()) {
+        with_alpha(0x18181B, 0.04)
+    } else {
+        with_alpha(0xFFFFFF, 0.025)
+    }
+}
+
+pub fn drawer_active_row_bg() -> Rgba {
+    if light_surface(active_theme()) {
+        with_alpha(0x18181B, 0.035)
+    } else {
+        with_alpha(0xFFFFFF, 0.018)
+    }
+}
+
+pub fn drop_target_bg() -> Rgba {
+    with_alpha(palette().primary, 0.10)
+}
+
+/// Live overlay stays on the Graphite card so it stays readable over the game.
+pub fn live_overlay_card() -> Rgba {
+    with_alpha(0x15181F, 0.86)
+}
+
+pub fn live_overlay_border() -> Rgba {
+    with_alpha(0xFFFFFF, 0.08)
+}
+
+pub fn live_overlay_fg() -> Rgba {
+    rgb(0xF2F4F8)
+}
+
+pub fn live_overlay_muted() -> Rgba {
+    rgb(0x9AA1B0)
+}
+
+pub fn live_overlay_subtle() -> Rgba {
+    rgb(0x6B7282)
+}
+
+fn graphite_palette() -> ThemePalette {
+    palette_for(ThemeId::Graphite)
+}
+
+/// Graphite positive. The live overlay never follows Paper's darkened ink.
+pub fn live_overlay_positive() -> Rgba {
+    rgb(graphite_palette().positive)
+}
+
+/// Graphite primary. The live overlay never follows the active theme.
+pub fn live_overlay_primary() -> Rgba {
+    rgb(graphite_palette().primary)
+}
+
+/// Graphite secondary (`#1B1F28`), used as the overlay hotkey chip.
+pub fn live_overlay_keycap_bg() -> Rgba {
+    rgb(graphite_palette().secondary)
+}
+
+/// U.GG win-rate bands locked to Graphite: gold ≥ 60, positive ≥ 53, overlay fg ≥ 49, red below.
+pub fn live_overlay_winrate_color(percent: f32) -> Rgba {
+    if percent >= 60.0 {
+        rgb(gold_hex_for(ThemeId::Graphite))
+    } else if percent >= 53.0 {
+        live_overlay_positive()
+    } else if percent >= 49.0 {
+        live_overlay_fg()
+    } else {
+        rgb(red_chaos_hex_for(ThemeId::Graphite))
+    }
+}
+
+/// Graphite stamp ink. Danger stays Graphite red chaos, matching the overlay hanko.
+pub fn live_overlay_tone_ink(tone: TagTone) -> Rgba {
+    let graphite = graphite_palette();
+    match tone {
+        TagTone::Positive => rgb(graphite.positive),
+        TagTone::Primary => rgb(graphite.primary),
+        TagTone::Gold => rgb(gold_hex_for(ThemeId::Graphite)),
+        TagTone::Warning => rgb(graphite.warning),
+        TagTone::Danger => rgb(red_chaos_hex_for(ThemeId::Graphite)),
+        TagTone::Neutral => rgb(graphite.muted_foreground),
+    }
+}
+
+/// Last-10 ticks: Graphite positive at 90% for a win, Graphite red chaos at 75% for a loss.
+pub fn live_overlay_tick_colors() -> (Rgba, Rgba) {
+    (
+        with_alpha(graphite_palette().positive, 0.90),
+        with_alpha(red_chaos_hex_for(ThemeId::Graphite), 0.75),
+    )
+}
+
+/// Windows CJK face for hanko kanji. GPUI falls back when the face is missing.
+pub fn cjk() -> &'static str {
+    "Yu Gothic UI"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,6 +827,72 @@ mod tests {
         let fill = overlay_fill(0.75);
         assert!((fill.a - 0.75).abs() < f32::EPSILON);
         assert!(overlay_fill(2.0).a <= 1.0);
+    }
+
+    #[test]
+    fn live_overlay_colors_match_on_paper_and_graphite() {
+        struct Restore(ThemeId);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_active_theme(self.0);
+            }
+        }
+        let _restore = Restore(active_theme());
+
+        #[derive(Debug, PartialEq)]
+        struct Sample {
+            positive: Rgba,
+            primary: Rgba,
+            win_high: Rgba,
+            win_mid: Rgba,
+            win_even: Rgba,
+            win_low: Rgba,
+            primary_ink: Rgba,
+            warning_ink: Rgba,
+            positive_ink: Rgba,
+            danger_ink: Rgba,
+            gold_ink: Rgba,
+            neutral_ink: Rgba,
+            ticks: (Rgba, Rgba),
+        }
+
+        let sample = || Sample {
+            positive: live_overlay_positive(),
+            primary: live_overlay_primary(),
+            win_high: live_overlay_winrate_color(62.0),
+            win_mid: live_overlay_winrate_color(55.0),
+            win_even: live_overlay_winrate_color(50.0),
+            win_low: live_overlay_winrate_color(44.0),
+            primary_ink: live_overlay_tone_ink(TagTone::Primary),
+            warning_ink: live_overlay_tone_ink(TagTone::Warning),
+            positive_ink: live_overlay_tone_ink(TagTone::Positive),
+            danger_ink: live_overlay_tone_ink(TagTone::Danger),
+            gold_ink: live_overlay_tone_ink(TagTone::Gold),
+            neutral_ink: live_overlay_tone_ink(TagTone::Neutral),
+            ticks: live_overlay_tick_colors(),
+        };
+
+        set_active_theme(ThemeId::Paper);
+        let paper = sample();
+        set_active_theme(ThemeId::Graphite);
+        let graphite = sample();
+        assert_eq!(paper, graphite);
+
+        let palette = palette_for(ThemeId::Graphite);
+        assert_eq!(graphite.positive, rgb(palette.positive));
+        assert_eq!(graphite.primary, rgb(palette.primary));
+        assert_eq!(graphite.win_high, rgb(gold_hex_for(ThemeId::Graphite)));
+        assert_eq!(graphite.win_mid, rgb(palette.positive));
+        assert_eq!(graphite.win_even, live_overlay_fg());
+        assert_eq!(graphite.win_low, rgb(red_chaos_hex_for(ThemeId::Graphite)));
+        assert!((graphite.ticks.0.a - 0.90).abs() < 1.0e-4);
+        assert!((graphite.ticks.1.a - 0.75).abs() < 1.0e-4);
+        assert_eq!(graphite.ticks.0.r, rgb(palette.positive).r);
+        let chaos = rgb(red_chaos_hex_for(ThemeId::Graphite));
+        assert_eq!(
+            (graphite.ticks.1.r, graphite.ticks.1.g, graphite.ticks.1.b),
+            (chaos.r, chaos.g, chaos.b)
+        );
     }
 
     #[test]

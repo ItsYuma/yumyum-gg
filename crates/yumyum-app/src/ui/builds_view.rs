@@ -904,11 +904,11 @@ fn table_body(model: &TierModel, cx: &mut Context<MainWindowView>) -> AnyElement
             .w_full()
             .flex()
             .flex_col()
-            .child(div().p(px(12.)).child(shadcn::alert(
-                "Couldn't refresh",
-                error.clone(),
-                true,
-            )))
+            .child(
+                div()
+                    .p(px(12.))
+                    .child(shadcn::alert("Couldn't refresh", error.clone(), true)),
+            )
             .child(
                 div()
                     .id("tier-table-scroll")

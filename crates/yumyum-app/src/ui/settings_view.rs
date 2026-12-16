@@ -1,5 +1,7 @@
 use gpui::{AnyElement, Context, CursorStyle, Entity, FontWeight, div, prelude::*, px, rgb};
-use yumyum_core::{DataSourceMode, OverlayDisplayMode, ProfileLossColor, ProfileWinColor, ThemeId};
+use yumyum_core::{
+    DataSourceMode, LiveOverlayMode, OverlayDisplayMode, ProfileLossColor, ProfileWinColor, ThemeId,
+};
 
 use crate::state::AppState;
 use crate::theme::{self, TagTone, ThemePalette};
@@ -12,6 +14,7 @@ use crate::ui::text_input::TextInput;
 use crate::update::{self, UpdatePhase};
 
 pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let capturing = view.live_hotkey_capture;
     let model = {
         let state = view.state.read(cx);
         SettingsModel {
@@ -51,6 +54,10 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             skill_bar_offset_x: state.config.skill_bar_offset_x,
             skill_bar_offset_y: state.config.skill_bar_offset_y,
             skill_bar_scale: state.config.skill_bar_scale,
+            live_overlay: state.config.live_overlay_enabled,
+            live_overlay_mode: state.config.live_overlay_mode,
+            live_hotkey: state.config.live_overlay_hotkey.display(),
+            capturing,
             auto_runes: state.config.auto_import_runes,
             auto_items: state.config.auto_import_items,
             auto_spells: state.config.auto_import_spells,
@@ -146,6 +153,10 @@ struct SettingsModel {
     skill_bar_offset_x: i32,
     skill_bar_offset_y: i32,
     skill_bar_scale: f32,
+    live_overlay: bool,
+    live_overlay_mode: LiveOverlayMode,
+    live_hotkey: String,
+    capturing: bool,
     auto_runes: bool,
     auto_items: bool,
     auto_spells: bool,
@@ -1021,7 +1032,7 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
 
     shadcn::section(
         "Overlays",
-        "Gold diff is Ctrl+G. Build advisor is Ctrl+K. Skill-up, trinket, and benchmark each have their own window. Hold Tab samples the scoreboard key without eating it.",
+        "Gold diff is Ctrl+G. Build advisor is Ctrl+K. Live roster is Ctrl+Shift+L (hold). Skill-up, trinket, and benchmark each have their own window. Hold Tab samples the scoreboard key without eating it. Ctrl+Shift+Y brings the desktop window back.",
         div()
             .flex()
             .flex_col()
@@ -1106,6 +1117,61 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
                 |state, enabled, cx| state.set_trinket_overlay_enabled(enabled, cx),
                 |state, mode, cx| state.set_trinket_mode(mode, cx),
                 cx,
+            ))
+            .child(shadcn::setting_row(
+                "Live roster overlay",
+                Some(t(
+                    "Hold shows the roster while the shortcut is held. Toggle keeps it up. Alt+X is rejected.",
+                )),
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(shadcn::keycap(model.live_hotkey.clone()))
+                    .child(shadcn::button_sm_opts(
+                        "live-hotkey-record",
+                        if model.capturing {
+                            "Press shortcut…"
+                        } else {
+                            "Record shortcut"
+                        },
+                        None,
+                        ButtonVariant::Secondary,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.live_hotkey_capture = true;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(shadcn::button_sm_opts(
+                        "live-hotkey-reset",
+                        "Reset Ctrl+Shift+L",
+                        None,
+                        ButtonVariant::Secondary,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.set_live_hotkey(yumyum_core::HotkeyChord::default(), cx);
+                            });
+                        }),
+                    ))
+                    .child(live_mode_button("live-mode-hold", "Hold", model.live_overlay_mode == LiveOverlayMode::Hold, LiveOverlayMode::Hold, cx))
+                    .child(live_mode_button("live-mode-toggle", "Toggle", model.live_overlay_mode == LiveOverlayMode::Toggle, LiveOverlayMode::Toggle, cx))
+                    .child(live_mode_button("live-mode-never", "Never", model.live_overlay_mode == LiveOverlayMode::Never, LiveOverlayMode::Never, cx))
+                    .child(shadcn::switch(
+                        "live-overlay-enabled",
+                        model.live_overlay,
+                        cx.listener({
+                            let enabled = model.live_overlay;
+                            move |this, _, _, cx| {
+                                this.state.update(cx, |state, cx| {
+                                    state.set_live_overlay_enabled(!enabled, cx);
+                                });
+                            }
+                        }),
+                    )),
+                false,
             ))
             .child(shadcn::setting_row(
                 "Live win probability",
@@ -1312,6 +1378,30 @@ fn overlay_status_chip(on_screen: bool) -> AnyElement {
         )
         .child(t(if on_screen { "On screen" } else { "Hidden" }))
         .into_any_element()
+}
+
+fn live_mode_button(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    mode: LiveOverlayMode,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    shadcn::button_sm_opts(
+        id,
+        label,
+        None,
+        if selected {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        },
+        false,
+        cx.listener(move |this, _, _, cx| {
+            this.state
+                .update(cx, |state, cx| state.set_live_overlay_mode(mode, cx));
+        }),
+    )
 }
 
 struct OverlayControls {

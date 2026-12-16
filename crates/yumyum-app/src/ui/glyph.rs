@@ -37,6 +37,7 @@ pub enum Glyph {
     X,
     Info,
     Sparkles,
+    GripVertical,
 }
 
 impl Glyph {
@@ -73,6 +74,7 @@ impl Glyph {
             Self::X => "icons/x.svg",
             Self::Info => "icons/info.svg",
             Self::Sparkles => "icons/sparkles.svg",
+            Self::GripVertical => "icons/grip-vertical.svg",
         }
     }
 

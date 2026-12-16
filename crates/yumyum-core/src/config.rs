@@ -183,6 +183,101 @@ pub enum DataSourceMode {
     YumyumApiOnly,
 }
 
+/// How the Live roster overlay appears over League.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveOverlayMode {
+    #[default]
+    Hold,
+    Toggle,
+    Never,
+}
+
+/// A global hotkey chord. The default is Ctrl+Shift+L.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyChord {
+    #[serde(default = "default_true")]
+    pub ctrl: bool,
+    #[serde(default = "default_true")]
+    pub shift: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default = "default_hotkey_key")]
+    pub key: char,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyReject {
+    AltX,
+    Reserved,
+    NeedsModifier,
+    EmptyKey,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_hotkey_key() -> char {
+    'L'
+}
+
+fn default_live_overlay_scale() -> f32 {
+    1.0
+}
+
+impl Default for HotkeyChord {
+    fn default() -> Self {
+        Self {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            key: 'L',
+        }
+    }
+}
+
+impl HotkeyChord {
+    pub fn display(&self) -> String {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if self.shift {
+            parts.push("Shift".to_string());
+        }
+        if self.alt {
+            parts.push("Alt".to_string());
+        }
+        parts.push(self.key.to_ascii_uppercase().to_string());
+        parts.join("+")
+    }
+
+    pub fn validate(self) -> Result<Self, HotkeyReject> {
+        let key = self.key.to_ascii_uppercase();
+        if !key.is_ascii_alphanumeric() {
+            return Err(HotkeyReject::EmptyKey);
+        }
+        if self.alt && !self.ctrl && !self.shift && key == 'X' {
+            return Err(HotkeyReject::AltX);
+        }
+        if !self.ctrl && !self.shift && !self.alt {
+            return Err(HotkeyReject::NeedsModifier);
+        }
+        let reserved = [
+            (true, false, false, 'G'),
+            (true, false, false, 'K'),
+            (true, true, false, 'Y'),
+        ];
+        if reserved.contains(&(self.ctrl, self.shift, self.alt, key)) {
+            return Err(HotkeyReject::Reserved);
+        }
+        Ok(Self { key, ..self })
+    }
+}
+
+/// `Deserialize` is implemented by hand so legacy skill/trinket JSON still loads.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AppConfig {
     pub active_game: GameId,
@@ -268,6 +363,16 @@ pub struct AppConfig {
     /// Optional static CDN or GitHub release base for `meta-latest.json.gz`,
     /// `builds-latest.json.gz`, and `matchups-latest.json.gz`.
     pub analytics_base_url: String,
+
+    /// Live roster overlay. Off only when the player turns it off.
+    #[serde(default = "default_enabled")]
+    pub live_overlay_enabled: bool,
+    #[serde(default)]
+    pub live_overlay_mode: LiveOverlayMode,
+    #[serde(default)]
+    pub live_overlay_hotkey: HotkeyChord,
+    #[serde(default = "default_live_overlay_scale")]
+    pub live_overlay_scale: f32,
 }
 
 pub fn default_draft_matrix_url() -> String {
@@ -333,6 +438,10 @@ impl Default for AppConfig {
             yumyum_api_url: String::new(),
             yumyum_api_token: None,
             analytics_base_url: String::new(),
+            live_overlay_enabled: true,
+            live_overlay_mode: LiveOverlayMode::Hold,
+            live_overlay_hotkey: HotkeyChord::default(),
+            live_overlay_scale: 1.0,
         }
     }
 }
@@ -396,6 +505,10 @@ struct AppConfigRaw {
     yumyum_api_url: String,
     yumyum_api_token: Option<String>,
     analytics_base_url: String,
+    live_overlay_enabled: bool,
+    live_overlay_mode: LiveOverlayMode,
+    live_overlay_hotkey: HotkeyChord,
+    live_overlay_scale: f32,
 }
 
 impl Default for AppConfigRaw {
@@ -453,6 +566,10 @@ impl Default for AppConfigRaw {
             yumyum_api_url: cfg.yumyum_api_url,
             yumyum_api_token: cfg.yumyum_api_token,
             analytics_base_url: cfg.analytics_base_url,
+            live_overlay_enabled: cfg.live_overlay_enabled,
+            live_overlay_mode: cfg.live_overlay_mode,
+            live_overlay_hotkey: cfg.live_overlay_hotkey,
+            live_overlay_scale: cfg.live_overlay_scale,
         }
     }
 }
@@ -521,7 +638,19 @@ impl From<AppConfigRaw> for AppConfig {
             yumyum_api_url: raw.yumyum_api_url,
             yumyum_api_token: raw.yumyum_api_token,
             analytics_base_url: raw.analytics_base_url,
+            live_overlay_enabled: raw.live_overlay_enabled,
+            live_overlay_mode: raw.live_overlay_mode,
+            live_overlay_hotkey: raw.live_overlay_hotkey,
+            live_overlay_scale: finite_live_overlay_scale(raw.live_overlay_scale),
         }
+    }
+}
+
+fn finite_live_overlay_scale(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        default_live_overlay_scale()
     }
 }
 
@@ -727,5 +856,47 @@ mod tests {
         );
         assert_eq!(roundtrip.skill_bar_offset_x, split.skill_bar_offset_x);
         assert_eq!(roundtrip.skill_bar_scale, split.skill_bar_scale);
+    }
+
+    #[test]
+    fn live_overlay_hotkey_defaults_and_rejects_collisions() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.live_overlay_enabled);
+        assert_eq!(cfg.live_overlay_mode, super::LiveOverlayMode::Hold);
+        assert_eq!(cfg.live_overlay_hotkey.display(), "Ctrl+Shift+L");
+        assert!((cfg.live_overlay_scale - 1.0).abs() < f32::EPSILON);
+        assert!(cfg.live_overlay_hotkey.validate().is_ok());
+
+        let custom: AppConfig = serde_json::from_str(
+            r#"{"live_overlay_enabled":false,"live_overlay_mode":"toggle","live_overlay_scale":1.25,"live_overlay_hotkey":{"ctrl":true,"shift":false,"alt":false,"key":"P"}}"#,
+        )
+        .unwrap();
+        assert!(!custom.live_overlay_enabled);
+        assert_eq!(custom.live_overlay_mode, super::LiveOverlayMode::Toggle);
+        assert_eq!(custom.live_overlay_hotkey.display(), "Ctrl+P");
+        assert!((custom.live_overlay_scale - 1.25).abs() < f32::EPSILON);
+        let broken: AppConfig = serde_json::from_str(r#"{"live_overlay_scale":0}"#).unwrap();
+        assert!((broken.live_overlay_scale - 1.0).abs() < f32::EPSILON);
+
+        let alt_x = super::HotkeyChord {
+            ctrl: false,
+            shift: false,
+            alt: true,
+            key: 'x',
+        };
+        assert_eq!(alt_x.validate(), Err(super::HotkeyReject::AltX));
+        for (ctrl, shift, alt, key) in [
+            (true, false, false, 'G'),
+            (true, false, false, 'K'),
+            (true, true, false, 'Y'),
+        ] {
+            let chord = super::HotkeyChord {
+                ctrl,
+                shift,
+                alt,
+                key,
+            };
+            assert_eq!(chord.validate(), Err(super::HotkeyReject::Reserved));
+        }
     }
 }

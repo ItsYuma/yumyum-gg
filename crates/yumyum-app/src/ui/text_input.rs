@@ -425,10 +425,22 @@ mod tests {
     #[test]
     fn classifies_navigation_and_editing_keys() {
         let none = mods(false, false, false, false);
-        assert_eq!(classify_key_action("down", None, none), KeyAction::Nav(TextInputNavKey::Down));
-        assert_eq!(classify_key_action("up", None, none), KeyAction::Nav(TextInputNavKey::Up));
-        assert_eq!(classify_key_action("escape", None, none), KeyAction::Nav(TextInputNavKey::Escape));
+        assert_eq!(
+            classify_key_action("down", None, none),
+            KeyAction::Nav(TextInputNavKey::Down)
+        );
+        assert_eq!(
+            classify_key_action("up", None, none),
+            KeyAction::Nav(TextInputNavKey::Up)
+        );
+        assert_eq!(
+            classify_key_action("escape", None, none),
+            KeyAction::Nav(TextInputNavKey::Escape)
+        );
         assert_eq!(classify_key_action("enter", None, none), KeyAction::Submit);
-        assert_eq!(classify_key_action("backspace", None, none), KeyAction::Backspace);
+        assert_eq!(
+            classify_key_action("backspace", None, none),
+            KeyAction::Backspace
+        );
     }
 }
