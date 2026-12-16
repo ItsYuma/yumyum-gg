@@ -73,6 +73,7 @@ pub fn settings_view(view: &MainWindowView, cx: &mut Context<MainWindowView>) ->
             status: state.settings_status.clone(),
             update: state.update.phase().clone(),
             lcu_connected: state.lcu.is_connected(),
+            league_fullscreen_hint: state.league_fullscreen_hint(),
         }
     };
 
@@ -172,6 +173,7 @@ struct SettingsModel {
     status: Option<String>,
     update: UpdatePhase,
     lcu_connected: bool,
+    league_fullscreen_hint: Option<&'static str>,
 }
 
 fn page_header() -> AnyElement {
@@ -1008,6 +1010,18 @@ fn performance_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) 
     )
 }
 
+fn league_fullscreen_note(hint: &'static str) -> AnyElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex_shrink_0()
+        .pb(px(8.))
+        .text_size(px(12.))
+        .text_color(theme::muted_fg())
+        .child(t(hint))
+        .into_any_element()
+}
+
 fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> AnyElement {
     let opacity_seg = shadcn::segmented(false).children(
         [
@@ -1036,6 +1050,9 @@ fn overlays_section(model: &SettingsModel, cx: &mut Context<MainWindowView>) -> 
         div()
             .flex()
             .flex_col()
+            .when_some(model.league_fullscreen_hint, |column, hint| {
+                column.child(league_fullscreen_note(hint))
+            })
             .child(shadcn::setting_row(
                 "Overlays",
                 Some(t("Enable or disable all in-game overlays.")),

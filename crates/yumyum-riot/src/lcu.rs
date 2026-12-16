@@ -29,9 +29,10 @@ use tokio_tungstenite::{
 use yumyum_core::{
     AppRuntimeEvent, CarryScoreInput, ChampSelectAction, ChampSelectActionKind,
     ChampSelectActionPhase, ChampSelectSeat, ChampSelectState, ChampSelectTimer, ChampionBuild,
-    GameId, GameflowPhase, ItemOption, LocalMasteryEntry, LocalSummoner, PostGameLpState,
-    PostGameObjectives, PostGamePlayer, PostGameSummary, PostGameTeam, QueueType, Region, RiotId,
-    Role, award_badges, compute_carry_score, order_summoner_spells, summoner_spell_unlock_level,
+    GameId, GameflowPhase, ItemOption, LeagueWindowMode, LocalMasteryEntry, LocalSummoner,
+    PostGameLpState, PostGameObjectives, PostGamePlayer, PostGameSummary, PostGameTeam, QueueType,
+    Region, RiotId, Role, award_badges, compute_carry_score, order_summoner_spells,
+    parse_league_window_mode, summoner_spell_unlock_level,
 };
 
 const UX_LOG_HEAD: usize = 256 * 1024;
@@ -140,6 +141,58 @@ pub fn league_install_roots_from_json(raw: &str) -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+/// Install roots from the default lockfile paths and `RiotClientInstalls.json`.
+///
+/// A lockfile does not have to exist. Its parent is still a candidate root so
+/// `Config/game.cfg` can be read while the client is closed.
+pub fn discover_league_install_roots() -> Vec<PathBuf> {
+    install_roots_from_paths(&default_discovery_paths())
+}
+
+fn install_roots_from_paths(paths: &DiscoveryPaths) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for lockfile in &paths.lockfiles {
+        if let Some(root) = lockfile.parent() {
+            push_unique(&mut roots, root.to_path_buf());
+        }
+    }
+    for manifest in &paths.install_manifests {
+        let Ok(text) = std::fs::read_to_string(manifest) else {
+            continue;
+        };
+        for root in league_install_roots_from_json(&text) {
+            push_unique(&mut roots, root);
+        }
+    }
+    roots
+}
+
+/// `WindowMode` from the first readable `Config/game.cfg` under the default install roots.
+pub fn read_league_window_mode() -> Option<LeagueWindowMode> {
+    read_league_window_mode_from_roots(&discover_league_install_roots())
+}
+
+/// First valid `WindowMode` under `<root>/Config/game.cfg`.
+///
+/// Missing, unreadable, and non-UTF-8 files are skipped. Invalid contents are
+/// skipped so a later root can still match.
+pub fn read_league_window_mode_from_roots(roots: &[PathBuf]) -> Option<LeagueWindowMode> {
+    for root in roots {
+        let Some(mode) = window_mode_at_root(root) else {
+            continue;
+        };
+        return Some(mode);
+    }
+    None
+}
+
+fn window_mode_at_root(root: &Path) -> Option<LeagueWindowMode> {
+    let path = root.join("Config").join("game.cfg");
+    let bytes = std::fs::read(path).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_league_window_mode(text)
 }
 
 /// Lockfile on `C:` and `D:`, then a custom root from `RiotClientInstalls.json`,
@@ -2652,10 +2705,14 @@ mod tests {
     }
 
     fn write_text(path: &Path, text: &str) {
+        write_bytes(path, text.as_bytes());
+    }
+
+    fn write_bytes(path: &Path, bytes: &[u8]) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        std::fs::write(path, text).unwrap();
+        std::fs::write(path, bytes).unwrap();
     }
 
     fn set_age(path: &Path, ago: Duration) {
@@ -2702,6 +2759,102 @@ mod tests {
         assert_eq!(roots.len(), 1);
         assert!(roots[0].ends_with("League of Legends"));
         assert!(league_install_roots_from_json("{}").is_empty());
+    }
+
+    #[test]
+    fn window_mode_reads_game_cfg_and_falls_back_across_roots() {
+        let _ = discover_league_install_roots();
+
+        assert!(read_league_window_mode_from_roots(&[]).is_none());
+
+        let missing = TempTree::new("wm-missing");
+        assert!(read_league_window_mode_from_roots(&[missing.path().to_path_buf()]).is_none());
+
+        let directory = TempTree::new("wm-dir");
+        std::fs::create_dir_all(directory.path().join("Config").join("game.cfg")).unwrap();
+        assert!(read_league_window_mode_from_roots(&[directory.path().to_path_buf()]).is_none());
+
+        let garbage = TempTree::new("wm-garbage");
+        write_text(
+            &garbage.path().join("Config").join("game.cfg"),
+            "[General]\nWindowMode=nope\n",
+        );
+        assert!(read_league_window_mode_from_roots(&[garbage.path().to_path_buf()]).is_none());
+
+        let invalid_utf8 = TempTree::new("wm-utf8");
+        let mut bytes = b"[General]\nWindowMode=0\n".to_vec();
+        bytes.push(0xFF);
+        write_bytes(&invalid_utf8.path().join("Config").join("game.cfg"), &bytes);
+        assert!(read_league_window_mode_from_roots(&[invalid_utf8.path().to_path_buf()]).is_none());
+
+        let fullscreen = TempTree::new("wm-full");
+        write_text(
+            &fullscreen.path().join("Config").join("game.cfg"),
+            "[General]\r\nWindowMode=0\r\n",
+        );
+        assert_eq!(
+            read_league_window_mode_from_roots(&[fullscreen.path().to_path_buf()]),
+            Some(LeagueWindowMode::Fullscreen)
+        );
+
+        let windowed = TempTree::new("wm-win");
+        write_text(
+            &windowed.path().join("Config").join("game.cfg"),
+            "[General]\nWindowMode=1\n",
+        );
+        assert_eq!(
+            read_league_window_mode_from_roots(&[windowed.path().to_path_buf()]),
+            Some(LeagueWindowMode::Windowed)
+        );
+
+        let borderless = TempTree::new("wm-border");
+        write_text(
+            &borderless.path().join("Config").join("game.cfg"),
+            "[General]\nWindowMode=2\n",
+        );
+        assert_eq!(
+            read_league_window_mode_from_roots(&[borderless.path().to_path_buf()]),
+            Some(LeagueWindowMode::Borderless)
+        );
+
+        assert_eq!(
+            read_league_window_mode_from_roots(&[
+                missing.path().to_path_buf(),
+                directory.path().to_path_buf(),
+                garbage.path().to_path_buf(),
+                invalid_utf8.path().to_path_buf(),
+                borderless.path().to_path_buf(),
+                fullscreen.path().to_path_buf(),
+            ]),
+            Some(LeagueWindowMode::Borderless)
+        );
+    }
+
+    #[test]
+    fn install_roots_include_lockfile_parents_and_manifest() {
+        let tree = TempTree::new("roots");
+        let league = tree.path().join("League of Legends");
+        let lock = league.join("lockfile");
+        write_text(&lock, "unused");
+        let custom = tree.path().join("Custom League of Legends");
+        let exe = custom.join("LeagueClient.exe");
+        let manifest = tree.path().join("RiotClientInstalls.json");
+        let body = json!({
+            "associated_client": {
+                exe.to_string_lossy().to_string(): "C:/Riot Games/Riot Client/RiotClientServices.exe"
+            }
+        });
+        write_text(&manifest, &serde_json::to_string(&body).unwrap());
+        let roots = install_roots_from_paths(&DiscoveryPaths {
+            lockfiles: vec![lock],
+            install_manifests: vec![manifest, tree.path().join("missing.json")],
+        });
+        assert!(roots.iter().any(|root| root.ends_with("League of Legends")));
+        assert!(
+            roots
+                .iter()
+                .any(|root| root.ends_with("Custom League of Legends"))
+        );
     }
 
     #[test]

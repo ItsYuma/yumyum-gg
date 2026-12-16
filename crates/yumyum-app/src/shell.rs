@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::Duration;
 
 use gpui::{
     App, Bounds, Context, Entity, Global, Point, Subscription, Window, WindowBackgroundAppearance,
@@ -16,8 +17,8 @@ use gpui::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use yumyum_core::GameflowPhase;
 use yumyum_win32::{
-    HotkeyHandle, TrackerHandle, apply_click_through_overlay_styles, set_overlay_rect,
-    set_overlay_visible,
+    HotkeyHandle, TrackerHandle, apply_click_through_overlay_styles, is_league_window_topmost,
+    reassert_overlay_topmost, set_overlay_rect, set_overlay_visible,
 };
 
 use crate::overlay_layout::{OverlayCalibration, OverlayFrame, overlay_frames};
@@ -101,6 +102,9 @@ struct AppShell {
     benchmark_hwnd: Arc<AtomicIsize>,
     live_hwnd: Arc<AtomicIsize>,
     overlay_sync: OverlaySyncState,
+    /// True while the detached topmost re-assert task is still running.
+    /// Only that task clears it, so repeated syncs do not spawn another.
+    overlay_topmost_timer_armed: bool,
     seen_phase: GameflowPhase,
     seen_toggle: u64,
     seen_hibernate: u64,
@@ -157,6 +161,7 @@ impl AppShell {
             benchmark_hwnd: Arc::new(AtomicIsize::new(0)),
             live_hwnd: Arc::new(AtomicIsize::new(0)),
             overlay_sync: OverlaySyncState::Unpositioned,
+            overlay_topmost_timer_armed: false,
             seen_phase,
             seen_toggle,
             seen_hibernate,
@@ -495,6 +500,49 @@ impl AppShell {
             })
             .detach();
         }
+        self.ensure_overlay_topmost_timer(cx);
+    }
+
+    /// Arms one slow timer while any overlay HWND is visible.
+    ///
+    /// The task sleeps [`OVERLAY_TOPMOST_REASSERT_INTERVAL`], then re-reads
+    /// visibility. An empty set clears the armed flag and returns before any
+    /// Win32 call. Otherwise League's topmost bit is read outside the `App`
+    /// borrow, and each visible HWND is re-pinned without being shown or focused.
+    fn ensure_overlay_topmost_timer(&mut self, cx: &mut Context<Self>) {
+        let any_visible = !self.overlay_sync.visible_hwnds().is_empty();
+        if !arm_overlay_topmost_timer(any_visible, self.overlay_topmost_timer_armed) {
+            return;
+        }
+        self.overlay_topmost_timer_armed = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(OVERLAY_TOPMOST_REASSERT_INTERVAL)
+                    .await;
+                let hwnds = match this.update(cx, |shell, _| {
+                    let hwnds = shell.overlay_sync.visible_hwnds();
+                    if hwnds.is_empty() {
+                        shell.overlay_topmost_timer_armed = false;
+                    }
+                    hwnds
+                }) {
+                    Ok(hwnds) => hwnds,
+                    Err(_) => break,
+                };
+                // Nothing visible: exit before FindWindow / SetWindowPos.
+                if hwnds.is_empty() {
+                    break;
+                }
+                // League's topmost bit is read off the GPUI borrow taken above.
+                if overlay_topmost_should_reassert(&hwnds, is_league_window_topmost()) {
+                    for hwnd in hwnds {
+                        reassert_overlay_topmost(hwnd);
+                    }
+                }
+            }
+        })
+        .detach();
     }
 }
 
@@ -584,6 +632,19 @@ fn rect_key(
             ..base
         },
         None => base,
+    }
+}
+
+impl RectKey {
+    fn overlay_hwnds(&self) -> [isize; OVERLAY_SURFACES] {
+        [
+            self.gold_hwnd,
+            self.build_hwnd,
+            self.skill_hwnd,
+            self.trinket_hwnd,
+            self.benchmark_hwnd,
+            self.live_hwnd,
+        ]
     }
 }
 
@@ -816,6 +877,9 @@ fn main_phase_action(
 /// Gold, build, skill, trinket, benchmark, and the live roster overlay.
 const OVERLAY_SURFACES: usize = 6;
 
+/// How often visible overlays re-assert `HWND_TOPMOST` while League itself is topmost.
+const OVERLAY_TOPMOST_REASSERT_INTERVAL: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlaySyncState {
     Unpositioned,
@@ -857,6 +921,15 @@ impl OverlaySyncState {
             }
         }
     }
+
+    fn visible_hwnds(&self) -> Vec<isize> {
+        match *self {
+            Self::Unpositioned => Vec::new(),
+            Self::Positioned { key, visible } => {
+                visible_overlay_hwnds(visible, key.overlay_hwnds())
+            }
+        }
+    }
 }
 
 fn diff_overlay_visibility(
@@ -874,6 +947,34 @@ fn diff_overlay_visibility(
         }
     }
     ops
+}
+
+/// Start the slow timer only on the rising edge of "an overlay HWND is visible".
+///
+/// An already-armed task is left alone so repeated syncs do not spawn duplicates.
+/// Hiding does not clear the flag here; the live task does that when it wakes and
+/// sees no HWND, and that wake does no Win32 work.
+fn arm_overlay_topmost_timer(any_visible_hwnd: bool, already_armed: bool) -> bool {
+    any_visible_hwnd && !already_armed
+}
+
+/// Visible, non-zero overlay HWNDs in surface order.
+fn visible_overlay_hwnds(
+    visible: [bool; OVERLAY_SURFACES],
+    hwnds: [isize; OVERLAY_SURFACES],
+) -> Vec<isize> {
+    let mut out = Vec::new();
+    for (shown, hwnd) in visible.into_iter().zip(hwnds) {
+        if shown && hwnd != 0 {
+            out.push(hwnd);
+        }
+    }
+    out
+}
+
+/// A tick re-asserts z-order only when something is visible and League itself is topmost.
+fn overlay_topmost_should_reassert(visible_hwnds: &[isize], league_window_topmost: bool) -> bool {
+    !visible_hwnds.is_empty() && league_window_topmost
 }
 
 fn place_overlays(
@@ -1343,5 +1444,79 @@ mod tests {
                 visible: wants,
             }
         );
+    }
+
+    #[test]
+    fn overlay_topmost_timer_arms_once_and_reasserts_only_while_league_is_topmost() {
+        assert_eq!(
+            OVERLAY_TOPMOST_REASSERT_INTERVAL,
+            std::time::Duration::from_secs(2)
+        );
+
+        let mut armed = false;
+        let start = arm_overlay_topmost_timer(false, armed);
+        assert!(!start);
+        armed |= start;
+
+        let shown = visible_overlay_hwnds(
+            [true, false, true, true, false, false],
+            [0, 12, 13, 0, 15, 16],
+        );
+        assert_eq!(shown, vec![13]);
+        assert!(visible_overlay_hwnds([true; OVERLAY_SURFACES], [0; OVERLAY_SURFACES]).is_empty());
+        assert_eq!(
+            visible_overlay_hwnds([true; OVERLAY_SURFACES], [1, 2, 3, 4, 5, 6]),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+
+        let start = arm_overlay_topmost_timer(!shown.is_empty(), armed);
+        assert!(start);
+        armed |= start;
+        assert!(!arm_overlay_topmost_timer(true, armed));
+        // Hiding does not disarm from the sync side. The live task still owns the flag.
+        assert!(!arm_overlay_topmost_timer(false, armed));
+
+        assert!(!overlay_topmost_should_reassert(&[], true));
+        assert!(!overlay_topmost_should_reassert(&shown, false));
+        assert!(overlay_topmost_should_reassert(&shown, true));
+
+        let hwnds = [0, 2, 3, 4, 0, 8];
+        let wants = [true, true, false, true, true, false];
+        let cal = OverlayCalibration::default();
+        let key = rect_key(Some(anchor_at(10)), hwnds, &cal);
+        let mut sync = OverlaySyncState::Unpositioned;
+        assert!(sync.visible_hwnds().is_empty());
+        assert!(!arm_overlay_topmost_timer(
+            !sync.visible_hwnds().is_empty(),
+            false
+        ));
+        let _ = sync.sync(key, true, hwnds, wants, frames([1, 2, 3, 4, 5, 6]));
+        assert_eq!(sync.visible_hwnds(), vec![2, 4]);
+        assert!(arm_overlay_topmost_timer(
+            !sync.visible_hwnds().is_empty(),
+            false
+        ));
+        assert!(!arm_overlay_topmost_timer(
+            !sync.visible_hwnds().is_empty(),
+            true
+        ));
+
+        let hidden = [false; OVERLAY_SURFACES];
+        let _ = sync.sync(key, true, hwnds, hidden, frames([1, 2, 3, 4, 5, 6]));
+        assert!(sync.visible_hwnds().is_empty());
+        assert!(!overlay_topmost_should_reassert(
+            &sync.visible_hwnds(),
+            true
+        ));
+
+        let lost = rect_key(None, hwnds, &cal);
+        let mut placed = OverlaySyncState::Unpositioned;
+        let _ = placed.sync(key, true, hwnds, wants, frames([1, 2, 3, 4, 5, 6]));
+        let _ = placed.sync(lost, false, hwnds, wants, [None; OVERLAY_SURFACES]);
+        assert!(placed.visible_hwnds().is_empty());
+        assert!(!overlay_topmost_should_reassert(
+            &placed.visible_hwnds(),
+            true
+        ));
     }
 }

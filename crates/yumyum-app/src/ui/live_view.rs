@@ -33,6 +33,7 @@ pub fn live_view(
                 .map(|live| live.players.clone())
                 .unwrap_or_default(),
             read_open: state.live_board.read_expanded,
+            fullscreen_hint: state.league_fullscreen_hint(),
             has_roster: state.live_board.roster.is_some()
                 && matches!(
                     state.live_board.screen,
@@ -88,6 +89,9 @@ pub fn live_view(
                 cx.notify();
             }),
         )
+        .when_some(model.fullscreen_hint, |column, hint| {
+            column.child(fullscreen_hint_line(hint))
+        })
         .child(crate::ui::live_roster::page(view, window, cx))
         .when(show_read, |column| column.child(live_read(&model, cx)))
         .when(show_gold, |column| {
@@ -187,7 +191,19 @@ struct LiveModel {
     win: Option<LiveWinProbability>,
     players: Vec<LivePlayer>,
     read_open: bool,
+    fullscreen_hint: Option<&'static str>,
     has_roster: bool,
+}
+
+fn fullscreen_hint_line(hint: &'static str) -> AnyElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex_shrink_0()
+        .text_xs()
+        .text_color(theme::muted_fg())
+        .child(t(hint))
+        .into_any_element()
 }
 
 fn tabular_figures() -> FontFeatures {

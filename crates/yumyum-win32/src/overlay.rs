@@ -12,8 +12,8 @@ use windows_sys::Win32::{
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     },
@@ -96,18 +96,60 @@ pub fn set_overlay_rect(hwnd: isize, x: i32, y: i32, w: i32, h: i32, visible: bo
     }
 }
 
-/// Shows the overlay with `SW_SHOWNOACTIVATE`, or hides it with `SW_HIDE`.
+/// Shows the overlay above other topmost windows without activating it, or hides it.
 ///
-/// `SW_SHOW` is intentionally unused: it can take foreground from League.
+/// Showing uses `SetWindowPos` with `HWND_TOPMOST` and
+/// `SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER`.
+/// `ShowWindow(SW_SHOWNOACTIVATE)` leaves z-order alone, so a visibility-only show
+/// (the hold overlay, or any overlay whose rect did not change) can stay behind
+/// borderless League. Hiding uses `ShowWindow(SW_HIDE)`. A null `hwnd` does nothing.
+/// The show path also reapplies a fully transparent client so DWM does not veil
+/// the overlay when it becomes visible again.
 pub fn set_overlay_visible(hwnd: isize, visible: bool) {
     #[cfg(windows)]
     unsafe {
-        let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-        ShowWindow(hwnd_of(hwnd), command);
+        if hwnd == 0 {
+            return;
+        }
+        let window = hwnd_of(hwnd);
+        if visible {
+            SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, overlay_show_pos_flags());
+            make_client_fully_transparent(window);
+        } else {
+            ShowWindow(window, SW_HIDE);
+        }
     }
     #[cfg(not(windows))]
     {
         let _ = (hwnd, visible);
+    }
+}
+
+/// Re-asserts `HWND_TOPMOST` on an already-visible overlay.
+///
+/// Uses `SetWindowPos` with
+/// `SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER` and without
+/// `SWP_SHOWWINDOW`, so a hidden overlay stays hidden and League keeps focus.
+/// A null `hwnd` does nothing.
+pub fn reassert_overlay_topmost(hwnd: isize) {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd == 0 {
+            return;
+        }
+        SetWindowPos(
+            hwnd_of(hwnd),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            overlay_reassert_pos_flags(),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
     }
 }
 
@@ -226,9 +268,24 @@ fn hwnd_of(hwnd: isize) -> HWND {
     hwnd as HWND
 }
 
+/// Show flags: topmost, visible, no focus, no move, no resize, owner z-order unchanged.
+#[cfg(windows)]
+fn overlay_show_pos_flags() -> u32 {
+    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
+}
+
+/// Z-order-only flags. `SWP_SHOWWINDOW` is omitted so hidden overlays stay hidden.
+#[cfg(windows)]
+fn overlay_reassert_pos_flags() -> u32 {
+    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{apply_click_through_overlay_styles, set_overlay_rect, set_overlay_visible};
+    use super::{
+        apply_click_through_overlay_styles, reassert_overlay_topmost, set_overlay_rect,
+        set_overlay_visible,
+    };
 
     #[test]
     fn null_hwnd_overlay_helpers_do_not_panic() {
@@ -237,6 +294,7 @@ mod tests {
         set_overlay_rect(0, 0, 0, 0, 0, false);
         set_overlay_visible(0, true);
         set_overlay_visible(0, false);
+        reassert_overlay_topmost(0);
     }
 
     /// Referenced so the Win32 entry points are part of the test binary.
@@ -246,6 +304,28 @@ mod tests {
         let _apply: fn(isize) -> bool = apply_click_through_overlay_styles;
         let _move: fn(isize, i32, i32, i32, i32, bool) = set_overlay_rect;
         let _show: fn(isize, bool) = set_overlay_visible;
+        let _reassert: fn(isize) = reassert_overlay_topmost;
         assert!(!apply_click_through_overlay_styles(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn show_and_reassert_flags_never_activate_move_or_resize() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+            SWP_SHOWWINDOW,
+        };
+
+        let show = super::overlay_show_pos_flags();
+        let reassert = super::overlay_reassert_pos_flags();
+        for flags in [show, reassert] {
+            assert_ne!(flags & SWP_NOACTIVATE, 0);
+            assert_ne!(flags & SWP_NOMOVE, 0);
+            assert_ne!(flags & SWP_NOSIZE, 0);
+            assert_ne!(flags & SWP_NOOWNERZORDER, 0);
+            assert_eq!(flags & SWP_HIDEWINDOW, 0);
+        }
+        assert_ne!(show & SWP_SHOWWINDOW, 0);
+        assert_eq!(reassert & SWP_SHOWWINDOW, 0);
     }
 }
