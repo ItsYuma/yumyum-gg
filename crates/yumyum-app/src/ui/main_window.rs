@@ -199,6 +199,7 @@ pub struct MainWindowView {
     pub live_drag_hover: Option<Role>,
     pub live_drag_active: bool,
     pub live_drag_origin: (f32, f32),
+    pub live_drag_cursor: (f32, f32),
     pub live_focused_lane: Option<Role>,
     pub live_menu_lane: Option<Role>,
     pub live_menu_swap: bool,
@@ -378,6 +379,7 @@ impl MainWindowView {
             live_drag_hover: None,
             live_drag_active: false,
             live_drag_origin: (0.0, 0.0),
+            live_drag_cursor: (0.0, 0.0),
             live_focused_lane: None,
             live_menu_lane: None,
             live_menu_swap: false,
@@ -750,7 +752,9 @@ impl Render for MainWindowView {
                                     .h_full()
                                     .px(px(24.))
                                     .py(px(if snapshot.tab == AppTab::LiveGame {
-                                        16.
+                                        super::live_roster::live_tab_padding_y(f32::from(
+                                            window.viewport_size().height,
+                                        ))
                                     } else {
                                         20.
                                     }))

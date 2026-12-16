@@ -57,8 +57,9 @@ pub fn live_view(
             let Some(lane) = this.live_drag_lane else {
                 return;
             };
-            let dx = f32::from(event.position.x) - this.live_drag_origin.0;
-            let dy = f32::from(event.position.y) - this.live_drag_origin.1;
+            this.live_drag_cursor = (f32::from(event.position.x), f32::from(event.position.y));
+            let dx = this.live_drag_cursor.0 - this.live_drag_origin.0;
+            let dy = this.live_drag_cursor.1 - this.live_drag_origin.1;
             if dx * dx + dy * dy >= 16.0 {
                 this.live_drag_active = true;
             }

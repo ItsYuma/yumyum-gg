@@ -24,12 +24,146 @@ use crate::ui::main_window::MainWindowView;
 use crate::ui::shadcn::{self, ButtonVariant};
 use crate::ui::t;
 
+const LIVE_TOP_BAR_H: f32 = 44.0;
+const SWAP_GHOST_H: f32 = 48.0;
+const SWAP_GHOST_INSET: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LiveVerticalDensity {
+    viewport_h: f32,
+    compact: bool,
+    page_gap: f32,
+    header_h: f32,
+    banner_h: f32,
+    strip_h: f32,
+    labels_h: f32,
+    row_h: f32,
+    drop_h: f32,
+    legend_gap: f32,
+    legend_min: f32,
+    /// Reserved legend block in the vertical budget. Compact keeps a 24px min
+    /// height and a 10.5px line, and still reserves 26px so that line cannot
+    /// push the footer past the window.
+    legend_slot: f32,
+    tab_pad_y: f32,
+}
+
+pub(crate) fn live_tab_padding_y(viewport_h: f32) -> f32 {
+    live_vertical_density(viewport_h).tab_pad_y
+}
+
+fn live_vertical_density(viewport_h: f32) -> LiveVerticalDensity {
+    if viewport_h <= 680.0 {
+        LiveVerticalDensity {
+            viewport_h,
+            compact: true,
+            page_gap: 6.0,
+            header_h: 34.0,
+            banner_h: 28.0,
+            strip_h: 54.0,
+            labels_h: 22.0,
+            row_h: 76.0,
+            drop_h: 20.0,
+            legend_gap: 4.0,
+            legend_min: 24.0,
+            legend_slot: 26.0,
+            tab_pad_y: 10.0,
+        }
+    } else {
+        LiveVerticalDensity {
+            viewport_h,
+            compact: false,
+            page_gap: 8.0,
+            header_h: 44.0,
+            banner_h: 32.0,
+            strip_h: 68.0,
+            labels_h: 26.0,
+            row_h: 84.0,
+            drop_h: 22.0,
+            legend_gap: 6.0,
+            legend_min: 30.0,
+            legend_slot: 30.0,
+            tab_pad_y: 16.0,
+        }
+    }
+}
+
+fn content_above_rows(density: LiveVerticalDensity, banner: bool) -> f32 {
+    let mut height = density.header_h + density.page_gap;
+    if banner {
+        height += density.banner_h + density.page_gap;
+    }
+    height + density.strip_h + density.labels_h
+}
+
+#[cfg(test)]
+fn page_block_height(density: LiveVerticalDensity, banner: bool, drop: bool) -> f32 {
+    content_above_rows(density, banner)
+        + roster_block_height(5, density.row_h, drop, density.drop_h)
+        + density.legend_gap
+        + density.legend_slot
+}
+
+fn roster_block_height(row_count: usize, row_h: f32, drop: bool, drop_h: f32) -> f32 {
+    row_count as f32 * row_h + if drop { drop_h } else { 0.0 }
+}
+
+fn lane_row_height(row_h: f32, drop_h: f32, target: bool) -> f32 {
+    row_h + if target { drop_h } else { 0.0 }
+}
+
+fn visible_rows_height(density: LiveVerticalDensity, banner: bool) -> f32 {
+    let available = (density.viewport_h - LIVE_TOP_BAR_H - density.tab_pad_y * 2.0).max(0.0);
+    let below = density.legend_gap + density.legend_slot;
+    (available - content_above_rows(density, banner) - below).max(0.0)
+}
+
+#[cfg(test)]
+fn stacked_lane_bounds(row_h: f32, drop_h: f32, drop_index: usize) -> [(f32, f32); 5] {
+    let mut top = 0.0;
+    let mut bounds = [(0.0, 0.0); 5];
+    for (index, slot) in bounds.iter_mut().enumerate() {
+        let height = lane_row_height(row_h, drop_h, index == drop_index);
+        *slot = (top, top + height);
+        top += height;
+    }
+    bounds
+}
+
+/// Clamps `desired_top` so a 48px ghost stays inside both the roster and the
+/// visible rows, with 4px of inset at the bottom.
+fn clamp_swap_ghost_top(desired_top: f32, roster_height: f32, visible_roster_height: f32) -> f32 {
+    let max_top =
+        (roster_height.min(visible_roster_height) - SWAP_GHOST_H - SWAP_GHOST_INSET).max(0.0);
+    desired_top.clamp(0.0, max_top)
+}
+
+fn ghost_desired_top(source_idx: f32, row_h: f32, cursor_y: f32, origin_y: f32) -> f32 {
+    source_idx * row_h + (cursor_y - origin_y) + (row_h - SWAP_GHOST_H) * 0.5
+}
+
+fn placed_ghost_top(
+    desired_top: f32,
+    density: LiveVerticalDensity,
+    banner: bool,
+    drop: bool,
+    row_count: usize,
+) -> f32 {
+    let roster_height = roster_block_height(row_count, density.row_h, drop, density.drop_h);
+    clamp_swap_ghost_top(
+        desired_top,
+        roster_height,
+        visible_rows_height(density, banner),
+    )
+}
+
 pub fn page(
     view: &MainWindowView,
     window: &Window,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let width = f32::from(window.viewport_size().width);
+    let density = live_vertical_density(f32::from(window.viewport_size().height));
     let layout = live_column_layout(live_content_width(width));
     let model = {
         let state = view.state.read(cx);
@@ -38,12 +172,17 @@ pub fn page(
     div()
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(density.page_gap))
         .w_full()
         .min_w(px(0.))
-        .child(header(&model, cx))
-        .children(model.banner.clone().map(|banner| banner_view(banner, cx)))
-        .child(body(&model, layout, view, cx))
+        .child(header(&model, density, cx))
+        .children(
+            model
+                .banner
+                .clone()
+                .map(|banner| banner_view(banner, density.banner_h, cx)),
+        )
+        .child(body(&model, layout, density, view, cx))
         .into_any_element()
 }
 
@@ -259,9 +398,14 @@ fn rate_limit_message(incomplete: u32, secs: u64) -> String {
     }
 }
 
-fn header(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn header(
+    model: &PageModel,
+    density: LiveVerticalDensity,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
     div()
-        .h(px(44.))
+        .h(px(density.header_h))
+        .when(density.compact, |header| header.overflow_hidden())
         .flex()
         .items_center()
         .justify_between()
@@ -271,7 +415,7 @@ fn header(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElement {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(if density.compact { 1. } else { 2. }))
                 .min_w(px(0.))
                 .child(
                     div()
@@ -280,7 +424,8 @@ fn header(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElement {
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(18.))
+                                .text_size(px(if density.compact { 15. } else { 18. }))
+                                .when(density.compact, |title| title.line_height(px(16.)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::foreground())
                                 .child(t("Live")),
@@ -298,7 +443,8 @@ fn header(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElement {
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(if density.compact { 11. } else { 12.5 }))
+                        .when(density.compact, |clock| clock.line_height(px(13.)))
                         .text_color(theme::muted_fg())
                         .truncate()
                         .child(t(model.queue_clock.clone())),
@@ -365,9 +511,9 @@ fn header(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElement {
         .into_any_element()
 }
 
-fn banner_view(banner: Banner, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn banner_view(banner: Banner, height: f32, cx: &mut Context<MainWindowView>) -> AnyElement {
     div()
-        .h(px(32.))
+        .h(px(height))
         .flex_shrink_0()
         .px(px(12.))
         .rounded(px(8.))
@@ -404,6 +550,7 @@ fn banner_view(banner: Banner, cx: &mut Context<MainWindowView>) -> AnyElement {
 fn body(
     model: &PageModel,
     layout: yumyum_core::LiveColumnLayout,
+    density: LiveVerticalDensity,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
@@ -448,7 +595,7 @@ fn body(
         ),
         LiveScreen::Loading | LiveScreen::Loaded | LiveScreen::Partial | LiveScreen::Ended => {
             if let Some(roster) = model.roster.as_ref() {
-                roster_column(model, roster, layout, view, cx)
+                roster_column(model, roster, layout, density, view, cx)
             } else {
                 empty_state(model, view, cx)
             }
@@ -603,6 +750,7 @@ fn roster_column(
     model: &PageModel,
     roster: &LiveRoster,
     layout: yumyum_core::LiveColumnLayout,
+    density: LiveVerticalDensity,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
@@ -610,7 +758,7 @@ fn roster_column(
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(density.legend_gap))
         .w_full()
         .min_w(px(0.))
         .when(ended, |column| column.child(ended_banner(cx)))
@@ -621,11 +769,11 @@ fn roster_column(
                 .w_full()
                 .min_w(px(0.))
                 .when(ended, |column| column.opacity(0.70))
-                .child(team_strip(model, layout, view, cx))
-                .child(column_labels(layout))
-                .child(rows(model, roster, layout, view, cx)),
+                .child(team_strip(model, layout, density.strip_h, view, cx))
+                .child(column_labels(layout, density.labels_h))
+                .child(rows(model, roster, layout, density, view, cx)),
         )
-        .child(legend())
+        .child(legend(density))
         .into_any_element()
 }
 
@@ -670,6 +818,7 @@ fn ended_banner(cx: &mut Context<MainWindowView>) -> AnyElement {
 fn team_strip(
     model: &PageModel,
     layout: yumyum_core::LiveColumnLayout,
+    strip_h: f32,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
@@ -684,7 +833,7 @@ fn team_strip(
         .as_deref()
         .and_then(|tier| rank_path(view, cx, tier));
     shadcn::card()
-        .h(px(68.))
+        .h(px(strip_h))
         .px(px(12.))
         .flex()
         .items_center()
@@ -912,9 +1061,9 @@ fn damage_block(
         .into_any_element()
 }
 
-fn column_labels(layout: yumyum_core::LiveColumnLayout) -> AnyElement {
+fn column_labels(layout: yumyum_core::LiveColumnLayout, labels_h: f32) -> AnyElement {
     div()
-        .h(px(26.))
+        .h(px(labels_h))
         .flex()
         .items_center()
         .text_size(px(11.))
@@ -982,11 +1131,11 @@ fn label_slot(width: f32, text: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-fn swap_target_strip(role: Role, layout: yumyum_core::LiveColumnLayout) -> AnyElement {
+fn swap_target_strip(role: Role, layout: yumyum_core::LiveColumnLayout, drop_h: f32) -> AnyElement {
     let lane_name = lane_label(role);
     div()
         .w_full()
-        .h(px(22.))
+        .h(px(drop_h))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -1005,11 +1154,14 @@ fn swap_target_strip(role: Role, layout: yumyum_core::LiveColumnLayout) -> AnyEl
         .child(
             div()
                 .flex_shrink_0()
+                .h(px(16.))
                 .px(px(8.))
-                .py(px(2.))
+                .flex()
+                .items_center()
                 .rounded(px(99.))
                 .bg(theme::primary_solid())
                 .text_size(px(10.5))
+                .line_height(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::primary_fg())
                 .whitespace_nowrap()
@@ -1022,9 +1174,11 @@ fn rows(
     model: &PageModel,
     roster: &LiveRoster,
     layout: yumyum_core::LiveColumnLayout,
+    density: LiveVerticalDensity,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
+    let lane_rows = roster.rows();
     let drag_source = if model.demo_swap {
         Some(Role::Mid)
     } else {
@@ -1035,12 +1189,16 @@ fn rows(
     } else {
         view.live_drag_hover
     };
+    let drop = match (drag_source, drag_hover) {
+        (Some(source), Some(hover)) => source != hover,
+        _ => false,
+    };
     let mut column = div().relative().flex().flex_col().w_full().min_w(px(0.));
-    for row in roster.rows() {
+    for row in &lane_rows {
         let open = model.drawer == Some(row.role);
         column = column.child(lane_row(
             roster,
-            &row,
+            row,
             layout,
             RowState {
                 open,
@@ -1048,15 +1206,49 @@ fn rows(
                 drag_hover,
                 loading: model.screen == LiveScreen::Loading,
             },
+            density,
             view,
             cx,
         ));
         if open {
-            column = column.child(drawer(roster, &row, !layout.show_last10, view, cx));
+            column = column.child(drawer(roster, row, !layout.show_last10, view, cx));
         }
     }
     if model.demo_swap {
-        column = column.child(swap_ghost(layout, view, cx));
+        let desired = ghost_desired_top(2.0, density.row_h, 0.0, 0.0);
+        let top = placed_ghost_top(
+            desired,
+            density,
+            model.banner.is_some(),
+            drop,
+            lane_rows.len(),
+        );
+        column = column.child(swap_ghost(layout, demo_swap_ghost(view, cx), top));
+    } else if view.live_drag_active
+        && let Some(source) = view.live_drag_lane
+    {
+        let source_idx = lane_rows
+            .iter()
+            .position(|row| row.role == source)
+            .unwrap_or(0) as f32;
+        let desired = ghost_desired_top(
+            source_idx,
+            density.row_h,
+            view.live_drag_cursor.1,
+            view.live_drag_origin.1,
+        );
+        let top = placed_ghost_top(
+            desired,
+            density,
+            model.banner.is_some(),
+            drop,
+            lane_rows.len(),
+        );
+        column = column.child(swap_ghost(
+            layout,
+            drag_swap_ghost(roster, &lane_rows, source, view, cx),
+            top,
+        ));
     } else if let Some(lane) = view.live_menu_lane {
         column = column.child(action_menu(lane, cx));
     }
@@ -1074,6 +1266,8 @@ struct HalfState {
     loading: bool,
     drag_source: bool,
     drop_target: bool,
+    row_h: f32,
+    drop_h: f32,
 }
 
 fn lane_row(
@@ -1081,6 +1275,7 @@ fn lane_row(
     row: &yumyum_core::LiveLaneRow,
     layout: yumyum_core::LiveColumnLayout,
     flags: RowState,
+    density: LiveVerticalDensity,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
@@ -1095,9 +1290,11 @@ fn lane_row(
     let source = drag_source == Some(row.role);
     let target = drag_hover == Some(row.role) && drag_source.is_some() && !source;
     let role = row.role;
+    let row_h = lane_row_height(density.row_h, density.drop_h, target);
     div()
         .id(("live-lane", role_key(role)))
-        .min_h(px(84.))
+        .min_h(px(row_h))
+        .flex_shrink_0()
         .w_full()
         .flex()
         .items_center()
@@ -1114,11 +1311,13 @@ fn lane_row(
                 loading,
                 drag_source: false,
                 drop_target: false,
+                row_h: density.row_h,
+                drop_h: density.drop_h,
             },
             view,
             cx,
         ))
-        .child(spine(row, target))
+        .child(spine(row, density.row_h))
         .child(player_half(
             enemy,
             role,
@@ -1128,6 +1327,8 @@ fn lane_row(
                 loading,
                 drag_source: source,
                 drop_target: target,
+                row_h: density.row_h,
+                drop_h: density.drop_h,
             },
             view,
             cx,
@@ -1148,6 +1349,8 @@ fn player_half(
         loading,
         drag_source,
         drop_target,
+        row_h,
+        drop_h,
     } = state;
     let Some(player) = player else {
         return div().flex_1().min_w(px(0.)).into_any_element();
@@ -1163,12 +1366,12 @@ fn player_half(
         .px(px(8.))
         .when(enemy, |half| half.flex_row_reverse())
         .when(enemy_drop, |half| {
-            half.w_full().min_w(px(0.)).h(px(84.)).flex_shrink_0()
+            half.w_full().min_w(px(0.)).h(px(row_h)).flex_shrink_0()
         })
         .when(!enemy_drop, |half| {
             half.flex_1()
                 .min_w(px(0.))
-                .h(px(84.))
+                .h(px(row_h))
                 .when(drag_source, |half| half.opacity(0.38))
                 .when(focused, |half| {
                     half.border_1().border_color(theme::primary())
@@ -1201,7 +1404,15 @@ fn player_half(
     } else if player.is_hidden {
         half = half.child(hidden_block(&player.champion_name, enemy));
     } else {
-        half = half.child(identity(player, key, layout, enemy, view, cx));
+        half = half.child(identity(
+            player,
+            key,
+            layout,
+            enemy,
+            row_h <= 76.0,
+            view,
+            cx,
+        ));
         if player.history_status == FetchCellStatus::Unavailable {
             let span_w = layout.champ_col
                 + layout.role_col
@@ -1227,13 +1438,15 @@ fn player_half(
                 .flex_col()
                 .flex_1()
                 .min_w(px(0.))
+                .min_h(px(row_h + drop_h))
+                .flex_shrink_0()
                 .bg(theme::drop_target_bg())
                 .border_1()
                 .border_dashed()
                 .border_color(theme::primary())
                 .overflow_hidden()
                 .cursor(CursorStyle::OpenHand)
-                .child(swap_target_strip(lane, layout))
+                .child(swap_target_strip(lane, layout, drop_h))
                 .child(half),
             lane,
             cx,
@@ -1287,6 +1500,7 @@ fn wire_enemy_drag(el: gpui::Div, lane: Role, cx: &mut Context<MainWindowView>) 
             this.live_drag_hover = None;
             this.live_drag_active = false;
             this.live_drag_origin = (f32::from(event.position.x), f32::from(event.position.y));
+            this.live_drag_cursor = this.live_drag_origin;
             cx.notify();
         }),
     )
@@ -1297,6 +1511,7 @@ fn identity(
     key: usize,
     layout: yumyum_core::LiveColumnLayout,
     enemy: bool,
+    tight: bool,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
@@ -1345,6 +1560,7 @@ fn identity(
                 .gap(px(5.))
                 .min_w(px(0.))
                 .overflow_hidden()
+                .when(tight, |row| row.h(px(16.)))
                 .when(enemy, |row| row.flex_row_reverse())
                 .when(player.is_local, |row| {
                     row.child(
@@ -1367,6 +1583,7 @@ fn identity(
                         .text_ellipsis()
                         .whitespace_nowrap()
                         .text_size(px(13.5))
+                        .when(tight, |name| name.line_height(px(16.)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
                         .cursor(CursorStyle::PointingHand)
@@ -1388,6 +1605,7 @@ fn identity(
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_size(px(12.))
+                            .when(tight, |tag| tag.line_height(px(16.)))
                             .text_color(theme::subtle_fg())
                             .child(t(format!("#{tag}"))),
                     )
@@ -1401,6 +1619,7 @@ fn identity(
                 .gap(px(6.))
                 .min_w(px(0.))
                 .overflow_hidden()
+                .when(tight, |row| row.h(px(18.)))
                 .when(enemy, |row| row.flex_row_reverse())
                 .when(pending_rank, |row| {
                     row.child(shadcn::skeleton(("rank", key), 120.0, 12.0, 4.0))
@@ -1412,6 +1631,7 @@ fn identity(
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .text_size(px(12.))
+                                .when(tight, |rank| rank.line_height(px(16.)))
                                 .text_color(theme::secondary_fg())
                                 .child(t(rank_text)),
                         )
@@ -1676,27 +1896,16 @@ fn skeleton_lines(key: usize) -> AnyElement {
         .into_any_element()
 }
 
-fn spine(row: &yumyum_core::LiveLaneRow, target: bool) -> AnyElement {
+fn spine(row: &yumyum_core::LiveLaneRow, row_h: f32) -> AnyElement {
     div()
         .w(px(92.))
         .flex_shrink_0()
-        .h(px(84.))
+        .h(px(row_h))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .gap(px(4.))
-        .when(target, |col| {
-            col.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.5))
-                    .bg(theme::primary()),
-            )
-        })
         .child(
             div()
                 .w(px(54.))
@@ -2089,14 +2298,20 @@ fn drawer_center(row: &yumyum_core::LiveLaneRow) -> AnyElement {
         .into_any_element()
 }
 
-fn legend() -> AnyElement {
+fn legend(density: LiveVerticalDensity) -> AnyElement {
+    let compact = density.compact;
     div()
-        .min_h(px(30.))
+        .min_h(px(density.legend_min))
+        .w_full()
+        .min_w(px(0.))
         .flex()
-        .flex_wrap()
+        .flex_shrink_0()
         .items_center()
-        .gap(px(12.))
-        .text_size(px(11.5))
+        .overflow_hidden()
+        .when(!compact, |row| row.flex_wrap())
+        .gap(px(if compact { 8. } else { 12. }))
+        .text_size(px(if compact { 10.5 } else { 11.5 }))
+        .when(compact, |row| row.line_height(px(14.)))
         .text_color(theme::subtle_fg())
         .child(
             div()
@@ -2104,9 +2319,12 @@ fn legend() -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .flex_wrap()
+                .overflow_hidden()
+                .when(!compact, |row| row.flex_wrap())
+                .when(compact, |row| row.flex_shrink_1())
                 .child(
                     div()
+                        .flex_shrink_0()
                         .px(px(4.))
                         .h(px(16.))
                         .rounded(px(3.))
@@ -2119,13 +2337,25 @@ fn legend() -> AnyElement {
                         .items_center()
                         .child(t("推定")),
                 )
-                .child(t(
-                    "Enemy lane is inferred from Smite and recent role share. Dots show confidence: 3 high · 2 medium · 1 low.",
-                )),
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .when(compact, |line| line.whitespace_nowrap().text_ellipsis())
+                        .child(t(
+                            "Enemy lane is inferred from Smite and recent role share. Dots show confidence: 3 high · 2 medium · 1 low.",
+                        )),
+                ),
         )
         .child(
             div()
                 .min_w(px(0.))
+                .overflow_hidden()
+                .when(compact, |line| {
+                    line.flex_shrink_1()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                })
                 .child(t(
                     "Drag an enemy row by its grip to fix a pairing, or right-click it.",
                 )),
@@ -2210,27 +2440,64 @@ fn menu_action(
     shadcn::button_sm_opts(id, label, None, ButtonVariant::Ghost, !enabled, on_click)
 }
 
-fn swap_ghost_frame(layout: &yumyum_core::LiveColumnLayout) -> (f32, f32, f32) {
-    // 48px ghost, vertically centered on the dimmed MID row (index 2).
-    let top = 2.0 * 84.0 + 18.0;
+fn swap_ghost_frame(layout: &yumyum_core::LiveColumnLayout) -> (f32, f32) {
     let width = (layout.half_w - layout.grip_w - 28.0).clamp(0.0, 300.0);
     let right = 8.0 + layout.grip_w + 12.0;
-    (top, width, right)
+    (width, right)
 }
 
-fn swap_ghost(
-    layout: yumyum_core::LiveColumnLayout,
+struct SwapGhost {
+    art: Option<PathBuf>,
+    title: String,
+    detail: String,
+}
+
+fn demo_swap_ghost(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> SwapGhost {
+    SwapGhost {
+        art: champion_art(view, cx, 103, "Ahri"),
+        title: "Silk Comet #MAO".into(),
+        detail: "Ahri · was MID".into(),
+    }
+}
+
+fn drag_swap_ghost(
+    roster: &LiveRoster,
+    rows: &[yumyum_core::LiveLaneRow],
+    lane: Role,
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
-) -> AnyElement {
-    let ahri = champion_art(view, cx, 103, "Ahri");
-    let (top, width, right) = swap_ghost_frame(&layout);
+) -> SwapGhost {
+    let Some(player) = rows
+        .iter()
+        .find(|row| row.role == lane)
+        .and_then(|row| roster.enemies.get(row.enemy_index))
+    else {
+        return SwapGhost {
+            art: None,
+            title: "Swap".into(),
+            detail: format!("was {}", lane_label(lane)),
+        };
+    };
+    let title = if player.riot_id.tag_line.is_empty() {
+        player.riot_id.game_name.clone()
+    } else {
+        format!("{} #{}", player.riot_id.game_name, player.riot_id.tag_line)
+    };
+    SwapGhost {
+        art: champion_art(view, cx, player.champion_id, &player.champion_name),
+        title,
+        detail: format!("{} · was {}", player.champion_name, lane_label(lane)),
+    }
+}
+
+fn swap_ghost(layout: yumyum_core::LiveColumnLayout, ghost: SwapGhost, top: f32) -> AnyElement {
+    let (width, right) = swap_ghost_frame(&layout);
     div()
         .absolute()
         .top(px(top))
         .right(px(right))
         .w(px(width))
-        .h(px(48.))
+        .h(px(SWAP_GHOST_H))
         .px(px(8.))
         .opacity(0.9)
         .rounded(px(9.))
@@ -2241,7 +2508,7 @@ fn swap_ghost(
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(square(ahri, 32.0))
+        .child(square(ghost.art, 32.0))
         .child(
             div()
                 .flex_1()
@@ -2254,14 +2521,14 @@ fn swap_ghost(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
                         .truncate()
-                        .child(t("Silk Comet #MAO")),
+                        .child(t(ghost.title)),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
                         .text_color(theme::muted_fg())
                         .truncate()
-                        .child(t("Ahri · was MID")),
+                        .child(t(ghost.detail)),
                 ),
         )
         .child(
@@ -2412,8 +2679,14 @@ mod tests {
     #[test]
     fn swap_ghost_sits_on_mid_and_inside_the_enemy_half_at_1020() {
         let layout = live_column_layout(live_content_width(1020.0));
-        let (top, width, right) = super::swap_ghost_frame(&layout);
-        assert_eq!(top, 2.0 * 84.0 + 18.0);
+        let (width, right) = super::swap_ghost_frame(&layout);
+        let density = super::live_vertical_density(660.0);
+        let desired = super::ghost_desired_top(2.0, density.row_h, 0.0, 0.0);
+        assert_eq!(desired, 2.0 * 76.0 + (76.0 - 48.0) * 0.5);
+        let roster = super::roster_block_height(5, density.row_h, true, density.drop_h);
+        let visible = super::visible_rows_height(density, false);
+        let top = super::clamp_swap_ghost_top(desired, roster, visible);
+        assert_eq!(top, desired);
         assert_eq!(layout.half_w, 348.0);
         assert!(width <= 300.0, "{width}");
         assert!(
@@ -2421,19 +2694,158 @@ mod tests {
             "ghost spans {right}+{width} in half {}",
             layout.half_w
         );
-        // Lanes begin ~210px down; the 48px ghost stays inside a 660px window and off SUP.
-        assert!(210.0 + top + 48.0 < 660.0);
+        let lanes_top = super::LIVE_TOP_BAR_H
+            + density.tab_pad_y * 2.0
+            + super::content_above_rows(density, false);
+        assert!(lanes_top + top + 48.0 < 660.0);
     }
 
     #[test]
-    fn partial_footer_fits_a_1280_by_720_window() {
-        // header 44 + page gaps 8 + banner 32 + team 68 + labels 26 + five rows + legend gap 6 + legend 30
-        let page = 44.0 + 8.0 + 32.0 + 8.0 + 68.0 + 26.0 + 5.0 * 84.0 + 6.0 + 30.0;
-        let specified = 40.0 + 24.0 + page;
+    fn partial_and_swap_fit_660_and_720() {
+        let compact = super::live_vertical_density(660.0);
+        assert!(compact.compact);
+        assert_eq!(compact.tab_pad_y, 10.0);
+        assert_eq!(compact.page_gap, 6.0);
+        assert_eq!(compact.header_h, 34.0);
+        assert_eq!(compact.banner_h, 28.0);
+        assert_eq!(compact.strip_h, 54.0);
+        assert_eq!(compact.labels_h, 22.0);
+        assert_eq!(compact.row_h, 76.0);
+        assert_eq!(compact.drop_h, 20.0);
+        assert_eq!(compact.legend_gap, 4.0);
+        assert_eq!(compact.legend_min, 24.0);
+        assert_eq!(compact.legend_slot, 26.0);
+        let available_660 = 660.0 - super::LIVE_TOP_BAR_H - compact.tab_pad_y * 2.0;
+        assert_eq!(available_660, 596.0);
+        let partial_660 = super::page_block_height(compact, true, false);
+        let swap_660 = super::page_block_height(compact, false, true);
+        assert_eq!(partial_660, 560.0);
+        assert_eq!(swap_660, 546.0);
+        assert!(
+            partial_660 <= available_660,
+            "{partial_660} > {available_660}"
+        );
+        assert!(swap_660 <= available_660, "{swap_660} > {available_660}");
+        assert!(super::LIVE_TOP_BAR_H + compact.tab_pad_y * 2.0 + partial_660 <= 660.0);
+        assert!(super::LIVE_TOP_BAR_H + compact.tab_pad_y * 2.0 + swap_660 <= 660.0);
+
+        let regular = super::live_vertical_density(720.0);
+        assert!(!regular.compact);
+        assert_eq!(regular.header_h, 44.0);
+        assert_eq!(regular.banner_h, 32.0);
+        assert_eq!(regular.strip_h, 68.0);
+        assert_eq!(regular.labels_h, 26.0);
+        assert_eq!(regular.row_h, 84.0);
+        assert_eq!(regular.drop_h, 22.0);
+        assert_eq!(regular.legend_min, 30.0);
+        assert_eq!(regular.tab_pad_y, 16.0);
+        let partial_720 = super::page_block_height(regular, true, false);
+        let swap_720 = super::page_block_height(regular, false, true);
+        assert_eq!(partial_720, 642.0);
+        let specified = 40.0 + 24.0 + partial_720;
         assert!(specified <= 714.0, "{specified}");
-        // Real chrome: 44px top bar and 16px live-tab padding on each side.
-        let fitted = 44.0 + 32.0 + page;
+        let fitted = super::LIVE_TOP_BAR_H + regular.tab_pad_y * 2.0 + partial_720;
         assert!(fitted <= 720.0, "{fitted}");
+        let swap_fitted = super::LIVE_TOP_BAR_H + regular.tab_pad_y * 2.0 + swap_720;
+        assert!(swap_fitted <= 720.0, "{swap_fitted}");
+        let available_720 = 720.0 - super::LIVE_TOP_BAR_H - regular.tab_pad_y * 2.0;
+        assert!(partial_720 <= available_720, "{partial_720}");
+        assert!(swap_720 <= available_720, "{swap_720}");
+    }
+
+    #[test]
+    fn clamp_swap_ghost_top_stays_inside_roster_and_window() {
+        for viewport_h in [660.0_f32, 720.0] {
+            let density = super::live_vertical_density(viewport_h);
+            let swap_roster = super::roster_block_height(5, density.row_h, true, density.drop_h);
+            let partial_roster =
+                super::roster_block_height(5, density.row_h, false, density.drop_h);
+            let swap_visible = super::visible_rows_height(density, false);
+            let partial_visible = super::visible_rows_height(density, true);
+
+            assert_eq!(
+                super::clamp_swap_ghost_top(-40.0, swap_roster, swap_visible),
+                0.0,
+                "negative top at {viewport_h}"
+            );
+            assert_eq!(
+                super::clamp_swap_ghost_top(-0.5, partial_roster, partial_visible),
+                0.0,
+                "above-top at {viewport_h}"
+            );
+
+            let mid = super::ghost_desired_top(2.0, density.row_h, 0.0, 0.0);
+            let clamped_mid = super::clamp_swap_ghost_top(mid, swap_roster, swap_visible);
+            assert_eq!(clamped_mid, mid, "in-bounds mid ghost at {viewport_h}");
+            assert!(clamped_mid >= 0.0);
+            assert!(clamped_mid + 48.0 + 4.0 <= swap_roster.min(swap_visible));
+
+            let tall_visible = swap_roster + 80.0;
+            let below_roster =
+                super::clamp_swap_ghost_top(swap_roster + 20.0, swap_roster, tall_visible);
+            let roster_max = (swap_roster - 48.0 - 4.0).max(0.0);
+            assert_eq!(below_roster, roster_max, "below-roster at {viewport_h}");
+            assert!(below_roster + 48.0 + 4.0 <= swap_roster);
+
+            let short_visible = (swap_roster * 0.55).max(52.0);
+            assert!(
+                short_visible < swap_roster,
+                "window case needs a shorter viewport"
+            );
+            let below_window = super::clamp_swap_ghost_top(swap_roster, swap_roster, short_visible);
+            let window_max = (short_visible - 48.0 - 4.0).max(0.0);
+            assert_eq!(below_window, window_max, "below-window at {viewport_h}");
+            assert!(below_window + 48.0 + 4.0 <= short_visible);
+        }
+
+        let compact = super::live_vertical_density(660.0);
+        let compact_roster = super::roster_block_height(5, compact.row_h, true, compact.drop_h);
+        let compact_visible = super::visible_rows_height(compact, false);
+        assert!(compact_visible > compact_roster);
+        assert_eq!(
+            super::clamp_swap_ghost_top(10_000.0, compact_roster, compact_visible),
+            compact_roster - 48.0 - 4.0
+        );
+
+        let regular = super::live_vertical_density(720.0);
+        let dropped = super::roster_block_height(5, regular.row_h, true, regular.drop_h);
+        let partial_visible = super::visible_rows_height(regular, true);
+        assert!(dropped > partial_visible);
+        assert_eq!(
+            super::clamp_swap_ghost_top(dropped, dropped, partial_visible),
+            partial_visible - 48.0 - 4.0
+        );
+    }
+
+    #[test]
+    fn bot_drop_strip_does_not_overlap_adjacent_rows() {
+        for (viewport_h, drop_h, row_h) in [
+            (660.0_f32, 20.0, 76.0),
+            (720.0, 22.0, 84.0),
+            (900.0, 22.0, 84.0),
+            (1080.0, 22.0, 84.0),
+        ] {
+            let density = super::live_vertical_density(viewport_h);
+            assert_eq!(density.drop_h, drop_h);
+            assert_eq!(density.row_h, row_h);
+            let bounds = super::stacked_lane_bounds(density.row_h, density.drop_h, 3);
+            assert_eq!(bounds[0].0, 0.0);
+            for index in 0..4 {
+                assert_eq!(
+                    bounds[index].1,
+                    bounds[index + 1].0,
+                    "row {index} overlaps the next row at {viewport_h}"
+                );
+            }
+            assert_eq!(bounds[3].1 - bounds[3].0, row_h + drop_h);
+            assert_eq!(bounds[2].1 - bounds[2].0, row_h);
+            assert_eq!(bounds[4].1 - bounds[4].0, row_h);
+            assert!(bounds[3].1 - bounds[3].0 > drop_h);
+            assert_eq!(
+                super::lane_row_height(density.row_h, density.drop_h, true),
+                row_h + drop_h
+            );
+        }
     }
 
     fn team_text_budget(viewport: f32, bar_w: f32) -> f32 {
