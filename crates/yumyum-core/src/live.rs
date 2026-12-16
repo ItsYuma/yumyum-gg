@@ -5,7 +5,7 @@
 
 use crate::{
     ChampionCatalog, DraftMetaTable, QueueType, RankedEntry, Region, RiotId, Role, TeamSide,
-    compute_cs_per_min, compute_kda_ratio, tier_elo_score,
+    compute_cs_per_min, compute_kda_ratio,
 };
 
 pub const SMITE_SPELL_ID: u32 = 11;
@@ -13,6 +13,9 @@ pub const LIVE_MATCH_WINDOW: usize = 20;
 pub const SPINE_WIDTH: f32 = 92.0;
 /// Sidebar 188px plus the content inset used by the main shell.
 pub const LIVE_CHROME_WIDTH: f32 = 232.0;
+pub const LIVE_ROW_PAD: f32 = 8.0;
+pub const LIVE_ROW_GAP: f32 = 8.0;
+pub const LIVE_ICON: f32 = 44.0;
 const RETURNING_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const CONFIDENCE_HIGH: f32 = 0.35;
 const CONFIDENCE_MEDIUM: f32 = 0.15;
@@ -388,7 +391,7 @@ pub fn live_column_layout(content_w: f32) -> LiveColumnLayout {
             content_w,
             spine_w: SPINE_WIDTH,
             half_w,
-            icon_block: 64.0,
+            icon_block: LIVE_ICON,
             grip_w: 18.0,
             champ_col: 104.0,
             role_col: 80.0,
@@ -404,12 +407,12 @@ pub fn live_column_layout(content_w: f32) -> LiveColumnLayout {
             content_w,
             spine_w: SPINE_WIDTH,
             half_w,
-            icon_block: 56.0,
-            grip_w: 18.0,
-            champ_col: 88.0,
-            role_col: 72.0,
-            last10_col: 70.0,
-            identity_min: 100.0,
+            icon_block: LIVE_ICON,
+            grip_w: 16.0,
+            champ_col: 72.0,
+            role_col: 60.0,
+            last10_col: 56.0,
+            identity_min: 72.0,
             show_mastery_chip: false,
             show_last10: true,
             compact_champ: true,
@@ -420,12 +423,12 @@ pub fn live_column_layout(content_w: f32) -> LiveColumnLayout {
             content_w,
             spine_w: SPINE_WIDTH,
             half_w,
-            icon_block: 56.0,
-            grip_w: 16.0,
-            champ_col: 82.0,
-            role_col: 64.0,
+            icon_block: LIVE_ICON,
+            grip_w: 14.0,
+            champ_col: 70.0,
+            role_col: 56.0,
             last10_col: 0.0,
-            identity_min: 96.0,
+            identity_min: 72.0,
             show_mastery_chip: false,
             show_last10: false,
             compact_champ: true,
@@ -434,13 +437,159 @@ pub fn live_column_layout(content_w: f32) -> LiveColumnLayout {
 }
 
 pub fn live_layout_fits(layout: &LiveColumnLayout) -> bool {
-    let ally = layout.icon_block
-        + layout.champ_col
-        + layout.role_col
-        + layout.last10_col
-        + layout.identity_min;
-    let enemy = ally + layout.grip_w;
+    let stats = layout.champ_col + layout.role_col + layout.last10_col + layout.identity_min;
+    let ally = LIVE_ROW_PAD * 2.0 + LIVE_ROW_GAP * 4.0 + LIVE_ICON + stats;
+    let enemy = LIVE_ROW_PAD * 2.0 + LIVE_ROW_GAP * 5.0 + layout.grip_w + LIVE_ICON + stats;
     ally <= layout.half_w + 0.5 && enemy <= layout.half_w + 0.5
+}
+
+/// Live-tab rank score. Tiers are 400 points apart so Platinum and Emerald do not overlap.
+pub fn live_rank_elo(tier: &str, division: &str, lp: i32) -> i32 {
+    let base = match tier.trim().to_ascii_uppercase().as_str() {
+        "IRON" => 0,
+        "BRONZE" => 400,
+        "SILVER" => 800,
+        "GOLD" => 1200,
+        "PLATINUM" => 1600,
+        "EMERALD" => 2000,
+        "DIAMOND" => 2400,
+        "MASTER" => 2800,
+        "GRANDMASTER" => 3200,
+        "CHALLENGER" => 3600,
+        _ => return 800,
+    };
+    let apex = matches!(
+        tier.trim().to_ascii_uppercase().as_str(),
+        "MASTER" | "GRANDMASTER" | "CHALLENGER"
+    );
+    let div = if apex {
+        0
+    } else {
+        match division.trim().to_ascii_uppercase().as_str() {
+            "I" => 300,
+            "II" => 200,
+            "III" => 100,
+            _ => 0,
+        }
+    };
+    base + div + lp.max(0)
+}
+
+/// Names, champions, and lanes from the local Live Client when Spectator is missing.
+pub fn roster_from_lcd(state: &crate::LiveGameState, region: Region) -> Option<LiveRoster> {
+    if state.players.is_empty() {
+        return None;
+    }
+    let local_team = state
+        .players
+        .iter()
+        .find(|player| {
+            player.riot_id == state.active_player_riot_id
+                || player.display_name == state.active_player_riot_id
+        })
+        .map(|player| player.team)
+        .unwrap_or(TeamSide::Order);
+    let mut participants = Vec::new();
+    let mut local_puuid = None;
+    for (index, player) in state.players.iter().enumerate() {
+        let puuid = format!("lcd-{index}");
+        if player.riot_id == state.active_player_riot_id
+            || player.display_name == state.active_player_riot_id
+        {
+            local_puuid = Some(puuid.clone());
+        }
+        let (name, tag) = player
+            .display_name
+            .split_once('#')
+            .unwrap_or((player.display_name.as_str(), ""));
+        participants.push(SpectatorParticipant {
+            puuid,
+            riot_id: RiotId::new(name, tag, region),
+            champion_id: 0,
+            champion_name: player.champion_name.clone(),
+            team: player.team,
+            spells: [0, 0],
+            keystone_id: 0,
+            sub_style_id: 0,
+            is_hidden: false,
+        });
+    }
+    let game = SpectatorGame {
+        game_id: 0,
+        region,
+        queue: state.queue_type,
+        game_length_secs: state.game_time_secs.max(0.0) as u32,
+        participants,
+    };
+    let mut roster = LiveRoster::from_spectator(&game, local_puuid.as_deref(), &[], None);
+    apply_lcd_positions(
+        &mut roster.allies,
+        &mut roster.ally_board,
+        state,
+        local_team,
+    );
+    let enemy_team = match local_team {
+        TeamSide::Order => TeamSide::Chaos,
+        TeamSide::Chaos => TeamSide::Order,
+    };
+    apply_lcd_positions(
+        &mut roster.enemies,
+        &mut roster.enemy_board,
+        state,
+        enemy_team,
+    );
+    for player in roster.allies.iter_mut().chain(roster.enemies.iter_mut()) {
+        if player.rank_status == FetchCellStatus::Pending {
+            player.rank_status = FetchCellStatus::Unavailable;
+        }
+        if player.history_status == FetchCellStatus::Pending {
+            player.history_status = FetchCellStatus::Unavailable;
+        }
+        if player.mastery_status == FetchCellStatus::Pending {
+            player.mastery_status = FetchCellStatus::Skipped;
+        }
+    }
+    roster.lcd_fallback = true;
+    roster.screen = LiveScreen::Loaded;
+    roster.recount();
+    Some(roster)
+}
+
+fn apply_lcd_positions(
+    players: &mut [LiveParticipant],
+    board: &mut LaneBoard,
+    state: &crate::LiveGameState,
+    team: TeamSide,
+) {
+    if board.slots.iter().any(|slot| slot.fixed) || players.len() != 5 {
+        return;
+    }
+    let positions: Vec<(usize, Role)> = players
+        .iter()
+        .enumerate()
+        .filter_map(|(index, player)| {
+            state
+                .players
+                .iter()
+                .find(|live| {
+                    live.team == team
+                        && (live.champion_name == player.champion_name
+                            || live.display_name == player.riot_id.game_name)
+                })
+                .filter(|live| is_lane(live.position))
+                .map(|live| (index, live.position))
+        })
+        .collect();
+    confirm_lanes_from_positions(board, &positions);
+}
+
+/// Reuse a stored profile puuid only when it belongs to the summoner being scouted.
+pub fn matching_profile_puuid(target: &RiotId, profile_id: &RiotId, puuid: &str) -> Option<String> {
+    if target == profile_id && !puuid.trim().is_empty() {
+        Some(puuid.trim().to_string())
+    } else {
+        None
+    }
 }
 
 pub fn live_match_queue_filter(queue: QueueType) -> Option<u32> {
@@ -488,13 +637,19 @@ pub fn rank_from_elo_score(score: i32) -> AvgRankSummary {
         ("GOLD", "I", 1500),
         ("PLATINUM", "IV", 1600),
         ("PLATINUM", "III", 1700),
-        ("EMERALD", "IV", 1800),
-        ("EMERALD", "III", 1900),
-        ("DIAMOND", "IV", 2000),
-        ("DIAMOND", "III", 2100),
-        ("DIAMOND", "II", 2200),
-        ("DIAMOND", "I", 2300),
-        ("MASTER", "", 2400),
+        ("PLATINUM", "II", 1800),
+        ("PLATINUM", "I", 1900),
+        ("EMERALD", "IV", 2000),
+        ("EMERALD", "III", 2100),
+        ("EMERALD", "II", 2200),
+        ("EMERALD", "I", 2300),
+        ("DIAMOND", "IV", 2400),
+        ("DIAMOND", "III", 2500),
+        ("DIAMOND", "II", 2600),
+        ("DIAMOND", "I", 2700),
+        ("MASTER", "", 2800),
+        ("GRANDMASTER", "", 3200),
+        ("CHALLENGER", "", 3600),
     ];
     let mut chosen = ladder[0];
     for step in ladder {
@@ -518,7 +673,7 @@ pub fn compute_team_avg_rank(entries: &[RankedEntry]) -> Option<AvgRankSummary> 
     let scores: Vec<i32> = entries
         .iter()
         .filter(|entry| !entry.tier.eq_ignore_ascii_case("UNRANKED") && !entry.tier.is_empty())
-        .map(|entry| tier_elo_score(&entry.tier, &entry.division, entry.lp))
+        .map(|entry| live_rank_elo(&entry.tier, &entry.division, entry.lp))
         .collect();
     if scores.len() < 3 {
         return None;
@@ -1153,6 +1308,103 @@ impl LiveRoster {
         self.enemy_baseline = fresh;
     }
 
+    /// Keep manually fixed enemy lanes when the same game is fetched again.
+    pub fn preserve_enemy_fixes(&mut self, previous: &LiveRoster) {
+        if previous.game_id == 0 || previous.game_id != self.game_id {
+            return;
+        }
+        let mut desired = [None; 5];
+        for slot in &previous.enemy_board.slots {
+            if !slot.fixed {
+                continue;
+            }
+            let Some(previous_player) = previous.enemies.get(slot.player_index) else {
+                continue;
+            };
+            if previous_player.puuid.is_empty() {
+                continue;
+            }
+            let Some(new_index) = self
+                .enemies
+                .iter()
+                .position(|player| player.puuid == previous_player.puuid)
+            else {
+                continue;
+            };
+            let Some(lane_index) = lane_index(slot.role) else {
+                continue;
+            };
+            desired[lane_index] = Some(new_index);
+        }
+        if desired.iter().all(Option::is_none) {
+            return;
+        }
+        let inferred = self.enemy_board.clone();
+        let mut used = [false; 5];
+        for lane_index in 0..5 {
+            let Some(index) = desired[lane_index] else {
+                continue;
+            };
+            if index >= 5 || used[index] {
+                desired[lane_index] = None;
+                continue;
+            }
+            used[index] = true;
+            self.enemy_board.slots[lane_index].player_index = index;
+            self.enemy_board.slots[lane_index].fixed = true;
+            self.enemy_board.slots[lane_index].inferred = false;
+        }
+        for lane_index in 0..5 {
+            if desired[lane_index].is_some() {
+                continue;
+            }
+            let prefer = inferred.slots[lane_index].player_index;
+            let pick = if prefer < 5 && !used[prefer] {
+                prefer
+            } else if let Some(index) = (0..5).find(|index| !used[*index]) {
+                index
+            } else {
+                continue;
+            };
+            used[pick] = true;
+            self.enemy_board.slots[lane_index].player_index = pick;
+            self.enemy_board.slots[lane_index].fixed = false;
+            self.enemy_board.slots[lane_index].inferred = true;
+        }
+    }
+
+    pub fn confirm_lcd_positions(&mut self, state: &crate::LiveGameState) {
+        let local_team = state
+            .players
+            .iter()
+            .find(|player| {
+                player.riot_id == state.active_player_riot_id
+                    || player.display_name == state.active_player_riot_id
+            })
+            .map(|player| player.team)
+            .unwrap_or(TeamSide::Order);
+        apply_lcd_positions(&mut self.allies, &mut self.ally_board, state, local_team);
+        let enemy_team = match local_team {
+            TeamSide::Order => TeamSide::Chaos,
+            TeamSide::Chaos => TeamSide::Order,
+        };
+        apply_lcd_positions(&mut self.enemies, &mut self.enemy_board, state, enemy_team);
+    }
+
+    pub fn refresh_enemy_stamps(&mut self, now_epoch_ms: i64) {
+        let lanes: Vec<(usize, Role)> = self
+            .enemy_board
+            .slots
+            .iter()
+            .map(|slot| (slot.player_index, slot.role))
+            .collect();
+        for (index, role) in lanes {
+            if let Some(player) = self.enemies.get_mut(index) {
+                player.refresh_stamps(now_epoch_ms, role);
+            }
+        }
+    }
+
     pub fn recount(&mut self) {
         let players = self.allies.iter().chain(self.enemies.iter());
         self.loaded = players.filter(|player| player.resolved()).count() as u32;
@@ -1778,5 +2030,126 @@ mod tests {
         assert_eq!(format_short_rank("EMERALD", "II", 42), "E II 42");
         assert_eq!(format_mastery_points(188_000), "188k");
         assert_eq!(queue_live_label(QueueType::RankedSolo), "Ranked Solo/Duo");
+    }
+
+    fn ranked(tier: &str, division: &str, lp: i32) -> RankedEntry {
+        RankedEntry {
+            queue: QueueType::RankedSolo,
+            tier: tier.into(),
+            division: division.into(),
+            lp,
+            wins: 10,
+            losses: 10,
+        }
+    }
+
+    #[test]
+    fn average_rank_round_trips_platinum_emerald_and_master() {
+        let average = |entry: RankedEntry| {
+            compute_team_avg_rank(&[
+                entry.clone(),
+                entry.clone(),
+                entry.clone(),
+                entry.clone(),
+                entry,
+            ])
+            .unwrap()
+        };
+        assert_eq!(average(ranked("PLATINUM", "I", 0)).label, "Platinum I");
+        assert_eq!(average(ranked("EMERALD", "II", 0)).label, "Emerald II");
+        assert_eq!(average(ranked("MASTER", "", 80)).label, "Master");
+        assert_eq!(average(ranked("GRANDMASTER", "", 12)).label, "Grandmaster");
+        assert_eq!(average(ranked("CHALLENGER", "", 400)).label, "Challenger");
+        assert_eq!(live_rank_elo("EMERALD", "II", 0), 2200);
+        assert_eq!(rank_from_elo_score(1900).label, "Platinum I");
+    }
+
+    #[test]
+    fn profile_puuid_is_used_only_for_the_same_summoner() {
+        let local = RiotId::new("Night", "YUM", Region::Euw1);
+        let other = RiotId::new("Other", "EUW", Region::Euw1);
+        assert_eq!(
+            matching_profile_puuid(&local, &local, "local-puuid").as_deref(),
+            Some("local-puuid")
+        );
+        assert!(matching_profile_puuid(&local, &other, "other-puuid").is_none());
+        assert!(matching_profile_puuid(&local, &local, "  ").is_none());
+    }
+
+    fn scout_game() -> SpectatorGame {
+        let mut participants = Vec::new();
+        for index in 0..5 {
+            participants.push(SpectatorParticipant {
+                puuid: format!("ally-{index}"),
+                riot_id: RiotId::new(format!("A{index}"), "EUW", Region::Euw1),
+                champion_id: 10 + index,
+                champion_name: format!("A{index}"),
+                team: TeamSide::Order,
+                spells: if index == 1 { [11, 4] } else { [4, 12] },
+                keystone_id: 0,
+                sub_style_id: 0,
+                is_hidden: false,
+            });
+        }
+        for index in 0..5 {
+            participants.push(SpectatorParticipant {
+                puuid: format!("enemy-{index}"),
+                riot_id: RiotId::new(format!("E{index}"), "EUW", Region::Euw1),
+                champion_id: 20 + index,
+                champion_name: format!("E{index}"),
+                team: TeamSide::Chaos,
+                spells: if index == 1 { [11, 4] } else { [4, 12] },
+                keystone_id: 0,
+                sub_style_id: 0,
+                is_hidden: false,
+            });
+        }
+        SpectatorGame {
+            game_id: 99,
+            region: Region::Euw1,
+            queue: QueueType::RankedSolo,
+            game_length_secs: 30,
+            participants,
+        }
+    }
+
+    #[test]
+    fn same_game_refresh_keeps_a_fixed_enemy_pairing() {
+        let game = scout_game();
+        let mut fixed = LiveRoster::from_spectator(&game, Some("ally-2"), &[], None);
+        let before = fixed.enemies[fixed.enemy_board.slot(Role::Adc).unwrap().player_index]
+            .puuid
+            .clone();
+        assert!(fixed.enemy_board.swap_roles(Role::Mid, Role::Adc));
+        let moved = fixed.enemies[fixed.enemy_board.slot(Role::Mid).unwrap().player_index]
+            .puuid
+            .clone();
+        assert_eq!(moved, before);
+        let mut refreshed = LiveRoster::from_spectator(&game, Some("ally-2"), &[], None);
+        refreshed.preserve_enemy_fixes(&fixed);
+        assert!(refreshed.enemy_board.slot(Role::Mid).unwrap().fixed);
+        assert_eq!(
+            refreshed.enemies[refreshed.enemy_board.slot(Role::Mid).unwrap().player_index].puuid,
+            moved
+        );
+    }
+
+    #[test]
+    fn enemy_stamp_follows_the_lane_after_a_swap() {
+        let mut player = LiveParticipant::skeleton(TeamSide::Chaos);
+        player.champion_name = "Ahri".into();
+        player.ranked_games = 20;
+        player.games_on_champion = 4;
+        player.mastery_known = true;
+        player.mastery_level = Some(4);
+        player.mastery_points = Some(20_000);
+        player.role_shares = vec![RoleShare {
+            role: Role::Mid,
+            share: 0.8,
+        }];
+        player.refresh_stamps(0, Role::Mid);
+        assert!(player.stamps.iter().all(|stamp| stamp.kanji != "外"));
+        player.refresh_stamps(0, Role::Adc);
+        assert_eq!(player.stamps.first().map(|stamp| stamp.kanji), Some("外"));
     }
 }
