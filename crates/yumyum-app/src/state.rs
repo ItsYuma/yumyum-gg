@@ -524,7 +524,7 @@ pub(crate) struct AppState {
     draft_matrix_request: u64,
 }
 
-/// Offline stand-in for `--expand-live-read`. The clock matches the loaded demo roster.
+/// Offline stand-in for the Live read block. The clock matches the loaded demo roster.
 fn demo_live_win_probability() -> LiveWinProbability {
     live_win_probability(LiveWinInput {
         ally_gold_diff: 1_280,
@@ -708,7 +708,7 @@ impl AppState {
         if let Some(launch) = crate::live_demo::live_demo() {
             state.live = crate::live_demo::LiveSession::from_demo(launch);
             state.live.read_expanded = launch.expand_live_read;
-            if launch.expand_live_read {
+            if state.live.roster.is_some() {
                 state.live_win_prob = Some(demo_live_win_probability());
             }
             state.active_tab = AppTab::LiveGame;
@@ -4380,8 +4380,8 @@ impl AppState {
             return Some(LeagueWindowRect {
                 left: 80,
                 top: 40,
-                width: 1440,
-                height: 900,
+                width: 1920,
+                height: 1080,
                 is_foreground: true,
             });
         }

@@ -881,6 +881,7 @@ fn overlay_footer() -> AnyElement {
         .flex_wrap()
         .items_center()
         .gap(px(8.))
+        .flex_shrink_0()
         .text_size(px(11.))
         .text_color(theme::live_overlay_muted())
         .child(
@@ -921,7 +922,8 @@ struct OverlaySeat {
     record: String,
     win_rate: Option<f32>,
     icon: Option<PathBuf>,
-    kanji: Option<(&'static str, crate::theme::TagTone)>,
+    kanji: Option<(&'static str, String, crate::theme::TagTone)>,
+    rank_icon: Option<PathBuf>,
     ticks: Vec<bool>,
 }
 
@@ -931,15 +933,14 @@ fn overlay_seat(state: &AppState, player: &yumyum_core::LiveParticipant) -> Over
         .as_ref()
         .map(|rank| yumyum_core::format_short_rank(&rank.tier, &rank.division, rank.lp))
         .unwrap_or_else(|| "—".into());
-    let (record, win_rate) = if player.history_status == yumyum_core::FetchCellStatus::Ready
-        && player.games_on_champion > 0
-    {
-        let games = player.games_on_champion;
-        let wr = (player.champ_wins as f32 / games as f32) * 100.0;
-        (format!("{games}g · {wr:.0}%"), Some(wr))
-    } else {
-        ("—".into(), None)
-    };
+    let games = player.champ_games;
+    let (record, win_rate) =
+        if player.history_status == yumyum_core::FetchCellStatus::Ready && games > 0 {
+            let wr = ((player.champ_wins as f32 / games as f32) * 100.0).clamp(0.0, 100.0);
+            (format!("{games}g · {wr:.0}%"), Some(wr))
+        } else {
+            ("—".into(), None)
+        };
     OverlaySeat {
         hidden: player.is_hidden,
         name: player.riot_id.game_name.clone(),
@@ -951,6 +952,7 @@ fn overlay_seat(state: &AppState, player: &yumyum_core::LiveParticipant) -> Over
         kanji: player.stamps.first().map(|stamp| {
             (
                 stamp.kanji,
+                stamp.label.clone(),
                 match stamp.tone {
                     yumyum_core::HankoTone::Primary => crate::theme::TagTone::Primary,
                     yumyum_core::HankoTone::Warning => crate::theme::TagTone::Warning,
@@ -961,6 +963,10 @@ fn overlay_seat(state: &AppState, player: &yumyum_core::LiveParticipant) -> Over
                 },
             )
         }),
+        rank_icon: player
+            .rank
+            .as_ref()
+            .and_then(|rank| state.icons.path(&crate::icons::IconKey::rank(&rank.tier))),
         ticks: player.last_10.clone(),
     }
 }
@@ -980,7 +986,7 @@ fn champion_icon(state: &AppState, id: u32, name: &str) -> Option<PathBuf> {
 fn overlay_row(row: OverlayLane) -> AnyElement {
     div()
         .flex_1()
-        .min_h(px(50.))
+        .min_h(px(0.))
         .px(px(8.))
         .flex()
         .items_center()
@@ -1078,9 +1084,21 @@ fn overlay_half(seat: &OverlaySeat, enemy: bool) -> AnyElement {
     if enemy {
         identity = identity.items_end();
     }
-    identity = identity
-        .child(overlay_name(label))
+    let mut rank_line = div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .min_w(px(0.))
+        .overflow_hidden();
+    if enemy {
+        rank_line = rank_line.flex_row_reverse();
+    }
+    rank_line = rank_line
+        .when_some(seat.rank_icon.clone(), |row, path| {
+            row.child(rank_seal(Some(path), 15.0))
+        })
         .child(overlay_caption(&seat.rank, theme::live_overlay_muted()));
+    identity = identity.child(overlay_name(label)).child(rank_line);
     let mut stats = div().flex_shrink_0().flex().flex_col().gap(px(2.));
     if enemy {
         stats = stats.items_start();
@@ -1088,8 +1106,8 @@ fn overlay_half(seat: &OverlaySeat, enemy: bool) -> AnyElement {
         stats = stats.items_end();
     }
     stats = stats.child(overlay_record(seat));
-    if let Some((kanji, tone)) = seat.kanji {
-        stats = stats.child(crate::ui::shadcn::hanko_stamp_sm(kanji, tone));
+    if let Some((kanji, label, tone)) = seat.kanji.as_ref() {
+        stats = stats.child(overlay_mini_stamp(kanji, label, *tone));
     } else if !seat.ticks.is_empty() {
         stats = stats.child(crate::ui::shadcn::last_10_ticks(&seat.ticks));
     }
@@ -1134,6 +1152,55 @@ fn overlay_record(seat: &OverlaySeat) -> AnyElement {
         .whitespace_nowrap()
         .text_color(color)
         .child(t(seat.record.clone()))
+        .into_any_element()
+}
+
+fn rank_seal(path: Option<PathBuf>, size: f32) -> AnyElement {
+    let Some(path) = path else {
+        return div().into_any_element();
+    };
+    img(path)
+        .w(px(size))
+        .h(px(size))
+        .object_fit(ObjectFit::Contain)
+        .flex_shrink_0()
+        .into_any_element()
+}
+
+fn overlay_mini_stamp(kanji: &str, label: &str, tone: crate::theme::TagTone) -> AnyElement {
+    let ink = if tone == crate::theme::TagTone::Danger {
+        theme::red_chaos()
+    } else {
+        theme::tone(tone).1
+    };
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(3.))
+        .child(
+            div()
+                .w(px(16.))
+                .h(px(16.))
+                .flex_shrink_0()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(ink)
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(theme::cjk())
+                .text_size(px(10.))
+                .text_color(ink)
+                .child(t(kanji.to_string())),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .whitespace_nowrap()
+                .text_color(ink)
+                .child(t(label.to_string())),
+        )
         .into_any_element()
 }
 

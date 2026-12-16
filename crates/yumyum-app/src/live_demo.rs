@@ -430,6 +430,52 @@ struct Seed {
     keystone: u32,
 }
 
+fn role_shares(seed: &Seed) -> Vec<RoleShare> {
+    let main_share = seed.main_share.clamp(0.0, 1.0);
+    let mut shares = vec![RoleShare {
+        role: seed.main,
+        share: main_share,
+    }];
+    let mut remaining = (1.0 - main_share).max(0.0);
+    if seed.role != seed.main {
+        let role_share = seed.role_share.clamp(0.0, remaining);
+        shares.push(RoleShare {
+            role: seed.role,
+            share: role_share,
+        });
+        remaining = (remaining - role_share).max(0.0);
+    }
+    let fillers = if seed.role == seed.main { 3 } else { 2 };
+    let others: Vec<Role> = Role::LANES
+        .into_iter()
+        .filter(|role| *role != seed.main && *role != seed.role)
+        .take(fillers)
+        .collect();
+    let count = others.len();
+    if count == 0 || remaining <= f32::EPSILON {
+        return shares;
+    }
+    let weights: &[f32] = match count {
+        1 => &[1.0],
+        2 => &[0.62, 0.38],
+        _ => &[0.5, 0.3, 0.2],
+    };
+    let mut assigned = 0.0f32;
+    for (index, role) in others.into_iter().enumerate() {
+        let share = if index + 1 == count {
+            (remaining - assigned).max(0.0)
+        } else {
+            let part = remaining * weights[index];
+            assigned += part;
+            part
+        };
+        if share > 0.000_1 {
+            shares.push(RoleShare { role, share });
+        }
+    }
+    shares
+}
+
 fn seed_player(seed: Seed) -> LiveParticipant {
     let mut player = LiveParticipant::skeleton(seed.team);
     player.puuid = seed.puuid.into();
@@ -455,16 +501,7 @@ fn seed_player(seed: Seed) -> LiveParticipant {
     player.avg_kills = seed.k;
     player.avg_deaths = seed.d;
     player.avg_assists = seed.a;
-    player.role_shares = vec![
-        RoleShare {
-            role: seed.main,
-            share: seed.main_share,
-        },
-        RoleShare {
-            role: seed.role,
-            share: seed.role_share,
-        },
-    ];
+    player.role_shares = role_shares(&seed);
     player.last_10 = seed.last_10.to_vec();
     player.avg_cs_per_min = Some(7.1);
     player.avg_kp = Some(60.0);

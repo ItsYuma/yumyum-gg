@@ -1,6 +1,7 @@
 use gpui::{AnyElement, Context, CursorStyle, FontWeight, Rgba, div, prelude::*, px};
 use yumyum_core::{
-    DraftEdge, GoldDiffSnapshot, LiveBenchmark, LivePlayer, LiveWinProbability, strip_riot_tag,
+    DraftEdge, GoldDiffSnapshot, LiveBenchmark, LivePlayer, LiveScreen, LiveWinProbability,
+    strip_riot_tag,
 };
 
 use crate::theme::{self, TagTone};
@@ -8,6 +9,7 @@ use crate::ui::charts::win_probability_track;
 use crate::ui::format::{
     format_gold, format_one_decimal, format_percent, format_signed, format_signed_one,
 };
+use crate::ui::glyph::{Glyph, glyph};
 use crate::ui::main_window::MainWindowView;
 use crate::ui::shadcn::{self, ButtonVariant};
 use crate::ui::t;
@@ -30,11 +32,19 @@ pub fn live_view(
                 .map(|live| live.players.clone())
                 .unwrap_or_default(),
             read_open: state.live.read_expanded,
+            has_roster: state.live.roster.is_some()
+                && matches!(
+                    state.live.screen,
+                    LiveScreen::Loading
+                        | LiveScreen::Loaded
+                        | LiveScreen::Partial
+                        | LiveScreen::Ended
+                ),
         }
     };
 
     let show_gold = model.in_game || model.gold.is_some();
-    let show_read = show_gold || model.win.is_some() || model.read_open;
+    let show_read = model.has_roster || show_gold || model.win.is_some() || model.read_open;
     div()
         .id("live-scroll")
         .overflow_y_scroll()
@@ -116,7 +126,7 @@ fn live_read(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement 
                 .h(px(40.))
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap(px(8.))
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(
                     gpui::MouseButton::Left,
@@ -125,8 +135,15 @@ fn live_read(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement 
                             .update(cx, |state, cx| state.toggle_live_read(cx));
                     }),
                 )
-                .child(section_title("Live read"))
-                .child(shadcn::tag_pill("Statistical estimate", TagTone::Neutral))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_shrink_0()
+                        .child(section_title("Live read"))
+                        .child(shadcn::tag_pill("Statistical estimate", TagTone::Neutral)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -135,7 +152,16 @@ fn live_read(model: &LiveModel, cx: &mut Context<MainWindowView>) -> AnyElement 
                         .text_size(px(12.))
                         .text_color(theme::muted_fg())
                         .child(t(summary)),
-                ),
+                )
+                .child(glyph(
+                    if model.read_open {
+                        Glyph::ChevronUp
+                    } else {
+                        Glyph::ChevronDown
+                    },
+                    14.0,
+                    theme::muted_fg(),
+                )),
         )
         .when(model.read_open && model.win.is_some(), |card| {
             card.child(
@@ -159,6 +185,7 @@ struct LiveModel {
     win: Option<LiveWinProbability>,
     players: Vec<LivePlayer>,
     read_open: bool,
+    has_roster: bool,
 }
 
 fn section_title(text: &'static str) -> AnyElement {

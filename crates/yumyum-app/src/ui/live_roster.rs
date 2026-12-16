@@ -7,10 +7,10 @@ use gpui::{
     div, img, prelude::*, px,
 };
 use yumyum_core::{
-    FetchCellStatus, HankoTone, LiveParticipant, LiveRoster, LiveScreen, Role, TeamSide,
-    compute_team_avg_rank, compute_team_season_wr, format_game_clock, format_mastery_points,
-    lane_glyph, lane_label, live_column_layout, live_content_width, queue_live_label, role_readout,
-    team_damage_for,
+    FetchCellStatus, HankoTone, LiveLayoutTier, LiveParticipant, LiveRoster, LiveScreen, Role,
+    TeamSide, compute_team_avg_rank, compute_team_season_wr, format_compact_rank,
+    format_game_clock, format_mastery_points, lane_glyph, lane_label, live_column_layout,
+    live_content_width, queue_live_label, role_readout, team_damage_for,
 };
 
 use crate::state::AppTab;
@@ -64,8 +64,10 @@ struct PageModel {
     ap_enemy: f32,
     ally_rank: String,
     enemy_rank: String,
-    ally_wr: String,
-    enemy_wr: String,
+    ally_tier: Option<String>,
+    enemy_tier: Option<String>,
+    ally_wr: Option<f32>,
+    enemy_wr: Option<f32>,
     ally_side: &'static str,
     enemy_side: &'static str,
     last_game: Option<(u32, String, bool, String)>,
@@ -82,14 +84,14 @@ impl PageModel {
     fn from_state(state: &AppState) -> Self {
         let session = &state.live;
         let roster = session.roster.clone();
-        let (ad_ally, ap_ally, ally_rank, ally_wr) = team_bits(
+        let (ad_ally, ap_ally, ally_rank, ally_tier, ally_wr) = team_bits(
             roster
                 .as_ref()
                 .map(|roster| roster.allies.as_slice())
                 .unwrap_or(&[]),
             state,
         );
-        let (ad_enemy, ap_enemy, enemy_rank, enemy_wr) = team_bits(
+        let (ad_enemy, ap_enemy, enemy_rank, enemy_tier, enemy_wr) = team_bits(
             roster
                 .as_ref()
                 .map(|roster| roster.enemies.as_slice())
@@ -179,6 +181,8 @@ impl PageModel {
             ap_enemy,
             ally_rank,
             enemy_rank,
+            ally_tier,
+            enemy_tier,
             ally_wr,
             enemy_wr,
             ally_side,
@@ -203,7 +207,10 @@ fn side_name(team: TeamSide) -> &'static str {
     }
 }
 
-fn team_bits(players: &[LiveParticipant], state: &AppState) -> (f32, f32, String, String) {
+fn team_bits(
+    players: &[LiveParticipant],
+    state: &AppState,
+) -> (f32, f32, String, Option<String>, Option<f32>) {
     let catalog = state
         .champ_catalog
         .read()
@@ -213,13 +220,13 @@ fn team_bits(players: &[LiveParticipant], state: &AppState) -> (f32, f32, String
         .iter()
         .filter_map(|player| player.rank.clone())
         .collect();
-    let rank = compute_team_avg_rank(&ranks)
+    let summary = compute_team_avg_rank(&ranks);
+    let tier = summary.as_ref().map(|summary| summary.tier.clone());
+    let rank = summary
         .map(|summary| format!("Avg {}", summary.label))
         .unwrap_or_else(|| "—".into());
-    let wr = compute_team_season_wr(&ranks)
-        .map(|rate| format!("{:.0}% season WR", rate * 100.0))
-        .unwrap_or_else(|| "—".into());
-    (ad, ap, rank, wr)
+    let wr = compute_team_season_wr(&ranks);
+    (ad, ap, rank, tier, wr)
 }
 
 fn header(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElement {
@@ -352,7 +359,7 @@ fn body(
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     match model.screen {
-        LiveScreen::Empty => empty_state(model, cx),
+        LiveScreen::Empty => empty_state(model, view, cx),
         LiveScreen::ChampSelect => champ_select(cx),
         LiveScreen::Error => shadcn::error_state(
             "Couldn't load the live game",
@@ -394,13 +401,17 @@ fn body(
             if let Some(roster) = model.roster.as_ref() {
                 roster_column(model, roster, layout, view, cx)
             } else {
-                empty_state(model, cx)
+                empty_state(model, view, cx)
             }
         }
     }
 }
 
-fn empty_state(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElement {
+fn empty_state(
+    model: &PageModel,
+    view: &MainWindowView,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -426,7 +437,7 @@ fn empty_state(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElemen
                 )),
         )
         .when_some(model.last_game.clone(), |column, (id, name, victory, detail)| {
-            column.child(last_game_row(id, &name, victory, &detail, cx))
+            column.child(last_game_row(view, id, &name, victory, &detail, cx))
         })
         .into_any_element()
 }
@@ -472,13 +483,14 @@ fn champ_select(cx: &mut Context<MainWindowView>) -> AnyElement {
 }
 
 fn last_game_row(
+    view: &MainWindowView,
     champion_id: u32,
     name: &str,
     victory: bool,
     detail: &str,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let _ = (champion_id, name);
+    let art = champion_art(view, cx, champion_id, name);
     div()
         .w_full()
         .max_w(px(560.))
@@ -489,7 +501,7 @@ fn last_game_row(
         .flex()
         .items_center()
         .gap(px(12.))
-        .child(square(None, 40.0))
+        .child(square(art, 40.0))
         .child(
             div()
                 .flex_1()
@@ -546,22 +558,52 @@ fn roster_column(
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let ended = model.screen == LiveScreen::Ended;
-    let mut column = div()
+    div()
         .flex()
         .flex_col()
         .w_full()
         .min_w(px(0.))
-        .when(ended, |column| column.opacity(0.70))
-        .child(team_strip(model))
-        .child(column_labels(layout))
-        .child(rows(model, roster, layout, view, cx))
-        .child(legend());
-    if ended {
-        column = column.child(
+        .when(ended, |column| column.child(ended_banner(cx)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w(px(0.))
+                .when(ended, |column| column.opacity(0.70))
+                .child(team_strip(model, layout, view, cx))
+                .child(column_labels(layout))
+                .child(rows(model, roster, layout, view, cx)),
+        )
+        .child(legend())
+        .into_any_element()
+}
+
+fn ended_banner(cx: &mut Context<MainWindowView>) -> AnyElement {
+    div()
+        .mb(px(8.))
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .rounded(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .child(t("Game ended ·")),
+        )
+        .child(
             div()
                 .id("live-ended-link")
                 .cursor(CursorStyle::PointingHand)
-                .text_size(px(12.5))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::primary())
                 .on_mouse_down(
                     MouseButton::Left,
@@ -571,13 +613,26 @@ fn roster_column(
                         });
                     }),
                 )
-                .child(t("Game ended · see Post-Game ›")),
-        );
-    }
-    column.into_any_element()
+                .child(t("See Post-Game ›")),
+        )
+        .into_any_element()
 }
 
-fn team_strip(model: &PageModel) -> AnyElement {
+fn team_strip(
+    model: &PageModel,
+    layout: yumyum_core::LiveColumnLayout,
+    view: &MainWindowView,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let bar_w = if layout.short_rank { 110.0 } else { 150.0 };
+    let ally_seal = model
+        .ally_tier
+        .as_deref()
+        .and_then(|tier| rank_path(view, cx, tier));
+    let enemy_seal = model
+        .enemy_tier
+        .as_deref()
+        .and_then(|tier| rank_path(view, cx, tier));
     shadcn::card()
         .h(px(68.))
         .px(px(12.))
@@ -590,9 +645,16 @@ fn team_strip(model: &PageModel) -> AnyElement {
             model.ally_side,
             "Your team",
             &model.ally_rank,
-            &model.ally_wr,
+            season_wr_label(model.ally_wr, layout.short_rank),
+            ally_seal,
         ))
-        .child(damage_block("AD", model.ad_ally, "AP", model.ap_ally))
+        .child(damage_block(
+            "AD",
+            model.ad_ally,
+            "AP",
+            model.ap_ally,
+            bar_w,
+        ))
         .child(
             div()
                 .w(px(36.))
@@ -605,18 +667,40 @@ fn team_strip(model: &PageModel) -> AnyElement {
                 .text_color(theme::subtle_fg())
                 .child(t("対")),
         )
-        .child(damage_block("AP", model.ap_enemy, "AD", model.ad_enemy))
+        .child(damage_block(
+            "AP",
+            model.ap_enemy,
+            "AD",
+            model.ad_enemy,
+            bar_w,
+        ))
         .child(team_block(
             false,
             model.enemy_side,
             "Enemy team",
             &model.enemy_rank,
-            &model.enemy_wr,
+            season_wr_label(model.enemy_wr, layout.short_rank),
+            enemy_seal,
         ))
         .into_any_element()
 }
 
-fn team_block(blue: bool, side: &str, who: &str, rank: &str, wr: &str) -> AnyElement {
+fn season_wr_label(rate: Option<f32>, short: bool) -> String {
+    match rate {
+        Some(rate) if short => format!("{:.0}% WR", rate * 100.0),
+        Some(rate) => format!("{:.0}% season WR", rate * 100.0),
+        None => "—".into(),
+    }
+}
+
+fn team_block(
+    blue: bool,
+    side: &str,
+    who: &str,
+    rank: &str,
+    wr: String,
+    seal: Option<PathBuf>,
+) -> AnyElement {
     let ink = if blue {
         theme::blue_order()
     } else {
@@ -663,21 +747,46 @@ fn team_block(blue: bool, side: &str, who: &str, rank: &str, wr: &str) -> AnyEle
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::secondary_fg())
-                        .truncate()
-                        .child(t(format!("{rank} · {wr}"))),
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .when_some(seal, |row, path| row.child(rank_seal(Some(path), 20.0)))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::secondary_fg())
+                                .child(t(rank.to_string())),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::secondary_fg())
+                                .child(t(format!("· {wr}"))),
+                        ),
                 ),
         )
         .into_any_element()
 }
 
-fn damage_block(left: &str, left_share: f32, right: &str, right_share: f32) -> AnyElement {
+fn damage_block(
+    left: &str,
+    left_share: f32,
+    right: &str,
+    right_share: f32,
+    width: f32,
+) -> AnyElement {
     let left_pct = (left_share * 100.0).round() as i32;
     let right_pct = (right_share * 100.0).round() as i32;
     div()
-        .w(px(150.))
+        .w(px(width))
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -686,6 +795,7 @@ fn damage_block(left: &str, left_share: f32, right: &str, right_share: f32) -> A
             div()
                 .text_size(px(10.5))
                 .text_color(theme::subtle_fg())
+                .whitespace_nowrap()
                 .child(t("Damage split")),
         )
         .child(
@@ -698,7 +808,7 @@ fn damage_block(left: &str, left_share: f32, right: &str, right_share: f32) -> A
                 .child(
                     div()
                         .h(px(6.))
-                        .w(px(150.0 * left_share.clamp(0.0, 1.0)))
+                        .w(px(width * left_share.clamp(0.0, 1.0)))
                         .bg(if left == "AD" {
                             theme::damage_ad()
                         } else {
@@ -739,6 +849,7 @@ fn column_labels(layout: yumyum_core::LiveColumnLayout) -> AnyElement {
                 .flex_shrink_0()
                 .flex()
                 .justify_center()
+                .whitespace_nowrap()
                 .child(t("Lane")),
         )
         .child(half_labels(true, layout))
@@ -746,7 +857,11 @@ fn column_labels(layout: yumyum_core::LiveColumnLayout) -> AnyElement {
 }
 
 fn half_labels(enemy: bool, layout: yumyum_core::LiveColumnLayout) -> AnyElement {
-    let labels = ["Player", "This champion", "Role", "Last 10"];
+    let champ = if layout.compact_champ {
+        "Champ"
+    } else {
+        "This champion"
+    };
     let mut row = div()
         .flex_1()
         .min_w(px(0.))
@@ -762,11 +877,19 @@ fn half_labels(enemy: bool, layout: yumyum_core::LiveColumnLayout) -> AnyElement
         row = row.child(div().w(px(layout.grip_w)).flex_shrink_0());
     }
     row = row.child(div().w(px(44.)).flex_shrink_0());
-    row = row.child(div().flex_1().min_w(px(0.)).child(t(labels[0])));
-    row = row.child(label_slot(layout.champ_col, labels[1]));
-    row = row.child(label_slot(layout.role_col, labels[2]));
+    row = row.child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .when(enemy, |label| label.text_right())
+            .child(t("Player")),
+    );
+    row = row.child(label_slot(layout.champ_col, champ));
+    row = row.child(label_slot(layout.role_col, "Role"));
     if layout.show_last10 {
-        row = row.child(label_slot(layout.last10_col, labels[3]));
+        row = row.child(label_slot(layout.last10_col, "Last 10"));
     }
     row.into_any_element()
 }
@@ -776,6 +899,7 @@ fn label_slot(width: f32, text: &'static str) -> AnyElement {
         .w(px(width))
         .flex_shrink_0()
         .overflow_hidden()
+        .whitespace_nowrap()
         .child(t(text))
         .into_any_element()
 }
@@ -814,11 +938,11 @@ fn rows(
             cx,
         ));
         if open {
-            column = column.child(drawer(roster, &row, !layout.show_last10, cx));
+            column = column.child(drawer(roster, &row, !layout.show_last10, view, cx));
         }
     }
     if model.demo_swap {
-        column = column.child(swap_chrome());
+        column = column.child(swap_chrome(view, cx));
     } else if let Some(lane) = view.live_menu_lane {
         column = column.child(action_menu(lane, cx));
     }
@@ -926,7 +1050,8 @@ fn player_half(
         .px(px(8.))
         .when(drag_source, |half| half.opacity(0.38))
         .when(drop_target, |half| {
-            half.bg(theme::drop_target_bg())
+            half.relative()
+                .bg(theme::drop_target_bg())
                 .border_1()
                 .border_dashed()
                 .border_color(theme::primary())
@@ -981,12 +1106,61 @@ fn player_half(
     } else if player.is_hidden {
         half = half.child(hidden_block(&player.champion_name));
     } else {
-        half = half.child(identity(player, key, layout.show_mastery_chip, cx));
-        half = half.child(champ_stats(player, layout, key));
-        half = half.child(role_stats(player, role, layout));
-        if layout.show_last10 {
-            half = half.child(form_stats(player, layout));
+        half = half.child(identity(player, key, layout, enemy, view, cx));
+        if player.history_status == FetchCellStatus::Unavailable {
+            let span_w = layout.champ_col
+                + layout.role_col
+                + if layout.show_last10 {
+                    layout.last10_col + 16.0
+                } else {
+                    8.0
+                };
+            half = half.child(history_unavailable(span_w, layout.tier));
+        } else {
+            half = half.child(champ_stats(player, layout, key));
+            half = half.child(role_stats(player, role, layout));
+            if layout.show_last10 {
+                half = half.child(form_stats(player, layout));
+            }
         }
+    }
+    if drop_target {
+        let lane_name = lane_label(role);
+        half = half
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.5))
+                    .bg(theme::primary()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .rounded(px(99.))
+                    .bg(theme::primary()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(4.))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(99.))
+                    .bg(theme::primary_solid())
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::primary_fg())
+                    .whitespace_nowrap()
+                    .child(t(format!("Swap with {lane_name}"))),
+            );
     }
     let lane = role;
     if !enemy && !player.is_hidden {
@@ -1015,26 +1189,40 @@ fn player_half(
 fn identity(
     player: &LiveParticipant,
     key: usize,
-    show_mastery: bool,
+    layout: yumyum_core::LiveColumnLayout,
+    enemy: bool,
+    view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let name = player.riot_id.game_name.clone();
     let tag = player.riot_id.tag_line.clone();
+    let show_tag = layout.show_tag && !tag.is_empty();
     let riot_id = player.riot_id.clone();
-    let rank_text = player
-        .rank
-        .as_ref()
-        .map(|rank| rank.display_rank())
-        .unwrap_or_else(|| match player.rank_status {
-            FetchCellStatus::Unavailable => "Rank unavailable · retry".into(),
-            FetchCellStatus::Pending => String::new(),
-            _ => "—".into(),
-        });
-    let wr = player
-        .rank
-        .as_ref()
-        .filter(|rank| rank.total_games() > 0)
-        .map(|rank| format!("{:.0}% WR", rank.win_rate()));
+    let pending_rank = player.rank_status == FetchCellStatus::Pending;
+    let (rank_text, wr, seal) = match player.rank.as_ref() {
+        Some(rank) => {
+            let text = if layout.short_rank {
+                format_compact_rank(&rank.tier, &rank.division, rank.lp)
+            } else {
+                rank.display_rank()
+            };
+            let wr = if layout.short_rank || rank.total_games() == 0 {
+                None
+            } else {
+                Some(format!("{:.0}% WR", rank.win_rate()))
+            };
+            let seal = rank_path(view, cx, &rank.tier);
+            (text, wr, seal)
+        }
+        None => {
+            let text = match player.rank_status {
+                FetchCellStatus::Unavailable => "Rank unavailable · retry".into(),
+                FetchCellStatus::Pending => String::new(),
+                _ => "—".into(),
+            };
+            (text, None, None)
+        }
+    };
     div()
         .flex_1()
         .min_w(px(0.))
@@ -1042,13 +1230,16 @@ fn identity(
         .flex()
         .flex_col()
         .gap(px(2.))
+        .when(enemy, |column| column.items_end())
         .child(
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .gap(px(5.))
                 .min_w(px(0.))
                 .overflow_hidden()
+                .when(enemy, |row| row.flex_row_reverse())
                 .when(player.is_local, |row| {
                     row.child(
                         div()
@@ -1085,10 +1276,11 @@ fn identity(
                         )
                         .child(t(name)),
                 )
-                .when(!tag.is_empty(), |row| {
+                .when(show_tag, |row| {
                     row.child(
                         div()
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_size(px(12.))
                             .text_color(theme::subtle_fg())
                             .child(t(format!("#{tag}"))),
@@ -1097,49 +1289,61 @@ fn identity(
         )
         .child(
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .min_w(px(0.))
                 .overflow_hidden()
-                .when(player.rank_status == FetchCellStatus::Pending, |row| {
+                .when(enemy, |row| row.flex_row_reverse())
+                .when(pending_rank, |row| {
                     row.child(shadcn::skeleton(("rank", key), 120.0, 12.0, 4.0))
                 })
-                .when(player.rank_status != FetchCellStatus::Pending, |row| {
-                    row.child(
-                        div()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(theme::secondary_fg())
-                            .child(t(rank_text)),
-                    )
+                .when(!pending_rank, |row| {
+                    row.when_some(seal, |row, path| row.child(rank_seal(Some(path), 18.0)))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(12.))
+                                .text_color(theme::secondary_fg())
+                                .child(t(rank_text)),
+                        )
                 })
                 .when_some(wr, |row, wr| {
                     row.child(
                         div()
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_size(px(12.))
                             .text_color(theme::muted_fg())
                             .child(t(wr)),
                     )
                 }),
         )
-        .child(stamp_row(player, show_mastery, key))
+        .child(stamp_row(player, layout, enemy, key))
         .into_any_element()
 }
 
-fn stamp_row(player: &LiveParticipant, show_mastery: bool, key: usize) -> AnyElement {
+fn stamp_row(
+    player: &LiveParticipant,
+    layout: yumyum_core::LiveColumnLayout,
+    enemy: bool,
+    key: usize,
+) -> AnyElement {
+    let shown_stamps = player.stamps.len().min(layout.max_stamps);
     let mut row = div()
+        .w_full()
         .flex()
         .items_center()
         .gap(px(4.))
         .h(px(20.))
-        .overflow_hidden();
+        .overflow_hidden()
+        .when(enemy, |row| row.flex_row_reverse());
     if player.history_status == FetchCellStatus::Pending {
         row = row.child(shadcn::skeleton(("stamp", key), 72.0, 14.0, 4.0));
     } else {
-        for (index, stamp) in player.stamps.iter().take(2).enumerate() {
-            let _ = index;
+        for stamp in player.stamps.iter().take(layout.max_stamps) {
             row = row.child(shadcn::hanko_stamp(
                 stamp.kanji,
                 stamp.label.clone(),
@@ -1147,7 +1351,8 @@ fn stamp_row(player: &LiveParticipant, show_mastery: bool, key: usize) -> AnyEle
                 false,
             ));
         }
-        if show_mastery
+        if layout.show_mastery_chip
+            && shown_stamps < 2
             && player.stamps.iter().all(|stamp| stamp.kanji != "熟")
             && let Some(level) = player.mastery_level.filter(|level| *level >= 6)
         {
@@ -1155,6 +1360,26 @@ fn stamp_row(player: &LiveParticipant, show_mastery: bool, key: usize) -> AnyEle
         }
     }
     row.into_any_element()
+}
+
+fn history_unavailable(width: f32, tier: LiveLayoutTier) -> AnyElement {
+    let label = if tier == LiveLayoutTier::Compact {
+        "History unavailable"
+    } else {
+        "Match history unavailable"
+    };
+    div()
+        .w(px(width))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(px(11.5))
+        .text_color(theme::subtle_fg())
+        .child(t(label))
+        .into_any_element()
 }
 
 fn champ_stats(
@@ -1174,25 +1399,17 @@ fn champ_stats(
             ))
             .into_any_element();
     }
-    if player.history_status == FetchCellStatus::Unavailable {
-        return stat_col(
-            layout.champ_col,
-            "—",
-            "Match history unavailable",
-            theme::subtle_fg(),
-        );
-    }
-    let games = format!("{} games", player.champ_games);
-    let detail = if layout.compact_champ {
-        match player.champ_win_rate() {
-            Some(rate) => format!("{:.0}% · {:.1} KDA", rate * 100.0, player.kda()),
-            None => "—".into(),
-        }
+    let games = if layout.compact_champ {
+        format!("{}g", player.champ_games)
     } else {
-        match player.champ_win_rate() {
-            Some(rate) => format!("{:.0}% WR · {:.1} KDA", rate * 100.0, player.kda()),
-            None => "—".into(),
+        format!("{} games", player.champ_games)
+    };
+    let detail = match player.champ_win_rate() {
+        Some(rate) if layout.compact_champ => {
+            format!("{:.0}% · {:.1}", rate * 100.0, player.kda())
         }
+        Some(rate) => format!("{:.0}% WR · {:.1} KDA", rate * 100.0, player.kda()),
+        None => "—".into(),
     };
     let wr_color = player
         .champ_win_rate()
@@ -1223,7 +1440,37 @@ fn role_stats(
     } else {
         theme::secondary_fg()
     };
-    stat_col(layout.role_col, &readout.headline, &readout.detail, color)
+    let detail = if !layout.short_role {
+        readout.detail
+    } else if readout.off_role {
+        dominant_share(player)
+            .map(|(role, share)| format!("{:.0}% {}", share * 100.0, lane_label(role)))
+            .unwrap_or(readout.detail)
+    } else {
+        format!("{:.0}%", lane_share(player, lane) * 100.0)
+    };
+    stat_col(layout.role_col, &readout.headline, &detail, color)
+}
+
+fn dominant_share(player: &LiveParticipant) -> Option<(Role, f32)> {
+    let mut best_role = Role::None;
+    let mut best_share = -1.0f32;
+    for share in &player.role_shares {
+        if share.share > best_share {
+            best_share = share.share;
+            best_role = share.role;
+        }
+    }
+    (best_share >= 0.0).then_some((best_role, best_share))
+}
+
+fn lane_share(player: &LiveParticipant, lane: Role) -> f32 {
+    player
+        .role_shares
+        .iter()
+        .find(|share| share.role == lane)
+        .map(|share| share.share)
+        .unwrap_or(0.0)
 }
 
 fn form_stats(player: &LiveParticipant, layout: yumyum_core::LiveColumnLayout) -> AnyElement {
@@ -1420,6 +1667,7 @@ fn drawer(
     roster: &LiveRoster,
     row: &yumyum_core::LiveLaneRow,
     move_last10: bool,
+    view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let ally = roster.allies.get(row.ally_index);
@@ -1433,9 +1681,9 @@ fn drawer(
         .flex()
         .gap(px(8.))
         .overflow_hidden()
-        .child(drawer_side(ally, row.role, false, move_last10, cx))
+        .child(drawer_side(ally, row.role, false, move_last10, view, cx))
         .child(drawer_center(row))
-        .child(drawer_side(enemy, row.role, true, move_last10, cx))
+        .child(drawer_side(enemy, row.role, true, move_last10, view, cx))
         .into_any_element()
 }
 
@@ -1444,6 +1692,7 @@ fn drawer_side(
     lane: Role,
     enemy: bool,
     move_last10: bool,
+    view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
     let Some(player) = player else {
@@ -1468,11 +1717,21 @@ fn drawer_side(
         .map(|share| format!("{} {:.0}%", lane_label(share.role), share.share * 100.0))
         .collect::<Vec<_>>()
         .join("  ");
-    let spells = format!(
-        "{} · {}",
+    let art = champion_art(view, cx, player.champion_id, &player.champion_name);
+    let (spell_icons, keystone_icon) = {
+        let state = view.state.read(cx);
+        (
+            [
+                state.icons.path(&IconKey::Spell(player.spells[0])),
+                state.icons.path(&IconKey::Spell(player.spells[1])),
+            ],
+            state.icons.path(&IconKey::Rune(player.keystone_id)),
+        )
+    };
+    let spell_names = [
         crate::ui::names::summoner_spell_name(player.spells[0]),
-        crate::ui::names::summoner_spell_name(player.spells[1])
-    );
+        crate::ui::names::summoner_spell_name(player.spells[1]),
+    ];
     let keystone = crate::ui::names::rune_name(player.keystone_id);
     let form = format!(
         "avg {:.1} CS/m · {:.0}% KP",
@@ -1490,28 +1749,29 @@ fn drawer_side(
     if enemy {
         side = side.items_end();
     }
-    side.child(
-        div()
-            .text_size(px(12.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::foreground())
-            .truncate()
-            .child(t(format!(
-                "{} #{} · {} {}",
-                player.riot_id.game_name,
-                player.riot_id.tag_line,
-                player.champion_name,
-                lane_label(lane)
-            ))),
-    )
+    side.child(drawer_header(
+        art,
+        &format!(
+            "{} #{} · {} {}",
+            player.riot_id.game_name,
+            player.riot_id.tag_line,
+            player.champion_name,
+            lane_label(lane)
+        ),
+        lane,
+        enemy,
+        cx,
+    ))
     .child(drawer_line("Mastery", &mastery))
     .child(drawer_line(
         "Roles, last 20",
         if roles.is_empty() { "—" } else { &roles },
     ))
-    .child(drawer_line(
-        "Spells · keystone",
-        &format!("{spells} · {keystone}"),
+    .child(spell_keystone_row(
+        &spell_icons,
+        &spell_names,
+        keystone_icon,
+        &keystone,
     ))
     .child(drawer_line("Last 10, all roles", &form))
     .when(move_last10, |side| {
@@ -1520,7 +1780,15 @@ fn drawer_side(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(t("Last 10"))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(theme::subtle_fg())
+                        .child(t("Last 10")),
+                )
                 .child(shadcn::last_10_ticks(&player.last_10)),
         )
     })
@@ -1541,6 +1809,112 @@ fn drawer_side(
             .child(t("Open profile ›")),
     )
     .into_any_element()
+}
+
+fn drawer_header(
+    art: Option<PathBuf>,
+    title: &str,
+    lane: Role,
+    enemy: bool,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(square(art, 36.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::foreground())
+                .when(enemy, |title| title.text_right())
+                .child(t(title.to_string())),
+        )
+        .child(
+            div()
+                .id(("live-drawer-close", slot_key(lane, enemy)))
+                .flex_shrink_0()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.clear_live_drawer(cx));
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(glyph(Glyph::ChevronUp, 14.0, theme::subtle_fg())),
+        )
+        .into_any_element()
+}
+
+fn spell_keystone_row(
+    spell_icons: &[Option<PathBuf>; 2],
+    spell_names: &[&str; 2],
+    keystone_icon: Option<PathBuf>,
+    keystone: &str,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(
+            div()
+                .w(px(110.))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme::subtle_fg())
+                .child(t("Spells · keystone")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .overflow_hidden()
+                .child(mini_icon(spell_icons[0].clone(), 18.0))
+                .child(spell_name(spell_names[0]))
+                .child(mini_icon(spell_icons[1].clone(), 18.0))
+                .child(spell_name(spell_names[1]))
+                .child(mini_icon(keystone_icon, 18.0))
+                .child(spell_name(keystone)),
+        )
+        .into_any_element()
+}
+
+fn spell_name(name: &str) -> AnyElement {
+    div()
+        .whitespace_nowrap()
+        .text_size(px(12.))
+        .text_color(theme::secondary_fg())
+        .child(t(name.to_string()))
+        .into_any_element()
+}
+
+fn mini_icon(path: Option<PathBuf>, size: f32) -> AnyElement {
+    let tile = div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .rounded(px(3.))
+        .overflow_hidden()
+        .bg(theme::accent());
+    if let Some(path) = path {
+        tile.child(img(path).size_full().object_fit(ObjectFit::Cover))
+            .into_any_element()
+    } else {
+        tile.into_any_element()
+    }
 }
 
 fn drawer_line(label: &str, value: &str) -> AnyElement {
@@ -1585,6 +1959,9 @@ fn drawer_center(row: &yumyum_core::LiveLaneRow) -> AnyElement {
                 .text_color(theme::muted_fg())
                 .child(t(if row.fixed { "Fixed" } else { "推定" })),
         )
+        .when(!row.fixed, |col| {
+            col.child(confidence_dots(row.confidence.dots()))
+        })
         .child(
             div()
                 .text_size(px(11.))
@@ -1720,7 +2097,8 @@ fn menu_action(
     shadcn::button_sm_opts(id, label, None, ButtonVariant::Ghost, !enabled, on_click)
 }
 
-fn swap_chrome() -> AnyElement {
+fn swap_chrome(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
+    let caitlyn = champion_art(view, cx, 51, "Caitlyn");
     div()
         .mt(px(8.))
         .flex()
@@ -1738,6 +2116,7 @@ fn swap_chrome() -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .child(square(caitlyn, 32.0))
                 .child(
                     div()
                         .flex()
@@ -1815,6 +2194,22 @@ fn menu_line(label: &str, shortcut: &str) -> AnyElement {
                 .child(t(shortcut.to_string())),
         )
         .into_any_element()
+}
+
+fn rank_seal(path: Option<PathBuf>, size: f32) -> AnyElement {
+    let Some(path) = path else {
+        return div().into_any_element();
+    };
+    img(path)
+        .w(px(size))
+        .h(px(size))
+        .object_fit(ObjectFit::Contain)
+        .flex_shrink_0()
+        .into_any_element()
+}
+
+fn rank_path(view: &MainWindowView, cx: &Context<MainWindowView>, tier: &str) -> Option<PathBuf> {
+    view.state.read(cx).icons.path(&IconKey::rank(tier))
 }
 
 fn square(path: Option<PathBuf>, size: f32) -> AnyElement {

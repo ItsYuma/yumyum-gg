@@ -650,7 +650,14 @@ impl Render for MainWindowView {
                 loading: state.profile_loading,
                 update_ready: update::phase_update_ready(&state.update_phase),
                 in_champ_select: state.gameflow_phase == GameflowPhase::ChampSelect,
-                in_live_game: state.gameflow_phase.is_in_game(),
+                in_live_game: state.gameflow_phase.is_in_game()
+                    || (state.live.roster.is_some()
+                        && matches!(
+                            state.live.screen,
+                            yumyum_core::LiveScreen::Loading
+                                | yumyum_core::LiveScreen::Loaded
+                                | yumyum_core::LiveScreen::Partial
+                        )),
                 post_game_ready: state.post_game_unseen(),
                 recent: state.recent_searches.clone(),
             }

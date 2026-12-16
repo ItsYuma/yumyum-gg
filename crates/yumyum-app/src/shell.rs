@@ -616,15 +616,18 @@ fn rect_key(input: RectKeyInput) -> RectKey {
 }
 
 fn main_window_options(cx: &App) -> WindowOptions {
-    let (width, height) = crate::live_demo::live_demo()
-        .and_then(|launch| launch.window)
-        .unwrap_or((1360.0, 860.0));
-    WindowOptions {
-        window_bounds: Some(WindowBounds::centered(
-            None,
+    let explicit = crate::live_demo::live_demo().and_then(|launch| launch.window);
+    let (width, height) = explicit.unwrap_or((1360.0, 860.0));
+    let window_bounds = if explicit.is_some() {
+        WindowBounds::Windowed(Bounds::new(
+            gpui::point(px(0.), px(0.)),
             size(px(width), px(height)),
-            cx,
-        )),
+        ))
+    } else {
+        WindowBounds::centered(None, size(px(1360.), px(860.)), cx)
+    };
+    WindowOptions {
+        window_bounds: Some(window_bounds),
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("YumBao".into()),
             appears_transparent: true,

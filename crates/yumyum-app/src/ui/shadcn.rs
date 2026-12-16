@@ -1165,6 +1165,7 @@ pub fn hanko_stamp(
         .into_any_element()
 }
 
+#[allow(dead_code)]
 pub fn hanko_stamp_sm(kanji: &'static str, tone: TagTone) -> AnyElement {
     let (_, ink) = hanko_colors(tone);
     hanko_seal(kanji, ink, 17.0)
