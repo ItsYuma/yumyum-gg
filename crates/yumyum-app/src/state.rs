@@ -10,21 +10,22 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::runtime::Handle;
 use tokio::sync::{RwLock, mpsc, watch};
 use yumyum_core::{
-    AppConfig, AppHotkey, AppRuntimeEvent, BuildProgress, BuildProvider, ChampSelectState,
-    ChampionBuild, ChampionCatalog, ChampionMatchupIntel, ChampionPoolEntry, DataSourceMode,
-    DraftMatrixIndex, DraftMetaTable, DraftQuestion, EditableRunePage, GameId, GameflowPhase,
-    GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption, LaneGoldDiff,
-    LeagueWindowMode, LeagueWindowRect, LiveAbilityLevels, LiveBenchmark, LiveGameScouting,
-    LiveGameState, LiveItem, LiveObjectiveSummary, LivePlayer, LiveWinInput, LiveWinProbability,
-    LocalMasteryEntry, LpSnapshot, MatchDetail, MatchParticipant, MatchPlayerDetail, MatchSummary,
-    OverlayDisplayMode, PlayerProfile, PlayerTag, PostGameLpState, PostGameSummary,
-    ProfileLossColor, ProfileProvider, ProfileWinColor, QueueType, RankBucket, RankedEntry, Region,
-    RiotId, Role, RuneTreeCatalog, TagSentiment, TeamObjectives, TeamSide, ThemeId, TierGrade,
-    TierListFilter, TierListRegion, TierListSort, apply_sandbox_bench_swap, apply_sandbox_champion,
-    build_tier_list, compute_build_progress, compute_cs_per_min, compute_gold_diff,
-    compute_player_inventory_gold, default_draft_matrix_url, draft_stage, find_local_player,
-    fullscreen_hint, live_benchmark, live_win_input, live_win_probability, next_lane,
-    sample_draft_state, sample_post_game_summary, skill_and_trinket_advice, strip_riot_tag,
+    AppConfig, AppHotkey, AppRuntimeEvent, BuildProgress, BuildProvider, ChampSelectSeat,
+    ChampSelectState, ChampionBuild, ChampionCatalog, ChampionMatchupIntel, ChampionPoolEntry,
+    DataSourceMode, DraftMatrixIndex, DraftMetaTable, DraftQuestion, EditableRunePage, GameId,
+    GameflowPhase, GoldDiffPoint, GoldDiffSnapshot, ItemCatalog, ItemEntry, ItemOption,
+    LaneGoldDiff, LeagueWindowMode, LeagueWindowRect, LiveAbilityLevels, LiveBenchmark,
+    LiveGameScouting, LiveGameState, LiveItem, LiveObjectiveSummary, LivePlayer, LiveWinInput,
+    LiveWinProbability, LocalMasteryEntry, LpSnapshot, MatchDetail, MatchParticipant,
+    MatchPlayerDetail, MatchSummary, OverlayDisplayMode, PlayerProfile, PlayerTag, PostGameLpState,
+    PostGameSummary, ProfileLossColor, ProfileProvider, ProfileWinColor, QueueType, RankBucket,
+    RankedEntry, Region, RiotId, Role, RuneTreeCatalog, TagSentiment, TeamObjectives, TeamSide,
+    ThemeId, TierGrade, TierListFilter, TierListRegion, TierListSort, apply_sandbox_bench_swap,
+    apply_sandbox_champion, build_tier_list, compute_build_progress, compute_cs_per_min,
+    compute_gold_diff, compute_player_inventory_gold, default_draft_matrix_url, draft_stage,
+    find_local_player, fullscreen_hint, live_benchmark, live_win_input, live_win_probability,
+    next_lane, sample_draft_state, sample_post_game_summary, skill_and_trinket_advice,
+    strip_riot_tag,
 };
 use yumyum_providers::{HybridProvider, LiveFetchPlan, LiveFetchUpdate};
 use yumyum_riot::LcuClient;
@@ -2302,6 +2303,7 @@ impl AppState {
         self.config.draft_show_hover_picks = enabled;
         let saved = self.persist_config();
         self.note_settings(saved);
+        self.queue_relevant_matchups();
         self.prefetch_draft_icons();
         self.finish(Change::Desktop, cx);
     }
@@ -3812,17 +3814,13 @@ impl AppState {
         let Some(board) = self.draft_board().cloned() else {
             return;
         };
-        let role = self
-            .draft_role_override
-            .filter(|role| is_draft_lane(*role))
-            .unwrap_or(lane_or(board.local_role, Role::Mid));
-        let mut targets = Vec::new();
-        if let Some(id) = board.local_champion_id.filter(|id| *id != 0) {
-            targets.push((id, role));
-        }
-        if let Some(id) = board.opponent_champion_id.filter(|id| *id != 0) {
-            targets.push((id, role));
-        }
+        let targets = draft_matchup_targets(
+            &board,
+            self.draft_role_override,
+            &self.ally_lane_overrides,
+            &self.enemy_lane_overrides,
+            self.config.draft_show_hover_picks,
+        );
         for (champion_id, role) in targets {
             self.queue_matchup(champion_id, role);
         }
@@ -5739,6 +5737,96 @@ pub(crate) fn overlay_should_show(
     }
 }
 
+/// Locked and hovered champions to fetch, one row per champion and role.
+///
+/// Summoner's Rift uses the seat lane. The local role override replaces that
+/// seat's lane, then an ally or enemy lane override. ARAM queues every shown
+/// champion as [`Role::All`]. A locked champion wins over a hover.
+pub(crate) fn draft_matchup_targets(
+    board: &ChampSelectState,
+    role_override: Option<Role>,
+    ally_lane_overrides: &FxHashMap<u32, Role>,
+    enemy_lane_overrides: &FxHashMap<u32, Role>,
+    show_hover_picks: bool,
+) -> Vec<(u32, Role)> {
+    let aram = board.queue.is_aram();
+    let mut targets = Vec::new();
+    push_matchup_side(
+        &mut targets,
+        &board.allies,
+        aram,
+        role_override,
+        ally_lane_overrides,
+        show_hover_picks,
+    );
+    push_matchup_side(
+        &mut targets,
+        &board.enemies,
+        aram,
+        None,
+        enemy_lane_overrides,
+        show_hover_picks,
+    );
+    let mut seen = FxHashSet::default();
+    targets.retain(|target| seen.insert(*target));
+    targets
+}
+
+fn push_matchup_side(
+    targets: &mut Vec<(u32, Role)>,
+    seats: &[ChampSelectSeat],
+    aram: bool,
+    role_override: Option<Role>,
+    overrides: &FxHashMap<u32, Role>,
+    show_hover_picks: bool,
+) {
+    for seat in seats {
+        let champion_id = shown_draft_champion(seat, show_hover_picks);
+        if champion_id == 0 {
+            continue;
+        }
+        targets.push((
+            champion_id,
+            matchup_role(seat, champion_id, aram, role_override, overrides),
+        ));
+    }
+}
+
+fn shown_draft_champion(seat: &ChampSelectSeat, show_hover_picks: bool) -> u32 {
+    if seat.champion_id != 0 {
+        seat.champion_id
+    } else if show_hover_picks && seat.pick_intent != 0 {
+        seat.pick_intent
+    } else {
+        0
+    }
+}
+
+fn matchup_role(
+    seat: &ChampSelectSeat,
+    champion_id: u32,
+    aram: bool,
+    role_override: Option<Role>,
+    overrides: &FxHashMap<u32, Role>,
+) -> Role {
+    if aram {
+        return Role::All;
+    }
+    if seat.is_local
+        && let Some(role) = role_override.filter(|role| is_draft_lane(*role))
+    {
+        return role;
+    }
+    if let Some(role) = overrides
+        .get(&champion_id)
+        .copied()
+        .filter(|role| is_draft_lane(*role))
+    {
+        return role;
+    }
+    lane_or(seat.role, Role::Mid)
+}
+
 fn is_draft_lane(role: Role) -> bool {
     matches!(
         role,
@@ -6723,6 +6811,224 @@ mod tests {
                 .map(BuildsMatchupSort::label)
                 .collect::<Vec<_>>(),
             ["Win rate", "Games"]
+        );
+    }
+
+    fn draft_seat(
+        cell_id: i64,
+        champion_id: u32,
+        pick_intent: u32,
+        role: Role,
+        is_local: bool,
+    ) -> ChampSelectSeat {
+        ChampSelectSeat {
+            cell_id,
+            champion_id,
+            pick_intent,
+            locked: champion_id != 0,
+            is_local,
+            role,
+        }
+    }
+
+    fn ranked_board(
+        allies: Vec<ChampSelectSeat>,
+        enemies: Vec<ChampSelectSeat>,
+    ) -> ChampSelectState {
+        ChampSelectState {
+            queue: QueueType::RankedSolo,
+            allies,
+            enemies,
+            ..ChampSelectState::default()
+        }
+    }
+
+    #[test]
+    fn matchup_targets_queue_every_draft_champion_on_its_lane() {
+        let lanes = [Role::Top, Role::Jungle, Role::Mid, Role::Adc, Role::Support];
+        let allies: Vec<_> = lanes
+            .iter()
+            .enumerate()
+            .map(|(index, role)| {
+                draft_seat(
+                    index as i64,
+                    10 + index as u32,
+                    0,
+                    *role,
+                    *role == Role::Mid,
+                )
+            })
+            .collect();
+        let enemies: Vec<_> = lanes
+            .iter()
+            .enumerate()
+            .map(|(index, role)| draft_seat(10 + index as i64, 20 + index as u32, 0, *role, false))
+            .collect();
+        let targets = draft_matchup_targets(
+            &ranked_board(allies, enemies),
+            None,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            false,
+        );
+        let mut expected = Vec::new();
+        for (index, role) in lanes.into_iter().enumerate() {
+            expected.push((10 + index as u32, role));
+        }
+        for (index, role) in lanes.into_iter().enumerate() {
+            expected.push((20 + index as u32, role));
+        }
+        assert_eq!(targets, expected);
+        assert_eq!(targets.len(), 10);
+    }
+
+    #[test]
+    fn matchup_targets_include_hovers_only_when_enabled() {
+        let board = ranked_board(
+            vec![
+                draft_seat(0, 1, 99, Role::Top, false),
+                draft_seat(1, 0, 2, Role::Jungle, false),
+                draft_seat(2, 0, 0, Role::Mid, true),
+            ],
+            vec![draft_seat(5, 3, 4, Role::Mid, false)],
+        );
+        assert_eq!(
+            draft_matchup_targets(
+                &board,
+                None,
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                true,
+            ),
+            vec![(1, Role::Top), (2, Role::Jungle), (3, Role::Mid)]
+        );
+        assert_eq!(
+            draft_matchup_targets(
+                &board,
+                None,
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                false,
+            ),
+            vec![(1, Role::Top), (3, Role::Mid)]
+        );
+
+        let mut ally_overrides = FxHashMap::default();
+        ally_overrides.insert(42, Role::Adc);
+        let hover = ranked_board(vec![draft_seat(0, 0, 42, Role::Mid, false)], vec![]);
+        assert_eq!(
+            draft_matchup_targets(&hover, None, &ally_overrides, &FxHashMap::default(), true),
+            vec![(42, Role::Adc)]
+        );
+        assert!(
+            draft_matchup_targets(&hover, None, &ally_overrides, &FxHashMap::default(), false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn matchup_targets_apply_local_and_lane_overrides() {
+        let allies = vec![
+            draft_seat(0, 1, 0, Role::Top, false),
+            draft_seat(1, 2, 0, Role::Jungle, false),
+            draft_seat(2, 103, 0, Role::Mid, true),
+            draft_seat(3, 4, 0, Role::Adc, false),
+            draft_seat(4, 5, 0, Role::Support, false),
+        ];
+        let enemies = vec![
+            draft_seat(5, 10, 0, Role::Top, false),
+            draft_seat(6, 8, 0, Role::Jungle, false),
+            draft_seat(7, 11, 0, Role::Mid, false),
+            draft_seat(8, 9, 0, Role::Adc, false),
+            draft_seat(9, 12, 0, Role::Support, false),
+        ];
+        let mut ally_overrides = FxHashMap::default();
+        ally_overrides.insert(1, Role::Adc);
+        let mut enemy_overrides = FxHashMap::default();
+        enemy_overrides.insert(8, Role::Support);
+        assert_eq!(
+            draft_matchup_targets(
+                &ranked_board(allies, enemies),
+                Some(Role::Top),
+                &ally_overrides,
+                &enemy_overrides,
+                false,
+            ),
+            vec![
+                (1, Role::Adc),
+                (2, Role::Jungle),
+                (103, Role::Top),
+                (4, Role::Adc),
+                (5, Role::Support),
+                (10, Role::Top),
+                (8, Role::Support),
+                (11, Role::Mid),
+                (9, Role::Adc),
+                (12, Role::Support),
+            ]
+        );
+    }
+
+    #[test]
+    fn matchup_targets_queue_aram_champions_as_all() {
+        let allies = vec![
+            draft_seat(0, 1, 0, Role::Top, true),
+            draft_seat(1, 2, 0, Role::Jungle, false),
+            draft_seat(2, 3, 0, Role::Mid, false),
+            draft_seat(3, 4, 0, Role::Adc, false),
+            draft_seat(4, 0, 11, Role::Support, false),
+        ];
+        let enemies = vec![
+            draft_seat(5, 1, 0, Role::Top, false),
+            draft_seat(6, 6, 0, Role::Jungle, false),
+            draft_seat(7, 7, 0, Role::Mid, false),
+            draft_seat(8, 8, 0, Role::Adc, false),
+            draft_seat(9, 9, 0, Role::Support, false),
+        ];
+        let board = ChampSelectState {
+            queue: QueueType::Aram,
+            allies,
+            enemies,
+            ..ChampSelectState::default()
+        };
+        assert_eq!(
+            draft_matchup_targets(
+                &board,
+                Some(Role::Mid),
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                true,
+            ),
+            vec![
+                (1, Role::All),
+                (2, Role::All),
+                (3, Role::All),
+                (4, Role::All),
+                (11, Role::All),
+                (6, Role::All),
+                (7, Role::All),
+                (8, Role::All),
+                (9, Role::All),
+            ]
+        );
+        assert_eq!(
+            draft_matchup_targets(
+                &board,
+                Some(Role::Mid),
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                false,
+            ),
+            vec![
+                (1, Role::All),
+                (2, Role::All),
+                (3, Role::All),
+                (4, Role::All),
+                (6, Role::All),
+                (7, Role::All),
+                (8, Role::All),
+                (9, Role::All),
+            ]
         );
     }
 }

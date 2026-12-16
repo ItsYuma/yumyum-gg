@@ -43,6 +43,8 @@ pub const LIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const DRAFT_META_RAM_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// SQLite keeps the lane table for a day and still serves it when OP.GG is down.
 pub const DRAFT_META_DISK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Per-patch SQLite lifetime for champion counters and synergies.
+pub const MATCHUP_DISK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Hard cap for champion counter and synergy payloads.
 pub const MAX_CACHED_MATCHUPS: usize = 64;
 
@@ -384,6 +386,7 @@ pub struct HybridProvider {
     matchup_flights: Arc<FlightMap<ChampionMatchupIntel>>,
     match_detail_cache: Mutex<BoundedTtlCache<MatchDetail>>,
     draft_disk_ttl: i64,
+    matchup_disk_ttl: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +435,16 @@ struct BuildLoad<'a> {
     rank_bucket: u8,
     disk_key: &'a str,
     memory_key: &'a str,
+    patch: &'a str,
+}
+
+struct MatchupRequest<'a> {
+    champion_id: u32,
+    role: Role,
+    queue: QueueType,
+    rank_bucket: u8,
+    memory_key: &'a str,
+    disk_key: &'a str,
     patch: &'a str,
 }
 
@@ -495,6 +508,7 @@ impl HybridProvider {
                 PROFILE_RAM_CACHE_TTL.as_millis() as u64,
             )),
             draft_disk_ttl: DRAFT_META_DISK_TTL.as_secs() as i64,
+            matchup_disk_ttl: MATCHUP_DISK_TTL.as_secs() as i64,
         }
     }
 
@@ -620,7 +634,10 @@ impl HybridProvider {
         }
     }
 
-    /// Counters and synergies for one champion. Cached for 6 hours and single-flighted.
+    /// Counters and synergies for one champion.
+    ///
+    /// RAM and per-patch SQLite both keep a hit for six hours. A patch change
+    /// refetches. A network error serves that patch's expired row when one exists.
     pub async fn fetch_draft_matchup_intel(
         &self,
         champion_id: u32,
@@ -632,24 +649,32 @@ impl HybridProvider {
         if route == BuildRoute::MissingYumyum {
             anyhow::bail!(MISSING_YUMYUM_BUILDS);
         }
-        let key = format!(
-            "{route:?}|matchup|{champion_id}|{}|{}|{rank_bucket}|{}",
-            role.as_ugg_str(),
-            queue.queue_id(),
-            self.current_patch()
-        );
-        if let Some(hit) = cache_lock(&self.matchup_cache).get(&key, now_ms()) {
+        let patch = self.current_patch();
+        let disk_key = matchup_disk_key(route, champion_id, role, queue, rank_bucket);
+        let memory_key = format!("{disk_key}|{patch}");
+        if let Some(hit) = cache_lock(&self.matchup_cache).get(&memory_key, now_ms()) {
             return Ok(hit);
         }
-        match join_flight(self.matchup_flights.as_ref(), &key) {
+        if let Some(hit) = self.fresh_matchup(&disk_key, &memory_key, &patch) {
+            return Ok(hit);
+        }
+        match join_flight(self.matchup_flights.as_ref(), &memory_key) {
             FlightRole::Follower(rx) => wait_flight(rx).await,
             FlightRole::Leader(tx) => {
                 let guard = FlightGuard {
                     flights: Arc::clone(&self.matchup_flights),
-                    key: key.clone(),
+                    key: memory_key.clone(),
                 };
                 let result = self
-                    .load_matchup(champion_id, role, queue, rank_bucket, &key)
+                    .load_matchup(MatchupRequest {
+                        champion_id,
+                        role,
+                        queue,
+                        rank_bucket,
+                        memory_key: &memory_key,
+                        disk_key: &disk_key,
+                        patch: &patch,
+                    })
                     .await;
                 let _ = tx.send(FlightState::Finished(share_result(&result)));
                 drop(guard);
@@ -700,29 +725,40 @@ impl HybridProvider {
             .or_else(|| storage.get_latest_draft_meta().ok().flatten())
     }
 
-    async fn load_matchup(
+    async fn load_matchup(&self, request: MatchupRequest<'_>) -> Result<ChampionMatchupIntel> {
+        match self.fetch_matchup_upstream(&request).await {
+            Ok(intel) => {
+                self.store_matchup(request.memory_key, request.disk_key, request.patch, &intel);
+                Ok(intel)
+            }
+            Err(err) => {
+                if let Some(stale) = self.stale_matchup(request.disk_key, request.patch) {
+                    tracing::warn!(error = %err, "matchup upstream failed; serving stale cache");
+                    Ok(stale)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn fetch_matchup_upstream(
         &self,
-        champion_id: u32,
-        role: Role,
-        queue: QueueType,
-        rank_bucket: u8,
-        key: &str,
+        request: &MatchupRequest<'_>,
     ) -> Result<ChampionMatchupIntel> {
         let route = route_builds(self.data_source_mode(), self.yumyum_builds_ready());
         if route != BuildRoute::Opgg {
             let yumyum = self.yumyum().context(MISSING_YUMYUM_BUILDS)?;
             match yumyum
-                .fetch_draft_matchup_intel(champion_id, role, queue, rank_bucket)
+                .fetch_draft_matchup_intel(
+                    request.champion_id,
+                    request.role,
+                    request.queue,
+                    request.rank_bucket,
+                )
                 .await
             {
-                Ok(intel) => {
-                    cache_lock(&self.matchup_cache).insert(
-                        key.to_string(),
-                        intel.clone(),
-                        now_ms(),
-                    );
-                    return Ok(intel);
-                }
+                Ok(intel) => return Ok(intel),
                 Err(err) if route == BuildRoute::YumyumThenOpgg => {
                     tracing::warn!(error = %err, "yumyum matchup failed; falling back to OP.GG");
                 }
@@ -731,19 +767,78 @@ impl HybridProvider {
         }
         let bundle = self
             .opgg
-            .fetch_champion_matchup_intel(champion_id, role, queue, rank_bucket)
+            .fetch_champion_matchup_intel(
+                request.champion_id,
+                request.role,
+                request.queue,
+                request.rank_bucket,
+            )
             .await?;
         if !bundle.builds.is_empty() {
-            let patch = self.current_patch();
-            let disk_key = build_disk_key(champion_id, role, queue, rank_bucket, None);
-            let memory_key = build_memory_key(&disk_key, &patch);
+            let disk_key = build_disk_key(
+                request.champion_id,
+                request.role,
+                request.queue,
+                request.rank_bucket,
+                None,
+            );
+            let memory_key = build_memory_key(&disk_key, request.patch);
             cache_lock(&self.build_cache).insert(memory_key, bundle.builds.clone(), now_ms());
             if let Some(storage) = &self.storage {
-                let _ = storage.upsert_builds(&disk_key, &patch, &bundle.builds);
+                let _ = storage.upsert_builds(&disk_key, request.patch, &bundle.builds);
             }
         }
-        cache_lock(&self.matchup_cache).insert(key.to_string(), bundle.intel.clone(), now_ms());
         Ok(bundle.intel)
+    }
+
+    fn fresh_matchup(
+        &self,
+        disk_key: &str,
+        memory_key: &str,
+        patch: &str,
+    ) -> Option<ChampionMatchupIntel> {
+        let storage = self.storage.as_ref()?;
+        match storage.get_draft_matchup(disk_key, patch, self.matchup_disk_ttl) {
+            Ok(Some(intel)) => {
+                cache_lock(&self.matchup_cache).insert(
+                    memory_key.to_string(),
+                    intel.clone(),
+                    now_ms(),
+                );
+                Some(intel)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "matchup disk cache read failed");
+                None
+            }
+        }
+    }
+
+    fn stale_matchup(&self, disk_key: &str, patch: &str) -> Option<ChampionMatchupIntel> {
+        let storage = self.storage.as_ref()?;
+        match storage.get_draft_matchup_stale(disk_key, patch) {
+            Ok(intel) => intel,
+            Err(err) => {
+                tracing::warn!(error = %err, "stale matchup cache read failed");
+                None
+            }
+        }
+    }
+
+    fn store_matchup(
+        &self,
+        memory_key: &str,
+        disk_key: &str,
+        patch: &str,
+        intel: &ChampionMatchupIntel,
+    ) {
+        cache_lock(&self.matchup_cache).insert(memory_key.to_string(), intel.clone(), now_ms());
+        if let Some(storage) = &self.storage
+            && let Err(err) = storage.upsert_draft_matchup(disk_key, patch, intel)
+        {
+            tracing::warn!(error = %err, "matchup disk cache write failed");
+        }
     }
 
     #[cfg(test)]
@@ -1369,6 +1464,20 @@ fn build_disk_key(
 
 fn build_memory_key(disk_key: &str, patch: &str) -> String {
     format!("{disk_key}|{patch}")
+}
+
+fn matchup_disk_key(
+    route: BuildRoute,
+    champion_id: u32,
+    role: Role,
+    queue: QueueType,
+    rank_bucket: u8,
+) -> String {
+    format!(
+        "{route:?}|matchup|{champion_id}|{}|{}|{rank_bucket}",
+        role.as_ugg_str(),
+        queue.queue_id()
+    )
 }
 
 fn live_cache_key(route: LiveRoute, riot_id: &RiotId) -> String {
@@ -2097,6 +2206,111 @@ class Counter: champion_id,champion_name,counter_win_rate,my_win_rate,play,win,w
 class Synergies: adc,jungle,mid,support
 class Synergy: champion_id,champion_name,play,position,score,score_rank,synergy_champion_id,synergy_champion_name,synergy_position,win,win_rate
 LolGetChampionAnalysis("AHRI","MID",Data("AP",[Counter(64,"Lee Sin",0.56,0.44,800,448,0.56)],[],Synergies([],[Synergy(103,"Ahri",400,"MID",10,1,4,"Twisted Fate","MID",220,0.55)],[],[])))"#
+    }
+
+    fn seeded_matchup(counter_id: u32) -> ChampionMatchupIntel {
+        ChampionMatchupIntel {
+            champion_id: 103,
+            role: Role::Mid,
+            damage_type: yumyum_core::DamageType::Ap,
+            weak_counters: vec![yumyum_core::DraftCounterEntry {
+                champion_id: counter_id,
+                champion_name: format!("Counter {counter_id}"),
+                my_win_rate: 0.44,
+                counter_win_rate: 0.56,
+                play: 800,
+            }],
+            strong_counters: Vec::new(),
+            synergies: Vec::new(),
+        }
+    }
+
+    fn ahri_mid_disk_key() -> String {
+        matchup_disk_key(BuildRoute::Opgg, 103, Role::Mid, QueueType::RankedSolo, 8)
+    }
+
+    #[tokio::test]
+    async fn matchup_sqlite_hit_skips_the_network_until_the_patch_changes() {
+        let storage = Storage::open_in_memory().unwrap();
+        let disk_key = ahri_mid_disk_key();
+        storage
+            .upsert_draft_matchup(&disk_key, "15.24.1", &seeded_matchup(999))
+            .unwrap();
+        let mcp = spawn_test_mcp(|_: String| async {
+            TestReply::json(mcp_result_json(matchup_sample()))
+        })
+        .await;
+        let provider = HybridProvider::for_tests(
+            draft_catalog(),
+            Some(storage.clone()),
+            mcp.url.clone(),
+            86_400,
+            900,
+        );
+        let cached = provider
+            .fetch_draft_matchup_intel(103, Role::Mid, QueueType::RankedSolo, 8)
+            .await
+            .unwrap();
+        assert_eq!(cached.weak_counters[0].champion_id, 999);
+        assert_eq!(mcp.hits.load(Ordering::SeqCst), 0);
+
+        provider.set_ddragon_patch("16.1.1".into());
+        let fetched = provider
+            .fetch_draft_matchup_intel(103, Role::Mid, QueueType::RankedSolo, 8)
+            .await
+            .unwrap();
+        assert_eq!(fetched.weak_counters[0].champion_id, 64);
+        assert_eq!(mcp.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            storage
+                .get_draft_matchup(&disk_key, "16.1.1", 86_400)
+                .unwrap()
+                .unwrap()
+                .weak_counters[0]
+                .champion_id,
+            64
+        );
+        assert_eq!(
+            storage
+                .get_draft_matchup(&disk_key, "15.24.1", 86_400)
+                .unwrap()
+                .unwrap()
+                .weak_counters[0]
+                .champion_id,
+            999
+        );
+
+        let again =
+            HybridProvider::for_tests(draft_catalog(), Some(storage), mcp.url.clone(), 86_400, 900);
+        again.set_ddragon_patch("16.1.1".into());
+        let from_disk = again
+            .fetch_draft_matchup_intel(103, Role::Mid, QueueType::RankedSolo, 8)
+            .await
+            .unwrap();
+        assert_eq!(from_disk.weak_counters[0].champion_id, 64);
+        assert_eq!(mcp.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn matchup_network_failure_serves_the_stale_same_patch_row() {
+        let storage = Storage::open_in_memory().unwrap();
+        let disk_key = ahri_mid_disk_key();
+        storage
+            .upsert_draft_matchup(&disk_key, "15.23.1", &seeded_matchup(111))
+            .unwrap();
+        storage
+            .upsert_draft_matchup(&disk_key, "15.24.1", &seeded_matchup(999))
+            .unwrap();
+        let mcp = spawn_test_mcp(|_: String| async { TestReply::status(503, Vec::new()) }).await;
+        let mut provider =
+            HybridProvider::for_tests(draft_catalog(), Some(storage), mcp.url, 86_400, 900);
+        provider.matchup_disk_ttl = -1;
+        let fallback = provider
+            .fetch_draft_matchup_intel(103, Role::Mid, QueueType::RankedSolo, 8)
+            .await
+            .unwrap();
+        assert_eq!(fallback.weak_counters[0].champion_id, 999);
+        assert_eq!(mcp.hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use yumyum_core::{
-    AppConfig, ChampionBuild, DraftMetaTable, GameId, LpSnapshot, PlayerProfile, Region, RiotId,
-    compute_lp_delta,
+    AppConfig, ChampionBuild, ChampionMatchupIntel, DraftMetaTable, GameId, LpSnapshot,
+    PlayerProfile, Region, RiotId, compute_lp_delta,
 };
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const MAX_CACHED_MATCHES: i64 = 2_500;
 const MAX_RECENT_SEARCHES_PER_GAME: i64 = 8;
 
@@ -321,6 +321,79 @@ impl Storage {
             params![table.patch, json, updated_at],
         )
         .context("upsert draft meta")?;
+        Ok(())
+    }
+
+    /// Fresh counter and synergy intel for one champion, younger than `max_age_secs`.
+    ///
+    /// The row is keyed by `(cache_key, patch)`. A different patch is a miss so a
+    /// new Data Dragon patch refetches instead of reusing the previous table.
+    pub fn get_draft_matchup(
+        &self,
+        cache_key: &str,
+        patch: &str,
+        max_age_secs: i64,
+    ) -> Result<Option<ChampionMatchupIntel>> {
+        let Some((json, updated_at)) = self.read_draft_matchup_row(cache_key, patch)? else {
+            return Ok(None);
+        };
+        if cache_is_stale(updated_at, unix_secs(), max_age_secs) {
+            return Ok(None);
+        }
+        decode_draft_matchup(&json).map(Some)
+    }
+
+    /// Last stored matchup intel for this key and patch, including expired rows.
+    pub fn get_draft_matchup_stale(
+        &self,
+        cache_key: &str,
+        patch: &str,
+    ) -> Result<Option<ChampionMatchupIntel>> {
+        let Some((json, _)) = self.read_draft_matchup_row(cache_key, patch)? else {
+            return Ok(None);
+        };
+        decode_draft_matchup(&json).map(Some)
+    }
+
+    fn read_draft_matchup_row(
+        &self,
+        cache_key: &str,
+        patch: &str,
+    ) -> Result<Option<(String, i64)>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT json, updated_at
+             FROM draft_matchup_cache
+             WHERE cache_key = ?1 AND patch = ?2",
+            params![cache_key, patch],
+            |row| {
+                let json: String = row.get(0)?;
+                let updated_at: i64 = row.get(1)?;
+                Ok((json, updated_at))
+            },
+        )
+        .optional()
+        .context("read cached draft matchup")
+    }
+
+    /// Inserts or replaces matchup intel for one cache key and patch.
+    pub fn upsert_draft_matchup(
+        &self,
+        cache_key: &str,
+        patch: &str,
+        intel: &ChampionMatchupIntel,
+    ) -> Result<()> {
+        let json = serde_json::to_string(intel).context("encode draft matchup")?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO draft_matchup_cache (cache_key, patch, json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key, patch) DO UPDATE SET
+                json = excluded.json,
+                updated_at = excluded.updated_at",
+            params![cache_key, patch, json, unix_secs()],
+        )
+        .context("upsert draft matchup")?;
         Ok(())
     }
 
@@ -846,6 +919,9 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
     if version < 5 {
         tx.execute_batch(SCHEMA_V5).context("apply schema v5")?;
     }
+    if version < 6 {
+        tx.execute_batch(SCHEMA_V6).context("apply schema v6")?;
+    }
     tx.execute(
         "INSERT INTO schema_meta (id, version) VALUES (1, ?1)
          ON CONFLICT(id) DO UPDATE SET version = excluded.version",
@@ -871,6 +947,10 @@ fn decode_builds(json: &str) -> Result<Vec<ChampionBuild>> {
 
 fn decode_draft_meta(json: &str) -> Result<DraftMetaTable> {
     serde_json::from_str(json).context("decode cached draft meta")
+}
+
+fn decode_draft_matchup(json: &str) -> Result<ChampionMatchupIntel> {
+    serde_json::from_str(json).context("decode cached draft matchup")
 }
 
 const SCHEMA_V1: &str = "
@@ -967,6 +1047,16 @@ CREATE TABLE IF NOT EXISTS cached_matches (
 CREATE INDEX IF NOT EXISTS idx_cached_matches_fetched_at ON cached_matches (fetched_at ASC);
 ";
 
+const SCHEMA_V6: &str = "
+CREATE TABLE IF NOT EXISTS draft_matchup_cache (
+    cache_key TEXT NOT NULL,
+    patch TEXT NOT NULL,
+    json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (cache_key, patch)
+);
+";
+
 /// One cached pairwise draft matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDraftMatrix {
@@ -983,12 +1073,12 @@ mod tests {
 
     use rusqlite::params;
     use yumyum_core::{
-        AppConfig, BuildDamageStyle, ChampionBuild, DataSourceMode, GameId, ItemOption, LpSnapshot,
-        OverlayDisplayMode, PlayerProfile, PlayerTag, QueueType, RankedEntry, Region, RiotId, Role,
-        TagSentiment,
+        AppConfig, BuildDamageStyle, ChampionBuild, ChampionMatchupIntel, DamageType,
+        DataSourceMode, GameId, ItemOption, LpSnapshot, OverlayDisplayMode, PlayerProfile,
+        PlayerTag, QueueType, RankedEntry, Region, RiotId, Role, TagSentiment,
     };
 
-    use super::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, Storage, cache_is_stale};
+    use super::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, Storage, cache_is_stale};
 
     struct TestDir(PathBuf);
 
@@ -1512,7 +1602,7 @@ mod tests {
     #[test]
     fn schema_is_versioned_and_file_pragmas_survive_reopen() {
         let storage = memory();
-        assert_eq!(schema_version(&storage), 5);
+        assert_eq!(schema_version(&storage), 6);
         for table in [
             "schema_meta",
             "app_config",
@@ -1524,6 +1614,7 @@ mod tests {
             "tft_comps_cache",
             "draft_meta_cache",
             "draft_matrix_cache",
+            "draft_matchup_cache",
         ] {
             assert!(table_exists(&storage, table), "missing table {table}");
         }
@@ -1566,12 +1657,12 @@ mod tests {
             assert_eq!(pragma_string(&file_db, "journal_mode"), "wal");
             assert_low_ram_pragmas(&file_db);
             assert_eq!(mmap_size(&file_db), Some(0));
-            assert_eq!(schema_version(&file_db), 5);
+            assert_eq!(schema_version(&file_db), 6);
             file_db.save_config(&cfg).unwrap();
         }
         let reopened = Storage::open_path(&path).unwrap();
         assert_eq!(reopened.load_config().unwrap(), cfg);
-        assert_eq!(schema_version(&reopened), 5);
+        assert_eq!(schema_version(&reopened), 6);
         assert_eq!(pragma_string(&reopened, "journal_mode"), "wal");
     }
 
@@ -1605,10 +1696,11 @@ mod tests {
         }
 
         let storage = Storage::open_path(&path).unwrap();
-        assert_eq!(schema_version(&storage), 5);
+        assert_eq!(schema_version(&storage), 6);
         assert!(table_exists(&storage, "cached_builds"));
         assert!(table_exists(&storage, "draft_meta_cache"));
         assert!(table_exists(&storage, "draft_matrix_cache"));
+        assert!(table_exists(&storage, "draft_matchup_cache"));
         assert_eq!(storage.load_config().unwrap(), AppConfig::default());
         let (patch, json) = storage
             .get_ddragon_cache("items", Some("14.1.1"))
@@ -1618,11 +1710,12 @@ mod tests {
         assert_eq!(json, "{}");
 
         let again = Storage::open_path(&path).unwrap();
-        assert_eq!(schema_version(&again), 5);
+        assert_eq!(schema_version(&again), 6);
         assert!(table_exists(&again, "cached_matches"));
         assert!(table_exists(&again, "cached_builds"));
         assert!(table_exists(&again, "draft_meta_cache"));
         assert!(table_exists(&again, "draft_matrix_cache"));
+        assert!(table_exists(&again, "draft_matchup_cache"));
     }
 
     #[test]
@@ -1970,9 +2063,10 @@ mod tests {
             .unwrap();
         }
         let storage = Storage::open_path(&path).unwrap();
-        assert_eq!(schema_version(&storage), 5);
+        assert_eq!(schema_version(&storage), 6);
         assert!(table_exists(&storage, "cached_matches"));
         assert!(table_exists(&storage, "draft_matrix_cache"));
+        assert!(table_exists(&storage, "draft_matchup_cache"));
         assert_eq!(storage.load_config().unwrap(), AppConfig::default());
         storage
             .upsert_cached_match("KR_1", Region::Kr, "{\"migrated\":true}")
@@ -1980,6 +2074,183 @@ mod tests {
         assert_eq!(
             storage.get_cached_match("KR_1").unwrap().as_deref(),
             Some("{\"migrated\":true}")
+        );
+    }
+
+    fn sample_matchup(champion_id: u32, role: Role) -> ChampionMatchupIntel {
+        ChampionMatchupIntel {
+            champion_id,
+            role,
+            damage_type: DamageType::Ap,
+            weak_counters: Vec::new(),
+            strong_counters: Vec::new(),
+            synergies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn draft_matchup_cache_round_trips_per_patch_and_serves_stale_rows() {
+        let storage = memory();
+        let ahri = sample_matchup(103, Role::Mid);
+        let syndra = sample_matchup(134, Role::Mid);
+        assert!(
+            storage
+                .get_draft_matchup("opgg|ahri-mid", "15.24.1", 86_400)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_draft_matchup_stale("opgg|ahri-mid", "15.24.1")
+                .unwrap()
+                .is_none()
+        );
+
+        storage
+            .upsert_draft_matchup("opgg|ahri-mid", "15.24.1", &ahri)
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_draft_matchup("opgg|ahri-mid", "15.24.1", 86_400)
+                .unwrap()
+                .unwrap(),
+            ahri
+        );
+        assert!(
+            storage
+                .get_draft_matchup("opgg|ahri-mid", "15.25.1", 86_400)
+                .unwrap()
+                .is_none(),
+            "a different patch does not reuse this row"
+        );
+        assert!(
+            storage
+                .get_draft_matchup_stale("opgg|ahri-mid", "15.25.1")
+                .unwrap()
+                .is_none(),
+            "stale reads stay on the requested patch"
+        );
+        assert!(
+            storage
+                .get_draft_matchup("opgg|syndra-mid", "15.24.1", 86_400)
+                .unwrap()
+                .is_none()
+        );
+
+        storage
+            .upsert_draft_matchup("opgg|ahri-mid", "15.25.1", &syndra)
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_draft_matchup("opgg|ahri-mid", "15.24.1", 86_400)
+                .unwrap()
+                .unwrap(),
+            ahri
+        );
+        assert_eq!(
+            storage
+                .get_draft_matchup("opgg|ahri-mid", "15.25.1", 86_400)
+                .unwrap()
+                .unwrap(),
+            syndra
+        );
+
+        {
+            let conn = lock(&storage);
+            conn.execute(
+                "UPDATE draft_matchup_cache SET updated_at = ?1
+                 WHERE cache_key = 'opgg|ahri-mid' AND patch = '15.24.1'",
+                params![super::unix_secs() - 200_000],
+            )
+            .unwrap();
+        }
+        assert!(
+            storage
+                .get_draft_matchup("opgg|ahri-mid", "15.24.1", 86_400)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            storage
+                .get_draft_matchup_stale("opgg|ahri-mid", "15.24.1")
+                .unwrap()
+                .unwrap(),
+            ahri
+        );
+        assert_eq!(
+            storage
+                .get_draft_matchup("opgg|ahri-mid", "15.25.1", 86_400)
+                .unwrap()
+                .unwrap(),
+            syndra,
+            "expiring one patch leaves the other patch fresh"
+        );
+
+        let replaced = sample_matchup(103, Role::Support);
+        storage
+            .upsert_draft_matchup("opgg|ahri-mid", "15.24.1", &replaced)
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_draft_matchup("opgg|ahri-mid", "15.24.1", 86_400)
+                .unwrap()
+                .unwrap(),
+            replaced
+        );
+    }
+
+    #[test]
+    fn schema_v5_migrates_to_draft_matchup_cache() {
+        let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("v5.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    version INTEGER NOT NULL
+                );
+                INSERT INTO schema_meta (id, version) VALUES (1, 5);",
+            )
+            .unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            conn.execute_batch(SCHEMA_V4).unwrap();
+            conn.execute_batch(SCHEMA_V5).unwrap();
+            conn.execute(
+                "INSERT INTO app_config (id, json, updated_at) VALUES (1, '{}', 10)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cached_matches (match_id, region, json, fetched_at)
+                 VALUES ('KR_1', 'KR', '{\"kept\":true}', 10)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let storage = Storage::open_path(&path).unwrap();
+        assert_eq!(schema_version(&storage), 6);
+        assert!(table_exists(&storage, "draft_matchup_cache"));
+        assert!(table_exists(&storage, "cached_matches"));
+        assert_eq!(storage.load_config().unwrap(), AppConfig::default());
+        assert_eq!(
+            storage.get_cached_match("KR_1").unwrap().as_deref(),
+            Some("{\"kept\":true}")
+        );
+        let intel = sample_matchup(103, Role::Mid);
+        storage
+            .upsert_draft_matchup("opgg|ahri-mid", "15.24.1", &intel)
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_draft_matchup("opgg|ahri-mid", "15.24.1", 86_400)
+                .unwrap()
+                .unwrap(),
+            intel
         );
     }
 }
