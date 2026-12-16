@@ -1247,6 +1247,7 @@ pub fn last_10_ticks(results: &[bool]) -> AnyElement {
     row.into_any_element()
 }
 
+#[allow(dead_code)]
 pub fn alert_warning(
     title: impl Into<SharedString>,
     message: impl Into<SharedString>,

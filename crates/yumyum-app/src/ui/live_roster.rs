@@ -64,6 +64,8 @@ struct PageModel {
     ap_enemy: f32,
     ally_rank: String,
     enemy_rank: String,
+    ally_scope: Option<String>,
+    enemy_scope: Option<String>,
     ally_tier: Option<String>,
     enemy_tier: Option<String>,
     ally_wr: Option<f32>,
@@ -76,7 +78,6 @@ struct PageModel {
 
 #[derive(Clone)]
 struct Banner {
-    title: String,
     message: String,
 }
 
@@ -84,14 +85,14 @@ impl PageModel {
     fn from_state(state: &AppState) -> Self {
         let session = &state.live;
         let roster = session.roster.clone();
-        let (ad_ally, ap_ally, ally_rank, ally_tier, ally_wr) = team_bits(
+        let (ad_ally, ap_ally, ally_rank, ally_tier, ally_wr, ally_scope) = team_bits(
             roster
                 .as_ref()
                 .map(|roster| roster.allies.as_slice())
                 .unwrap_or(&[]),
             state,
         );
-        let (ad_enemy, ap_enemy, enemy_rank, enemy_tier, enemy_wr) = team_bits(
+        let (ad_enemy, ap_enemy, enemy_rank, enemy_tier, enemy_wr, enemy_scope) = team_bits(
             roster
                 .as_ref()
                 .map(|roster| roster.enemies.as_slice())
@@ -153,13 +154,9 @@ impl PageModel {
             .as_ref()
             .and_then(|roster| roster.rate_limit_secs)
             .or(session.rate_limit_secs);
-        let incomplete = roster
-            .as_ref()
-            .map(|roster| roster.incomplete.max(1))
-            .unwrap_or(1);
+        let incomplete = roster.as_ref().map(|roster| roster.incomplete).unwrap_or(0);
         let banner = rate_secs.map(|secs| Banner {
-            title: "Riot API rate limit reached".into(),
-            message: format!("{incomplete} players incomplete · retrying in {secs} s"),
+            message: rate_limit_message(incomplete, secs),
         });
         Self {
             screen: session.screen,
@@ -181,6 +178,8 @@ impl PageModel {
             ap_enemy,
             ally_rank,
             enemy_rank,
+            ally_scope,
+            enemy_scope,
             ally_tier,
             enemy_tier,
             ally_wr,
@@ -210,7 +209,14 @@ fn side_name(team: TeamSide) -> &'static str {
 fn team_bits(
     players: &[LiveParticipant],
     state: &AppState,
-) -> (f32, f32, String, Option<String>, Option<f32>) {
+) -> (
+    f32,
+    f32,
+    String,
+    Option<String>,
+    Option<f32>,
+    Option<String>,
+) {
     let catalog = state
         .champ_catalog
         .read()
@@ -221,12 +227,36 @@ fn team_bits(
         .filter_map(|player| player.rank.clone())
         .collect();
     let summary = compute_team_avg_rank(&ranks);
+    let scope = rank_exclusion_label(
+        players.iter().any(|player| player.is_hidden),
+        ranks.len(),
+        players.len(),
+        summary.is_some(),
+    );
     let tier = summary.as_ref().map(|summary| summary.tier.clone());
     let rank = summary
         .map(|summary| format!("Avg {}", summary.label))
         .unwrap_or_else(|| "—".into());
     let wr = compute_team_season_wr(&ranks);
-    (ad, ap, rank, tier, wr)
+    (ad, ap, rank, tier, wr, scope)
+}
+
+fn rank_exclusion_label(
+    hidden: bool,
+    known: usize,
+    total: usize,
+    averaged: bool,
+) -> Option<String> {
+    (averaged && hidden && known < total).then(|| format!("({known} of {total})"))
+}
+
+fn rate_limit_message(incomplete: u32, secs: u64) -> String {
+    let retry = format!("retrying in {secs}s");
+    match incomplete {
+        0 => format!("Rate limited · {retry}"),
+        1 => format!("Rate limited · 1 player incomplete · {retry}"),
+        count => format!("Rate limited · {count} players incomplete · {retry}"),
+    }
 }
 
 fn header(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElement {
@@ -336,20 +366,39 @@ fn header(model: &PageModel, cx: &mut Context<MainWindowView>) -> AnyElement {
 }
 
 fn banner_view(banner: Banner, cx: &mut Context<MainWindowView>) -> AnyElement {
-    shadcn::alert_warning(
-        banner.title,
-        banner.message,
-        Some(shadcn::button_sm_opts(
+    div()
+        .h(px(32.))
+        .flex_shrink_0()
+        .px(px(12.))
+        .rounded(px(8.))
+        .bg(theme::with_alpha(theme::palette().warning, 0.10))
+        .border_1()
+        .border_color(theme::with_alpha(theme::palette().warning, 0.25))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(12.5))
+                .text_color(theme::amber_warn())
+                .child(t(banner.message)),
+        )
+        .child(shadcn::button_sm_opts(
             "live-retry",
             "Retry",
             None,
-            ButtonVariant::Secondary,
+            ButtonVariant::Ghost,
             false,
             cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |state, cx| state.refresh_live(cx));
             }),
-        )),
-    )
+        ))
+        .into_any_element()
 }
 
 fn body(
@@ -624,7 +673,8 @@ fn team_strip(
     view: &MainWindowView,
     cx: &mut Context<MainWindowView>,
 ) -> AnyElement {
-    let bar_w = if layout.short_rank { 110.0 } else { 150.0 };
+    let noted = model.ally_scope.is_some() || model.enemy_scope.is_some();
+    let bar_w = damage_bar_width(layout, noted);
     let ally_seal = model
         .ally_tier
         .as_deref()
@@ -645,6 +695,7 @@ fn team_strip(
             model.ally_side,
             "Your team",
             &model.ally_rank,
+            model.ally_scope.as_deref(),
             season_wr_label(model.ally_wr, layout.short_rank),
             ally_seal,
         ))
@@ -679,10 +730,24 @@ fn team_strip(
             model.enemy_side,
             "Enemy team",
             &model.enemy_rank,
+            model.enemy_scope.as_deref(),
             season_wr_label(model.enemy_wr, layout.short_rank),
             enemy_seal,
         ))
         .into_any_element()
+}
+
+fn damage_bar_width(layout: yumyum_core::LiveColumnLayout, noted: bool) -> f32 {
+    if !layout.short_rank {
+        return 150.0;
+    }
+    // The exclusion note shares the compact strip with the seal and win rate.
+    // 102px still holds "AD 100%" / "100% AP" and gives that note a full line.
+    if noted && layout.tier == LiveLayoutTier::Compact {
+        102.0
+    } else {
+        110.0
+    }
 }
 
 fn season_wr_label(rate: Option<f32>, short: bool) -> String {
@@ -698,6 +763,7 @@ fn team_block(
     side: &str,
     who: &str,
     rank: &str,
+    scope: Option<&str>,
     wr: String,
     seal: Option<PathBuf>,
 ) -> AnyElement {
@@ -723,6 +789,7 @@ fn team_block(
         )
         .child(
             div()
+                .flex_1()
                 .min_w(px(0.))
                 .overflow_hidden()
                 .flex()
@@ -755,13 +822,24 @@ fn team_block(
                         .when_some(seal, |row, path| row.child(rank_seal(Some(path), 20.0)))
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
+                                .min_w(px(0.))
+                                .flex_shrink_1()
+                                .truncate()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::secondary_fg())
                                 .child(t(rank.to_string())),
                         )
+                        .when_some(scope, |row, scope| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::subtle_fg())
+                                    .child(t(scope.to_string())),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -921,7 +999,8 @@ fn drop_insertion_bar(role: Role, layout: yumyum_core::LiveColumnLayout) -> AnyE
                 .items_center()
                 .gap(px(6.))
                 .h(px(22.))
-                .px(px(4.))
+                .pl(px(8.))
+                .pr(px(8.0 + layout.grip_w + 12.0))
                 .child(
                     div()
                         .w(px(6.))
@@ -965,13 +1044,15 @@ fn rows(
     } else {
         view.live_drag_hover
     };
-    let mut column = div().flex().flex_col().w_full().min_w(px(0.));
+    let mut column = div().relative().flex().flex_col().w_full().min_w(px(0.));
+    let mut lanes_bottom = 0.0;
     for row in roster.rows() {
         let open = model.drawer == Some(row.role);
         let dropping =
             drag_hover == Some(row.role) && drag_source.is_some() && drag_source != Some(row.role);
         if dropping {
             column = column.child(drop_insertion_bar(row.role, layout));
+            lanes_bottom += 22.0;
         }
         column = column.child(lane_row(
             roster,
@@ -986,12 +1067,13 @@ fn rows(
             view,
             cx,
         ));
+        lanes_bottom += 84.0;
         if open {
             column = column.child(drawer(roster, &row, !layout.show_last10, view, cx));
         }
     }
     if model.demo_swap {
-        column = column.child(swap_chrome(view, cx));
+        column = column.child(swap_ghost(layout, lanes_bottom, view, cx));
     } else if let Some(lane) = view.live_menu_lane {
         column = column.child(action_menu(lane, cx));
     }
@@ -1152,7 +1234,7 @@ fn player_half(
     if player.champion_id == 0 && loading {
         half = half.child(skeleton_lines(key));
     } else if player.is_hidden {
-        half = half.child(hidden_block(&player.champion_name));
+        half = half.child(hidden_block(&player.champion_name, enemy));
     } else {
         half = half.child(identity(player, key, layout, enemy, view, cx));
         if player.history_status == FetchCellStatus::Unavailable {
@@ -1530,20 +1612,24 @@ fn stat_col(width: f32, title: &str, detail: &str, detail_color: gpui::Rgba) -> 
         .into_any_element()
 }
 
-fn hidden_block(champion: &str) -> AnyElement {
+fn hidden_block(champion: &str, enemy: bool) -> AnyElement {
     div()
         .flex_1()
         .min_w(px(0.))
         .flex()
         .flex_col()
         .gap(px(2.))
+        .when(enemy, |column| column.items_end())
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
+                .min_w(px(0.))
+                .when(enemy, |row| row.flex_row_reverse())
                 .child(
                     div()
+                        .min_w(px(0.))
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
@@ -1554,8 +1640,11 @@ fn hidden_block(champion: &str) -> AnyElement {
         )
         .child(
             div()
+                .min_w(px(0.))
                 .text_size(px(11.5))
                 .text_color(theme::subtle_fg())
+                .truncate()
+                .when(enemy, |line| line.text_right())
                 .child(t("Hidden by streamer mode")),
         )
         .into_any_element()
@@ -2107,101 +2196,64 @@ fn menu_action(
     shadcn::button_sm_opts(id, label, None, ButtonVariant::Ghost, !enabled, on_click)
 }
 
-fn swap_chrome(view: &MainWindowView, cx: &mut Context<MainWindowView>) -> AnyElement {
-    let caitlyn = champion_art(view, cx, 51, "Caitlyn");
+fn swap_ghost(
+    layout: yumyum_core::LiveColumnLayout,
+    lanes_bottom: f32,
+    view: &MainWindowView,
+    cx: &mut Context<MainWindowView>,
+) -> AnyElement {
+    let ahri = champion_art(view, cx, 103, "Ahri");
+    let top = (lanes_bottom - 48.0 - 4.0).max(0.0);
     div()
-        .mt(px(8.))
+        .absolute()
+        .top(px(top))
+        .right(px(layout.grip_w + 16.0))
+        .w(px(300.))
+        .h(px(48.))
+        .px(px(8.))
+        .opacity(0.9)
+        .rounded(px(9.))
+        .bg(theme::secondary())
+        .border_1()
+        .border_color(theme::primary())
+        .overflow_hidden()
         .flex()
-        .justify_end()
-        .gap(px(12.))
+        .items_center()
+        .gap(px(8.))
+        .child(square(ahri, 32.0))
         .child(
             div()
-                .w(px(300.))
-                .h(px(48.))
-                .px(px(8.))
-                .rounded(px(9.))
-                .bg(theme::secondary())
-                .border_1()
-                .border_color(theme::primary())
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(square(caitlyn, 32.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::foreground())
-                                .child(t("Silk Comet #MAO")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme::muted_fg())
-                                .child(t("Ahri · was MID")),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .h(px(18.))
-                        .rounded(px(4.))
-                        .bg(theme::with_alpha(theme::palette().primary, 0.16))
-                        .text_size(px(11.))
-                        .text_color(theme::primary())
-                        .child(t("Swap ↔")),
-                ),
-        )
-        .child(
-            div()
-                .w(px(220.))
-                .rounded(px(8.))
-                .bg(theme::secondary())
-                .border_1()
-                .border_color(theme::border_subtle())
-                .p(px(8.))
+                .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(theme::muted_fg())
-                        .child(t("Low Tide · Caitlyn")),
-                )
-                .child(menu_line("Move up to MID", "Alt+↑"))
-                .child(menu_line("Move down to SUP", "Alt+↓"))
-                .child(menu_line("Swap with…", "›"))
-                .child(div().h(px(1.)).bg(theme::border_subtle()))
-                .child(
-                    div()
-                        .text_size(px(12.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::foreground())
-                        .child(t("Reset inferred lanes")),
+                        .truncate()
+                        .child(t("Silk Comet #MAO")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::muted_fg())
+                        .truncate()
+                        .child(t("Ahri · was MID")),
                 ),
         )
-        .into_any_element()
-}
-
-fn menu_line(label: &str, shortcut: &str) -> AnyElement {
-    div()
-        .flex()
-        .justify_between()
-        .gap(px(12.))
-        .text_size(px(12.))
-        .text_color(theme::foreground())
-        .child(t(label.to_string()))
         .child(
             div()
-                .font_family(theme::mono())
-                .text_size(px(10.5))
-                .text_color(theme::subtle_fg())
-                .child(t(shortcut.to_string())),
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(6.))
+                .h(px(18.))
+                .rounded(px(4.))
+                .bg(theme::with_alpha(theme::palette().primary, 0.16))
+                .text_size(px(11.))
+                .text_color(theme::primary())
+                .child(t("Swap ↔")),
         )
         .into_any_element()
 }
@@ -2280,5 +2332,66 @@ fn tone_of(tone: HankoTone) -> TagTone {
         HankoTone::Danger => TagTone::Danger,
         HankoTone::Gold => TagTone::Gold,
         HankoTone::Neutral => TagTone::Neutral,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{damage_bar_width, rank_exclusion_label, rate_limit_message};
+    use yumyum_core::{live_column_layout, live_content_width};
+
+    #[test]
+    fn rate_limit_banner_names_the_retry_and_the_incomplete_count() {
+        assert_eq!(
+            rate_limit_message(2, 40),
+            "Rate limited · 2 players incomplete · retrying in 40s"
+        );
+        assert_eq!(
+            rate_limit_message(1, 40),
+            "Rate limited · 1 player incomplete · retrying in 40s"
+        );
+        assert_eq!(rate_limit_message(0, 12), "Rate limited · retrying in 12s");
+    }
+
+    #[test]
+    fn exclusion_note_appears_only_when_hidden_players_miss_the_average() {
+        assert_eq!(
+            rank_exclusion_label(true, 4, 5, true).as_deref(),
+            Some("(4 of 5)")
+        );
+        assert_eq!(rank_exclusion_label(false, 4, 5, true), None);
+        assert_eq!(rank_exclusion_label(true, 5, 5, true), None);
+        assert_eq!(rank_exclusion_label(true, 4, 5, false), None);
+        assert_eq!(rank_exclusion_label(true, 0, 0, true), None);
+    }
+
+    #[test]
+    fn exclusion_note_fits_team_strip_at_the_live_window_sizes() {
+        // System UI widths: "Avg Emerald IV", "(4 of 5)", "· 55% WR" / "· 55% season WR",
+        // plus the 20px seal and three 4px gaps.
+        let short = 90.1 + 41.0 + 59.0 + 20.0 + 12.0;
+        let season = 90.1 + 41.0 + 105.0 + 20.0 + 12.0;
+        for (viewport, wr) in [
+            (1020.0, short),
+            (1280.0, short),
+            (1440.0, season),
+            (1920.0, season),
+        ] {
+            let layout = live_column_layout(live_content_width(viewport));
+            let bar = damage_bar_width(layout, true);
+            let budget = team_text_budget(viewport, bar);
+            assert!(
+                budget >= wr + 8.0,
+                "{viewport} budget {budget} is tight for {wr} ({:?})",
+                layout.tier
+            );
+        }
+    }
+
+    fn team_text_budget(viewport: f32, bar_w: f32) -> f32 {
+        let page = (viewport - 188.0 - 48.0).min(1280.0);
+        let inner = page - 24.0;
+        let blocks = inner - 32.0 - bar_w * 2.0 - 36.0;
+        blocks / 2.0 - 11.0
     }
 }

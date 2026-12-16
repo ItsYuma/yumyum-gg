@@ -1,7 +1,8 @@
-use gpui::{AnyElement, Context, CursorStyle, FontWeight, Rgba, div, prelude::*, px};
+use std::sync::Arc;
+
+use gpui::{AnyElement, Context, CursorStyle, FontFeatures, FontWeight, Rgba, div, prelude::*, px};
 use yumyum_core::{
-    DraftEdge, GoldDiffSnapshot, LiveBenchmark, LivePlayer, LiveScreen, LiveWinProbability,
-    strip_riot_tag,
+    GoldDiffSnapshot, LiveBenchmark, LivePlayer, LiveScreen, LiveWinProbability, strip_riot_tag,
 };
 
 use crate::theme::{self, TagTone};
@@ -188,6 +189,10 @@ struct LiveModel {
     has_roster: bool,
 }
 
+fn tabular_figures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
 fn section_title(text: &'static str) -> AnyElement {
     div()
         .text_size(px(14.))
@@ -213,7 +218,16 @@ fn win_block(prob: &LiveWinProbability) -> AnyElement {
                 .gap(px(8.))
                 .min_w(px(0.))
                 .child(side_percent(blue, "Blue", theme::blue_order()))
-                .child(edge_word(prob.edge))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_center()
+                        .text_xs()
+                        .text_color(theme::muted_fg())
+                        .truncate()
+                        .child(t("Gold-based estimate")),
+                )
                 .child(side_percent(red, "Red", theme::red_chaos())),
         )
         .child(win_probability_track(share))
@@ -222,27 +236,13 @@ fn win_block(prob: &LiveWinProbability) -> AnyElement {
 
 fn side_percent(percent: i32, side: &str, color: Rgba) -> AnyElement {
     div()
-        .font_family(theme::mono())
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .font_features(tabular_figures())
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
         .child(t(format!("{percent}% {side}")))
-        .into_any_element()
-}
-
-fn edge_word(edge: DraftEdge) -> AnyElement {
-    let color = match edge {
-        DraftEdge::Blue => theme::blue_order(),
-        DraftEdge::Red => theme::red_chaos(),
-        DraftEdge::Even => theme::text_muted(),
-    };
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .text_center()
-        .text_xs()
-        .text_color(color)
-        .child(t(edge.label()))
         .into_any_element()
 }
 
@@ -260,20 +260,7 @@ fn benchmark_block(bench: &LiveBenchmark) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(section_title("Pace"))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pace_color(&bench.pace_label))
-                        .child(t(bench.pace_label.clone())),
-                ),
-        )
+        .child(section_title("Pace"))
         .child(
             div()
                 .flex()
@@ -339,14 +326,6 @@ fn stat_cell(label: &str, value: String, detail: String, detail_color: Rgba) -> 
         .into_any_element()
 }
 
-fn pace_color(label: &str) -> Rgba {
-    match label {
-        "Ahead" => theme::green_win(),
-        "Behind" => theme::red_chaos(),
-        _ => theme::text_muted(),
-    }
-}
-
 fn delta_color(value: f32) -> Rgba {
     if value > 0.05 {
         theme::green_win()
@@ -355,6 +334,16 @@ fn delta_color(value: f32) -> Rgba {
     } else {
         theme::text_muted()
     }
+}
+
+fn team_gold_label(side: &str, gold: u32, color: Rgba) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .font_features(tabular_figures())
+        .text_color(color)
+        .child(t(format!("{side} {}", format_gold(gold))))
+        .into_any_element()
 }
 
 fn format_signed_gpm(value: f32) -> String {
@@ -390,34 +379,18 @@ fn gold_panel(
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .font_family(theme::mono())
-                        .text_color(theme::blue_order())
-                        .child(t(format!(
-                            "ORDER {}",
-                            format_gold(snapshot.order_total_gold)
-                        ))),
-                )
-                .child(
-                    div()
-                        .font_family(theme::mono())
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::signed_delta_color(snapshot.team_gold_diff))
-                        .child(t(format!(
-                            "Ally {}",
-                            format_signed(snapshot.team_gold_diff)
-                        ))),
-                )
-                .child(
-                    div()
-                        .font_family(theme::mono())
-                        .text_color(theme::red_chaos())
-                        .child(t(format!(
-                            "CHAOS {}",
-                            format_gold(snapshot.chaos_total_gold)
-                        ))),
-                ),
+                .gap(px(8.))
+                .min_w(px(0.))
+                .child(team_gold_label(
+                    "Blue",
+                    snapshot.order_total_gold,
+                    theme::blue_order(),
+                ))
+                .child(team_gold_label(
+                    "Red",
+                    snapshot.chaos_total_gold,
+                    theme::red_chaos(),
+                )),
         )
         .child(shadcn::card_description(personal))
         .children(snapshot.lanes.into_iter().enumerate().map(|(index, lane)| {
@@ -453,7 +426,9 @@ fn gold_panel(
                 .child(
                     div()
                         .w(px(72.))
-                        .font_family(theme::mono())
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_features(tabular_figures())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::signed_delta_color(lane.ally_diff))
                         .child(t(format_signed(lane.ally_diff))),
@@ -493,7 +468,12 @@ fn lane_identity(
         format_gold(gold),
         if you { " · you" } else { "" }
     );
-    let mut node = div().flex_1().min_w(px(0.)).text_sm().id(id);
+    let mut node = div()
+        .flex_1()
+        .min_w(px(0.))
+        .text_sm()
+        .font_features(tabular_figures())
+        .id(id);
     if let Some(riot_raw) = riot_raw {
         node = node
             .cursor(CursorStyle::PointingHand)
