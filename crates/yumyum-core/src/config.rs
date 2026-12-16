@@ -183,8 +183,7 @@ pub enum DataSourceMode {
     YumyumApiOnly,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AppConfig {
     pub active_game: GameId,
     pub default_region: Region,
@@ -211,14 +210,24 @@ pub struct AppConfig {
     pub build_overlay_enabled: bool,
     pub build_overlay_mode: OverlayDisplayMode,
     /// Win-probability pill on the gold diff overlay.
-    #[serde(default = "default_enabled")]
     pub show_live_win_prob_overlay: bool,
-    /// CS, gold, kill participation, and vision strip on the build advisor.
-    #[serde(default = "default_enabled")]
+    /// Independent live benchmark overlay (top-right of the League window).
     pub show_live_benchmark_overlay: bool,
-    /// Skill-up and trinket swap pills on the build advisor.
-    #[serde(default = "default_enabled")]
+    /// When the benchmark overlay is drawn. `Always` still hides it outside a live game.
+    pub benchmark_overlay_mode: OverlayDisplayMode,
+    /// Legacy combined skill/trinket toggle. New settings write the split flags.
+    /// A stored `false` with no split flags keeps both overlays off.
     pub show_skill_trinket_overlay: bool,
+    /// Dynamic skill-up highlight over the QWER bar.
+    pub skill_overlay_enabled: bool,
+    pub skill_overlay_mode: OverlayDisplayMode,
+    /// Trinket swap reminder on the right edge, above the minimap.
+    pub trinket_overlay_enabled: bool,
+    pub trinket_overlay_mode: OverlayDisplayMode,
+    /// Nudge for players whose League HUD scale does not match 1080p reference.
+    pub skill_bar_offset_x: i32,
+    pub skill_bar_offset_y: i32,
+    pub skill_bar_scale: f32,
     pub overlay_opacity: f32,
     /// Scoreboard alignment calibration (reference 1080p coordinates scaled by game height).
     pub scoreboard_scale: f32,
@@ -241,7 +250,6 @@ pub struct AppConfig {
     /// Switch to the Draft tab when champ select starts on League.
     pub draft_auto_switch: bool,
     /// Switch to the Post-Game tab when a League match ends.
-    #[serde(default = "default_enabled")]
     pub post_game_auto_switch: bool,
     /// Show hovered champions on draft seats, not only locked picks.
     pub draft_show_hover_picks: bool,
@@ -252,17 +260,13 @@ pub struct AppConfig {
     /// Champion ids used when the ban list filter is on.
     pub draft_ban_list: Vec<u32>,
     /// Gzip JSON draft matrix published with the desktop app, or a custom URL.
-    #[serde(default = "default_draft_matrix_url")]
     pub draft_matrix_url: String,
     /// Base URL of the YumYum API. Empty means it is not configured yet.
-    #[serde(default)]
     pub yumyum_api_url: String,
     /// Bearer token for the YumYum API, when that deployment requires one.
-    #[serde(default)]
     pub yumyum_api_token: Option<String>,
     /// Optional static CDN or GitHub release base for `meta-latest.json.gz`,
     /// `builds-latest.json.gz`, and `matchups-latest.json.gz`.
-    #[serde(default)]
     pub analytics_base_url: String,
 }
 
@@ -296,7 +300,15 @@ impl Default for AppConfig {
             build_overlay_mode: OverlayDisplayMode::Hold,
             show_live_win_prob_overlay: true,
             show_live_benchmark_overlay: true,
+            benchmark_overlay_mode: OverlayDisplayMode::Always,
             show_skill_trinket_overlay: true,
+            skill_overlay_enabled: true,
+            skill_overlay_mode: OverlayDisplayMode::Always,
+            trinket_overlay_enabled: true,
+            trinket_overlay_mode: OverlayDisplayMode::Always,
+            skill_bar_offset_x: 0,
+            skill_bar_offset_y: 0,
+            skill_bar_scale: 1.0,
             overlay_opacity: 0.92,
             scoreboard_scale: 1.0,
             scoreboard_offset_x: 0,
@@ -325,9 +337,203 @@ impl Default for AppConfig {
     }
 }
 
+/// Serde shape for [`AppConfig`]. Split overlay flags are optional so a legacy
+/// `show_skill_trinket_overlay: false` still turns both new overlays off.
+#[derive(Deserialize)]
+#[serde(default)]
+struct AppConfigRaw {
+    active_game: GameId,
+    default_region: Region,
+    theme: ThemeId,
+    profile_win_color: ProfileWinColor,
+    profile_loss_color: ProfileLossColor,
+    data_source_mode: DataSourceMode,
+    riot_api_key: Option<String>,
+    last_riot_name: Option<String>,
+    last_riot_tag: Option<String>,
+    hibernate_main_window_in_game: bool,
+    lcd_poll_interval_ms: u64,
+    overlays_enabled: bool,
+    gold_diff_enabled: bool,
+    gold_diff_mode: OverlayDisplayMode,
+    build_overlay_enabled: bool,
+    build_overlay_mode: OverlayDisplayMode,
+    show_live_win_prob_overlay: bool,
+    #[serde(alias = "benchmark_overlay_enabled")]
+    show_live_benchmark_overlay: bool,
+    benchmark_overlay_mode: OverlayDisplayMode,
+    show_skill_trinket_overlay: Option<bool>,
+    #[serde(alias = "show_skill_overlay")]
+    skill_overlay_enabled: Option<bool>,
+    skill_overlay_mode: OverlayDisplayMode,
+    #[serde(alias = "show_trinket_overlay")]
+    trinket_overlay_enabled: Option<bool>,
+    trinket_overlay_mode: OverlayDisplayMode,
+    skill_bar_offset_x: i32,
+    skill_bar_offset_y: i32,
+    skill_bar_scale: f32,
+    overlay_opacity: f32,
+    scoreboard_scale: f32,
+    scoreboard_offset_x: i32,
+    scoreboard_offset_y: i32,
+    scoreboard_first_row_y: f32,
+    scoreboard_row_step: f32,
+    scoreboard_left_col_x: f32,
+    scoreboard_right_col_x: f32,
+    auto_import_runes: bool,
+    auto_import_items: bool,
+    auto_import_spells: bool,
+    flash_on_f: bool,
+    swap_other_spells: bool,
+    build_rank_bucket: u8,
+    draft_auto_switch: bool,
+    post_game_auto_switch: bool,
+    draft_show_hover_picks: bool,
+    draft_min_mastery: u8,
+    draft_champion_pool: Vec<u32>,
+    draft_ban_list: Vec<u32>,
+    draft_matrix_url: String,
+    yumyum_api_url: String,
+    yumyum_api_token: Option<String>,
+    analytics_base_url: String,
+}
+
+impl Default for AppConfigRaw {
+    fn default() -> Self {
+        let cfg = AppConfig::default();
+        Self {
+            active_game: cfg.active_game,
+            default_region: cfg.default_region,
+            theme: cfg.theme,
+            profile_win_color: cfg.profile_win_color,
+            profile_loss_color: cfg.profile_loss_color,
+            data_source_mode: cfg.data_source_mode,
+            riot_api_key: cfg.riot_api_key,
+            last_riot_name: cfg.last_riot_name,
+            last_riot_tag: cfg.last_riot_tag,
+            hibernate_main_window_in_game: cfg.hibernate_main_window_in_game,
+            lcd_poll_interval_ms: cfg.lcd_poll_interval_ms,
+            overlays_enabled: cfg.overlays_enabled,
+            gold_diff_enabled: cfg.gold_diff_enabled,
+            gold_diff_mode: cfg.gold_diff_mode,
+            build_overlay_enabled: cfg.build_overlay_enabled,
+            build_overlay_mode: cfg.build_overlay_mode,
+            show_live_win_prob_overlay: cfg.show_live_win_prob_overlay,
+            show_live_benchmark_overlay: cfg.show_live_benchmark_overlay,
+            benchmark_overlay_mode: cfg.benchmark_overlay_mode,
+            show_skill_trinket_overlay: None,
+            skill_overlay_enabled: None,
+            skill_overlay_mode: cfg.skill_overlay_mode,
+            trinket_overlay_enabled: None,
+            trinket_overlay_mode: cfg.trinket_overlay_mode,
+            skill_bar_offset_x: cfg.skill_bar_offset_x,
+            skill_bar_offset_y: cfg.skill_bar_offset_y,
+            skill_bar_scale: cfg.skill_bar_scale,
+            overlay_opacity: cfg.overlay_opacity,
+            scoreboard_scale: cfg.scoreboard_scale,
+            scoreboard_offset_x: cfg.scoreboard_offset_x,
+            scoreboard_offset_y: cfg.scoreboard_offset_y,
+            scoreboard_first_row_y: cfg.scoreboard_first_row_y,
+            scoreboard_row_step: cfg.scoreboard_row_step,
+            scoreboard_left_col_x: cfg.scoreboard_left_col_x,
+            scoreboard_right_col_x: cfg.scoreboard_right_col_x,
+            auto_import_runes: cfg.auto_import_runes,
+            auto_import_items: cfg.auto_import_items,
+            auto_import_spells: cfg.auto_import_spells,
+            flash_on_f: cfg.flash_on_f,
+            swap_other_spells: cfg.swap_other_spells,
+            build_rank_bucket: cfg.build_rank_bucket,
+            draft_auto_switch: cfg.draft_auto_switch,
+            post_game_auto_switch: cfg.post_game_auto_switch,
+            draft_show_hover_picks: cfg.draft_show_hover_picks,
+            draft_min_mastery: cfg.draft_min_mastery,
+            draft_champion_pool: cfg.draft_champion_pool,
+            draft_ban_list: cfg.draft_ban_list,
+            draft_matrix_url: cfg.draft_matrix_url,
+            yumyum_api_url: cfg.yumyum_api_url,
+            yumyum_api_token: cfg.yumyum_api_token,
+            analytics_base_url: cfg.analytics_base_url,
+        }
+    }
+}
+
+impl From<AppConfigRaw> for AppConfig {
+    fn from(raw: AppConfigRaw) -> Self {
+        let legacy = raw
+            .show_skill_trinket_overlay
+            .unwrap_or_else(default_enabled);
+        let skill_overlay_enabled = raw.skill_overlay_enabled.unwrap_or(legacy);
+        let trinket_overlay_enabled = raw.trinket_overlay_enabled.unwrap_or(legacy);
+        let skill_bar_scale = if raw.skill_bar_scale.is_finite() && raw.skill_bar_scale > 0.0 {
+            raw.skill_bar_scale.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        Self {
+            active_game: raw.active_game,
+            default_region: raw.default_region,
+            theme: raw.theme,
+            profile_win_color: raw.profile_win_color,
+            profile_loss_color: raw.profile_loss_color,
+            data_source_mode: raw.data_source_mode,
+            riot_api_key: raw.riot_api_key,
+            last_riot_name: raw.last_riot_name,
+            last_riot_tag: raw.last_riot_tag,
+            hibernate_main_window_in_game: raw.hibernate_main_window_in_game,
+            lcd_poll_interval_ms: raw.lcd_poll_interval_ms,
+            overlays_enabled: raw.overlays_enabled,
+            gold_diff_enabled: raw.gold_diff_enabled,
+            gold_diff_mode: raw.gold_diff_mode,
+            build_overlay_enabled: raw.build_overlay_enabled,
+            build_overlay_mode: raw.build_overlay_mode,
+            show_live_win_prob_overlay: raw.show_live_win_prob_overlay,
+            show_live_benchmark_overlay: raw.show_live_benchmark_overlay,
+            benchmark_overlay_mode: raw.benchmark_overlay_mode,
+            show_skill_trinket_overlay: skill_overlay_enabled || trinket_overlay_enabled,
+            skill_overlay_enabled,
+            skill_overlay_mode: raw.skill_overlay_mode,
+            trinket_overlay_enabled,
+            trinket_overlay_mode: raw.trinket_overlay_mode,
+            skill_bar_offset_x: raw.skill_bar_offset_x,
+            skill_bar_offset_y: raw.skill_bar_offset_y,
+            skill_bar_scale,
+            overlay_opacity: raw.overlay_opacity,
+            scoreboard_scale: raw.scoreboard_scale,
+            scoreboard_offset_x: raw.scoreboard_offset_x,
+            scoreboard_offset_y: raw.scoreboard_offset_y,
+            scoreboard_first_row_y: raw.scoreboard_first_row_y,
+            scoreboard_row_step: raw.scoreboard_row_step,
+            scoreboard_left_col_x: raw.scoreboard_left_col_x,
+            scoreboard_right_col_x: raw.scoreboard_right_col_x,
+            auto_import_runes: raw.auto_import_runes,
+            auto_import_items: raw.auto_import_items,
+            auto_import_spells: raw.auto_import_spells,
+            flash_on_f: raw.flash_on_f,
+            swap_other_spells: raw.swap_other_spells,
+            build_rank_bucket: raw.build_rank_bucket,
+            draft_auto_switch: raw.draft_auto_switch,
+            post_game_auto_switch: raw.post_game_auto_switch,
+            draft_show_hover_picks: raw.draft_show_hover_picks,
+            draft_min_mastery: raw.draft_min_mastery,
+            draft_champion_pool: raw.draft_champion_pool,
+            draft_ban_list: raw.draft_ban_list,
+            draft_matrix_url: raw.draft_matrix_url,
+            yumyum_api_url: raw.yumyum_api_url,
+            yumyum_api_token: raw.yumyum_api_token,
+            analytics_base_url: raw.analytics_base_url,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AppConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        AppConfigRaw::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, DataSourceMode, ThemeId};
+    use super::{AppConfig, DataSourceMode, OverlayDisplayMode, ThemeId};
 
     #[test]
     fn opgg_mode_accepts_the_legacy_ugg_config_name() {
@@ -458,5 +664,68 @@ mod tests {
         assert!(!off.show_live_win_prob_overlay);
         assert!(!off.show_live_benchmark_overlay);
         assert!(!off.show_skill_trinket_overlay);
+        assert!(!off.skill_overlay_enabled);
+        assert!(!off.trinket_overlay_enabled);
+    }
+
+    #[test]
+    fn independent_overlay_modes_default_to_always_and_keep_legacy_json() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.benchmark_overlay_mode, OverlayDisplayMode::Always);
+        assert_eq!(cfg.skill_overlay_mode, OverlayDisplayMode::Always);
+        assert_eq!(cfg.trinket_overlay_mode, OverlayDisplayMode::Always);
+        assert!(cfg.skill_overlay_enabled);
+        assert!(cfg.trinket_overlay_enabled);
+        assert_eq!(cfg.skill_bar_offset_x, 0);
+        assert_eq!(cfg.skill_bar_offset_y, 0);
+        assert_eq!(cfg.skill_bar_scale, 1.0);
+
+        let missing: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing, cfg);
+
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"show_skill_trinket_overlay":false}"#).unwrap();
+        assert!(!legacy.skill_overlay_enabled);
+        assert!(!legacy.trinket_overlay_enabled);
+        assert!(!legacy.show_skill_trinket_overlay);
+
+        let split: AppConfig = serde_json::from_str(
+            r#"{"show_skill_overlay":false,"show_trinket_overlay":true,"benchmark_overlay_enabled":false,"benchmark_overlay_mode":"hold","skill_overlay_mode":"never","trinket_overlay_mode":"always","skill_bar_offset_x":-12,"skill_bar_offset_y":8,"skill_bar_scale":1.25}"#,
+        )
+        .unwrap();
+        assert!(!split.skill_overlay_enabled);
+        assert!(split.trinket_overlay_enabled);
+        assert!(split.show_skill_trinket_overlay);
+        assert!(!split.show_live_benchmark_overlay);
+        assert_eq!(split.benchmark_overlay_mode, OverlayDisplayMode::Hold);
+        assert_eq!(split.skill_overlay_mode, OverlayDisplayMode::Never);
+        assert_eq!(split.trinket_overlay_mode, OverlayDisplayMode::Always);
+        assert_eq!(split.skill_bar_offset_x, -12);
+        assert_eq!(split.skill_bar_offset_y, 8);
+        assert_eq!(split.skill_bar_scale, 1.25);
+
+        let explicit: AppConfig = serde_json::from_str(
+            r#"{"show_skill_trinket_overlay":false,"skill_overlay_enabled":true,"trinket_overlay_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(explicit.skill_overlay_enabled);
+        assert!(!explicit.trinket_overlay_enabled);
+
+        let broken: AppConfig = serde_json::from_str(r#"{"skill_bar_scale":0}"#).unwrap();
+        assert_eq!(broken.skill_bar_scale, 1.0);
+
+        let stored = serde_json::to_string(&split).unwrap();
+        let roundtrip: AppConfig = serde_json::from_str(&stored).unwrap();
+        assert_eq!(roundtrip.skill_overlay_enabled, split.skill_overlay_enabled);
+        assert_eq!(
+            roundtrip.trinket_overlay_enabled,
+            split.trinket_overlay_enabled
+        );
+        assert_eq!(
+            roundtrip.benchmark_overlay_mode,
+            split.benchmark_overlay_mode
+        );
+        assert_eq!(roundtrip.skill_bar_offset_x, split.skill_bar_offset_x);
+        assert_eq!(roundtrip.skill_bar_scale, split.skill_bar_scale);
     }
 }

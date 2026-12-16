@@ -1,20 +1,27 @@
 //! Transparent click-through HUD strips. They repaint only when `AppState` notifies.
 
-use gpui::{Context, Entity, Render, Rgba, Subscription, Window, div, prelude::*, px, rgb};
+use std::path::PathBuf;
+
+use gpui::{
+    Context, Entity, FontWeight, ObjectFit, Render, Rgba, Subscription, Window, div, img,
+    prelude::*, px, rgb,
+};
 use yumyum_core::{
     AppConfig, BuildRowHighlight, GoldDiffSnapshot, LiveBenchmark, LiveWinProbability,
-    SkillAndTrinketAdvice, TrinketSwapHint,
 };
 
+use crate::icons::IconKey;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::format::{format_one_decimal, format_percent, format_signed, format_signed_one};
 use crate::ui::t;
 
-pub const GOLD_BASE_WIDTH: f32 = 1040.0;
-pub const GOLD_BASE_HEIGHT: f32 = 500.0;
-pub const BUILD_OVERLAY_WIDTH: f32 = 640.0;
-pub const BUILD_OVERLAY_HEIGHT: f32 = 204.0;
+pub use crate::overlay_layout::{
+    BENCHMARK_OVERLAY_HEIGHT, BENCHMARK_OVERLAY_WIDTH, BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH,
+    GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH, SKILL_BADGE, SKILL_GAP, SKILL_OVERLAY_HEIGHT,
+    SKILL_OVERLAY_WIDTH, SKILL_PAD_BOTTOM, SKILL_PAD_X, SKILL_SLOT, TRINKET_OVERLAY_HEIGHT,
+    TRINKET_OVERLAY_WIDTH,
+};
 
 const UGG_COIN_GOLD: u32 = 0xF4C874;
 const UGG_BLUE_ARROW: u32 = 0x3273FA;
@@ -108,71 +115,265 @@ impl BuildOverlayView {
 }
 
 impl Render for BuildOverlayView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (opacity, preview, detail, progress, skill, benchmark) = {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = {
             let state = self.state.read(cx);
-            let opacity = state.config.overlay_opacity;
-            let preview = state.preview_overlay_mode;
-            let skill = if state.config.show_skill_trinket_overlay {
-                state.live_skill_trinket.clone()
-            } else {
-                None
-            };
-            let benchmark = if state.config.show_live_benchmark_overlay {
-                state.live_benchmark.clone()
-            } else {
-                None
+            let owned = state
+                .build_progress
+                .as_ref()
+                .map(|progress| progress.owned_item_ids.clone())
+                .unwrap_or_default();
+            let glyph = |id: u32| ItemGlyph {
+                name: state.item_label(id),
+                owned: owned.contains(&id),
+                icon: state.icons.path(&IconKey::Item(id)),
             };
             let detail = state
                 .available_builds
                 .get(state.selected_build_idx)
                 .map(|build| {
-                    let owned = state
-                        .build_progress
-                        .as_ref()
-                        .map(|progress| progress.owned_item_ids.clone())
-                        .unwrap_or_default();
-                    let mark = |id: u32| (state.item_label(id), owned.contains(&id));
-                    (
-                        build.champion_name.clone(),
-                        build.label.clone(),
-                        build
+                    let situational = build
+                        .fourth_options
+                        .first()
+                        .map(|option| option.item_id)
+                        .into_iter()
+                        .chain(build.fifth_options.first().map(|option| option.item_id))
+                        .chain(build.sixth_options.first().map(|option| option.item_id))
+                        .filter(|id| *id > 0)
+                        .map(glyph)
+                        .collect::<Vec<_>>();
+                    BuildModel {
+                        champion: build.champion_name.clone(),
+                        label: build.label.clone(),
+                        starting: build
                             .starting_items
                             .iter()
                             .copied()
-                            .map(&mark)
-                            .collect::<Vec<_>>(),
-                        build
+                            .filter(|id| *id > 0)
+                            .map(glyph)
+                            .collect(),
+                        core: build
                             .core_items
                             .iter()
                             .copied()
-                            .map(&mark)
-                            .collect::<Vec<_>>(),
-                    )
+                            .filter(|id| *id > 0)
+                            .map(glyph)
+                            .collect(),
+                        situational,
+                    }
                 });
-            let progress = state.build_progress.clone();
-            (opacity, preview, detail, progress, skill, benchmark)
+            let next_id = state
+                .build_progress
+                .as_ref()
+                .and_then(|progress| progress.next_buy.as_ref().map(|advice| advice.item_id));
+            let next_icon = next_id.and_then(|id| state.icons.path(&IconKey::Item(id)));
+            BuildRender {
+                opacity: state.config.overlay_opacity,
+                preview: state.preview_overlay_mode,
+                detail,
+                progress: state.build_progress.clone(),
+                next_icon,
+            }
         };
-
-        div().size_full().p(px(6.)).child(match detail {
-            Some((champion, label, starting, core)) => build_card(
-                champion,
-                label,
-                starting,
-                core,
-                BuildCardExtras {
-                    progress,
-                    skill,
-                    benchmark,
-                },
-                opacity,
-                preview,
+        let s = viewport_scale(window, BUILD_OVERLAY_WIDTH);
+        div().size_full().child(match model.detail {
+            Some(detail) => build_card(
+                detail,
+                model.progress,
+                model.next_icon,
+                model.opacity,
+                model.preview,
+                s,
             ),
-            None => hud_shell(opacity)
+            None => hud_card(model.opacity, s)
                 .justify_center()
-                .child(t("Build advisor appears with a selected build"))
+                .child(
+                    div()
+                        .text_size(px(12. * s))
+                        .text_color(theme::text_muted())
+                        .child(t("Build advisor appears with a selected build")),
+                )
                 .into_any_element(),
         })
+    }
+}
+
+pub struct SkillUpOverlayView {
+    state: Entity<AppState>,
+    #[allow(dead_code)]
+    subscription: Subscription,
+}
+
+impl SkillUpOverlayView {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+        Self {
+            state,
+            subscription,
+        }
+    }
+}
+
+impl Render for SkillUpOverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (preview, advice) = {
+            let state = self.state.read(cx);
+            (state.preview_overlay_mode, state.live_skill_trinket.clone())
+        };
+        let s = viewport_scale(window, SKILL_OVERLAY_WIDTH);
+        let active = advice.as_ref().and_then(|advice| advice.next_skill);
+        let slots = ['Q', 'W', 'E', 'R'];
+        div()
+            .size_full()
+            .px(px(SKILL_PAD_X * s))
+            .pb(px(SKILL_PAD_BOTTOM * s))
+            .flex()
+            .items_end()
+            .gap(px(SKILL_GAP * s))
+            .children(
+                slots
+                    .into_iter()
+                    .map(|slot| skill_column(s, slot, active == Some(slot), preview)),
+            )
+    }
+}
+
+pub struct TrinketOverlayView {
+    state: Entity<AppState>,
+    #[allow(dead_code)]
+    subscription: Subscription,
+}
+
+impl TrinketOverlayView {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+        Self {
+            state,
+            subscription,
+        }
+    }
+}
+
+impl Render for TrinketOverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (opacity, preview, hint, icon) = {
+            let state = self.state.read(cx);
+            let preview = state.preview_overlay_mode;
+            let hint = state
+                .live_skill_trinket
+                .as_ref()
+                .and_then(|advice| advice.trinket.clone());
+            let icon = hint
+                .as_ref()
+                .map(|hint| hint.suggested_trinket_id)
+                .or(preview.then_some(3364))
+                .and_then(|id| state.icons.path(&IconKey::Item(id)));
+            (state.config.overlay_opacity, preview, hint, icon)
+        };
+        let s = viewport_scale(window, TRINKET_OVERLAY_WIDTH);
+        if hint.is_none() && !preview {
+            return div().size_full().into_any_element();
+        }
+        let (headline, reason) = match hint.as_ref() {
+            Some(hint) => (
+                trinket_headline(&hint.suggested_name),
+                trinket_reason_line(&hint.reason).to_string(),
+            ),
+            None => (
+                "Swap to Oracle Lens".to_string(),
+                "Lv 9+ vision".to_string(),
+            ),
+        };
+        hud_card(opacity, s)
+            .flex_row()
+            .items_center()
+            .gap(px(8. * s))
+            .child(item_glyph(
+                &ItemGlyph {
+                    name: headline.clone(),
+                    owned: false,
+                    icon,
+                },
+                36. * s,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2. * s))
+                    .child(
+                        div()
+                            .text_size(px(13. * s))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(t(headline)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11. * s))
+                            .text_color(theme::text_muted())
+                            .truncate()
+                            .child(t(reason)),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+pub struct BenchmarkOverlayView {
+    state: Entity<AppState>,
+    #[allow(dead_code)]
+    subscription: Subscription,
+}
+
+impl BenchmarkOverlayView {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+        Self {
+            state,
+            subscription,
+        }
+    }
+}
+
+impl Render for BenchmarkOverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (opacity, bench, portrait) = {
+            let state = self.state.read(cx);
+            let opponent = state
+                .live_benchmark
+                .as_ref()
+                .and_then(|bench| bench.opponent_champion.clone());
+            let portrait = opponent.and_then(|name| {
+                let key = {
+                    let catalog = state
+                        .champ_catalog
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner());
+                    crate::icons::resolve_champion_key(&catalog, 0, &name)
+                };
+                key.and_then(|key| state.icons.path(&IconKey::Champion(key)))
+            });
+            (
+                state.config.overlay_opacity,
+                state.live_benchmark.clone(),
+                portrait,
+            )
+        };
+        let s = viewport_scale(window, BENCHMARK_OVERLAY_WIDTH);
+        let card = hud_card(opacity, s);
+        match bench {
+            Some(bench) => card.child(benchmark_body(&bench, portrait, s)),
+            None => card.justify_center().child(
+                div()
+                    .text_size(px(12. * s))
+                    .text_color(theme::text_muted())
+                    .child(t("Waiting for the match")),
+            ),
+        }
+        .into_any_element()
     }
 }
 
@@ -250,7 +451,7 @@ fn render_scoreboard_gold(
     } else if order_diff < 0 {
         rgb(UGG_RED_ARROW)
     } else {
-        rgb(0xFFFFFF)
+        theme::on_scrim()
     };
     let center_label = if order_diff > 0 {
         format!("◀ {abs_diff}")
@@ -299,11 +500,7 @@ fn render_scoreboard_gold(
                     .text_size(px(10.0 * s))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(alpha_hex(0xE8EEF9, 0.72))
-                    .child(t(if preview {
-                        "YumBao preview"
-                    } else {
-                        "YumBao"
-                    })),
+                    .child(t(if preview { "YumBao preview" } else { "YumBao" })),
             ),
     );
 
@@ -353,7 +550,7 @@ fn team_gold_readout(s: f32, gold: u32) -> gpui::Div {
         .items_center()
         .justify_center()
         .gap(px(4.0 * s))
-        .text_color(rgb(0xFFFFFF))
+        .text_color(theme::on_scrim())
         .child(coin_dot(s))
         .child(t(gold.to_string()))
 }
@@ -398,104 +595,103 @@ fn alpha_hex(hex: u32, opacity: f32) -> Rgba {
     color
 }
 
-fn hud_shell(opacity: f32) -> gpui::Div {
-    div()
-        .w_full()
-        .px(px(12.))
-        .py(px(8.))
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .rounded(px(12.))
-        .bg(theme::overlay_fill(opacity))
-        .border_1()
-        .border_color(theme::border())
-        .text_color(theme::text_primary())
+struct BuildRender {
+    opacity: f32,
+    preview: bool,
+    detail: Option<BuildModel>,
+    progress: Option<yumyum_core::BuildProgress>,
+    next_icon: Option<PathBuf>,
 }
 
-struct BuildCardExtras {
-    progress: Option<yumyum_core::BuildProgress>,
-    skill: Option<SkillAndTrinketAdvice>,
-    benchmark: Option<LiveBenchmark>,
+struct BuildModel {
+    champion: String,
+    label: String,
+    starting: Vec<ItemGlyph>,
+    core: Vec<ItemGlyph>,
+    situational: Vec<ItemGlyph>,
+}
+
+struct ItemGlyph {
+    name: String,
+    owned: bool,
+    icon: Option<PathBuf>,
 }
 
 fn build_card(
-    champion: String,
-    label: String,
-    starting: Vec<(String, bool)>,
-    core: Vec<(String, bool)>,
-    extras: BuildCardExtras,
+    model: BuildModel,
+    progress: Option<yumyum_core::BuildProgress>,
+    next_icon: Option<PathBuf>,
     opacity: f32,
     preview: bool,
+    s: f32,
 ) -> gpui::AnyElement {
-    let BuildCardExtras {
-        progress,
-        skill,
-        benchmark,
-    } = extras;
     let highlight = progress
         .as_ref()
         .map(|progress| progress.highlight)
         .unwrap_or(BuildRowHighlight::Starting);
     let next = progress.and_then(|progress| progress.next_buy);
+    let next_glyph = next.as_ref().map(|advice| ItemGlyph {
+        name: advice.item_name.clone(),
+        owned: false,
+        icon: next_icon,
+    });
 
-    hud_shell(opacity)
+    hud_card(opacity, s)
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(6. * s))
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(t(format!("{champion} · {label}"))),
+                        .min_w(px(0.))
+                        .flex_1()
+                        .text_size(px(12. * s))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(t(format!("{} · {}", model.champion, model.label))),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::gold_accent())
+                        .text_size(px(10. * s))
+                        .text_color(theme::text_muted())
                         .child(t(highlight_label(highlight))),
                 )
                 .when(preview, |row| {
-                    row.child(div().text_xs().child(t("PREVIEW")))
+                    row.child(
+                        div()
+                            .text_size(px(10. * s))
+                            .text_color(theme::text_muted())
+                            .child(t("Preview")),
+                    )
                 }),
         )
-        .child(item_strip(
+        .child(icon_block(
             "Starting",
-            &starting,
+            &model.starting,
             highlight == BuildRowHighlight::Starting,
+            false,
+            s,
         ))
-        .child(item_strip(
+        .child(icon_block(
             "Core",
-            &core,
+            &model.core,
             highlight != BuildRowHighlight::Starting,
+            true,
+            s,
         ))
-        .child(match next {
-            Some(advice) if advice.affordable_now => div()
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(999.))
-                .bg(theme::green_win())
-                .text_color(theme::canvas())
-                .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .child(t(format!("BUY NOW  {}", advice.item_name))),
-            Some(advice) => div()
-                .text_xs()
-                .text_color(theme::text_primary())
-                .child(t(format!(
-                    "Next Buy  {} · {}g left",
-                    advice.item_name, advice.gold_needed_from_pocket
-                ))),
-            None => div()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .child(t("Build complete")),
-        })
-        .when(skill.is_some() || benchmark.is_some(), |shell| {
-            shell.child(advisor_pills(skill.as_ref(), benchmark.as_ref()))
-        })
+        .child(icon_block(
+            "Situational",
+            &model.situational,
+            matches!(
+                highlight,
+                BuildRowHighlight::FourthAndFifth | BuildRowHighlight::FifthAndSixth
+            ),
+            false,
+            s,
+        ))
+        .child(next_buy_row(next.as_ref(), next_glyph, s))
         .into_any_element()
 }
 
@@ -555,145 +751,370 @@ fn tiny_share_bar(s: f32, share: f32) -> gpui::Div {
         .child(div().h_full().flex_grow(((1.0 - share) * 100.0).max(0.01)))
 }
 
-fn advisor_pills(
-    skill: Option<&SkillAndTrinketAdvice>,
-    benchmark: Option<&LiveBenchmark>,
-) -> gpui::AnyElement {
+fn hud_card(opacity: f32, s: f32) -> gpui::Div {
+    div()
+        .size_full()
+        .px(px(10. * s))
+        .py(px(8. * s))
+        .flex()
+        .flex_col()
+        .gap(px(6. * s))
+        .rounded(px((10. * s).max(8.)))
+        .bg(theme::overlay_fill(opacity))
+        .border_1()
+        .border_color(theme::border())
+        .text_color(theme::text_primary())
+}
+
+fn viewport_scale(window: &Window, base: f32) -> f32 {
+    let width = f32::from(window.viewport_size().width).max(1.0);
+    (width / base).clamp(0.5, 3.0)
+}
+
+fn icon_block(title: &str, items: &[ItemGlyph], active: bool, chevrons: bool, s: f32) -> gpui::Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .when_some(skill, |column, advice| column.child(skill_row(advice)))
-        .when_some(benchmark, |column, bench| {
-            column.child(benchmark_strip(bench))
-        })
-        .into_any_element()
-}
-
-fn skill_row(advice: &SkillAndTrinketAdvice) -> gpui::Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.))
-        .child(skill_pill(advice))
-        .when_some(advice.trinket.as_ref(), |row, hint| {
-            row.child(trinket_pill(hint))
-        })
-}
-
-fn skill_pill(advice: &SkillAndTrinketAdvice) -> gpui::AnyElement {
-    match advice.next_skill {
-        Some(skill) if advice.level_up_now => div()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded(px(999.))
-            .bg(theme::primary())
-            .text_color(theme::primary_fg())
-            .text_xs()
-            .font_weight(gpui::FontWeight::BOLD)
-            .child(t(format!("LEVEL UP {skill}")))
-            .into_any_element(),
-        Some(skill) => div()
-            .text_xs()
-            .text_color(theme::text_muted())
-            .child(t(format!("Next: {skill}")))
-            .into_any_element(),
-        None => div()
-            .text_xs()
-            .text_color(theme::text_muted())
-            .child(t("Skills maxed"))
-            .into_any_element(),
-    }
-}
-
-fn trinket_pill(hint: &TrinketSwapHint) -> gpui::AnyElement {
-    div()
-        .px(px(8.))
-        .py(px(2.))
-        .rounded(px(999.))
-        .bg(theme::secondary())
-        .border_1()
-        .border_color(theme::border())
-        .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme::text_primary())
-        .child(t(format!("Swap to {}", hint.suggested_name)))
-        .into_any_element()
-}
-
-fn benchmark_strip(bench: &LiveBenchmark) -> gpui::AnyElement {
-    let vs = if bench.comparing_opponent {
-        bench.opponent_champion.as_deref().unwrap_or("lane")
-    } else {
-        "role"
-    };
-    let line = format!(
-        "CS/m {} ({} vs {vs}) · GPM {:.0} · KP {} · Vis {}/m",
-        format_one_decimal(bench.cs_per_min),
-        format_signed_one(bench.cs_per_min_delta),
-        bench.gold_per_min,
-        format_percent(bench.kill_participation),
-        format_one_decimal(bench.vision_per_min),
-    );
-    div()
-        .text_xs()
-        .text_color(theme::text_primary())
-        .truncate()
-        .child(t(line))
-        .into_any_element()
-}
-
-fn item_strip(title: &str, items: &[(String, bool)], active: bool) -> gpui::Div {
-    let line = if items.is_empty() {
-        "—".to_string()
-    } else {
-        items
-            .iter()
-            .map(|(name, owned)| {
-                if *owned {
-                    format!("✓ {name}")
-                } else {
-                    name.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ·  ")
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .text_xs()
-        .text_color(if active {
-            theme::text_primary()
-        } else {
-            theme::text_muted()
-        })
+        .gap(px(3. * s))
         .child(
             div()
-                .w(px(64.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(t(title)),
-        )
-        .child(
-            div()
-                .text_color(if items.iter().any(|(_, owned)| *owned) {
-                    theme::green_win()
-                } else if active {
+                .text_size(px(10. * s))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if active {
                     theme::text_primary()
                 } else {
                     theme::text_muted()
                 })
-                .child(t(line)),
+                .child(t(title)),
         )
+        .child(icon_sequence(items, chevrons, s))
+}
+
+fn icon_sequence(items: &[ItemGlyph], chevrons: bool, s: f32) -> gpui::Div {
+    let mut row = div().flex().items_center().gap(px(4. * s));
+    if items.is_empty() {
+        return row.child(
+            div()
+                .text_size(px(11. * s))
+                .text_color(theme::text_muted())
+                .child(t("—")),
+        );
+    }
+    for (index, item) in items.iter().enumerate() {
+        if chevrons && index > 0 {
+            row = row.child(
+                div()
+                    .text_size(px(14. * s))
+                    .text_color(theme::text_muted())
+                    .child(t("›")),
+            );
+        }
+        row = row.child(item_glyph(item, 26. * s));
+    }
+    row
+}
+
+fn item_glyph(item: &ItemGlyph, size: f32) -> gpui::Div {
+    let radius = (size * 0.18).max(3.0);
+    let mut tile = div()
+        .w(px(size))
+        .h(px(size))
+        .rounded(px(radius))
+        .overflow_hidden()
+        .flex_shrink_0()
+        .bg(theme::secondary())
+        .border_1()
+        .border_color(if item.owned {
+            theme::green_win()
+        } else {
+            theme::image_outline()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(item.owned, |tile| tile.opacity(0.48));
+    if let Some(path) = &item.icon {
+        tile = tile.child(img(path.clone()).size_full().object_fit(ObjectFit::Cover));
+    } else {
+        let mark = item
+            .name
+            .chars()
+            .find(|ch| ch.is_ascii_alphanumeric())
+            .unwrap_or('?')
+            .to_ascii_uppercase();
+        tile = tile.child(
+            div()
+                .text_size(px((size * 0.42).clamp(9., 16.)))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::text_muted())
+                .child(t(mark.to_string())),
+        );
+    }
+    tile
+}
+
+fn next_buy_row(
+    advice: Option<&yumyum_core::NextBuyAdvice>,
+    glyph: Option<ItemGlyph>,
+    s: f32,
+) -> gpui::Div {
+    let row = div().flex().items_center().gap(px(8. * s));
+    match (advice, glyph) {
+        (Some(advice), Some(glyph)) if advice.affordable_now => {
+            row.child(item_glyph(&glyph, 28. * s)).child(
+                div()
+                    .px(px(8. * s))
+                    .py(px(3. * s))
+                    .rounded(px(999.))
+                    .bg(theme::green_win())
+                    .text_color(theme::canvas())
+                    .text_size(px(11. * s))
+                    .font_weight(FontWeight::BOLD)
+                    .child(t("Buy now")),
+            )
+        }
+        (Some(advice), Some(glyph)) => row.child(item_glyph(&glyph, 28. * s)).child(
+            div()
+                .text_size(px(12. * s))
+                .font_family(theme::mono())
+                .child(t(format!("{}g left", advice.gold_needed_from_pocket))),
+        ),
+        _ => row.child(
+            div()
+                .text_size(px(11. * s))
+                .text_color(theme::text_muted())
+                .child(t("Build complete")),
+        ),
+    }
+}
+
+fn skill_column(s: f32, slot: char, active: bool, preview: bool) -> gpui::Div {
+    let show_frame = active || preview;
+    div()
+        .w(px(SKILL_SLOT * s))
+        .h_full()
+        .flex()
+        .flex_col()
+        .justify_end()
+        .gap(px(2. * s))
+        .child(if active {
+            div()
+                .h(px((SKILL_BADGE * s - 2. * s).max(12.)))
+                .px(px(4. * s))
+                .rounded(px(999.))
+                .bg(theme::primary())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11. * s))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::primary_fg())
+                .child(t(format!("▲ {slot}")))
+        } else {
+            div().h(px((SKILL_BADGE * s - 2. * s).max(12.)))
+        })
+        .child(
+            div()
+                .w_full()
+                .h(px(SKILL_SLOT * s))
+                .rounded(px(6. * s))
+                .when(active, |frame| frame.border_2().border_color(theme::ring()))
+                .when(!active && show_frame, |frame| {
+                    frame
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::palette().ring, 0.55))
+                }),
+        )
+}
+
+fn benchmark_body(bench: &LiveBenchmark, portrait: Option<PathBuf>, s: f32) -> gpui::Div {
+    let (pace_bg, pace_ink) = pace_style(&bench.pace_label);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6. * s))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6. * s))
+                .child(metric_badge("CS", s))
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(13. * s))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t(format!("{}/m", format_one_decimal(bench.cs_per_min)))),
+                )
+                .when_some(portrait, |row, path| {
+                    row.child(round_portrait(path, 18. * s))
+                })
+                .child(
+                    div()
+                        .font_family(theme::mono())
+                        .text_size(px(12. * s))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(delta_ink(bench.cs_per_min_delta))
+                        .child(t(format_signed_one(bench.cs_per_min_delta))),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .px(px(7. * s))
+                        .py(px(2. * s))
+                        .rounded(px(999.))
+                        .bg(pace_bg)
+                        .text_size(px(11. * s))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pace_ink)
+                        .child(t(bench.pace_label.clone())),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(14. * s))
+                .child(metric_cell("GPM", format!("{:.0}", bench.gold_per_min), s))
+                .child(metric_cell(
+                    "KP",
+                    format_percent(bench.kill_participation),
+                    s,
+                ))
+                .child(metric_cell(
+                    "Vis",
+                    format!("{}/m", format_one_decimal(bench.vision_per_min)),
+                    s,
+                )),
+        )
+}
+
+fn metric_badge(label: &str, s: f32) -> gpui::Div {
+    div()
+        .px(px(5. * s))
+        .py(px(2. * s))
+        .rounded(px(4. * s))
+        .bg(theme::secondary())
+        .text_size(px(10. * s))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::text_primary())
+        .child(t(label.to_string()))
+}
+
+fn metric_cell(label: &str, value: String, s: f32) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4. * s))
+        .child(
+            div()
+                .text_size(px(10. * s))
+                .text_color(theme::text_muted())
+                .child(t(label.to_string())),
+        )
+        .child(
+            div()
+                .font_family(theme::mono())
+                .text_size(px(12. * s))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(t(value)),
+        )
+}
+
+fn round_portrait(path: PathBuf, size: f32) -> gpui::Div {
+    div()
+        .w(px(size))
+        .h(px(size))
+        .rounded(px(999.))
+        .overflow_hidden()
+        .flex_shrink_0()
+        .bg(theme::secondary())
+        .border_1()
+        .border_color(theme::image_outline())
+        .child(img(path).size_full().object_fit(ObjectFit::Cover))
+}
+
+fn pace_style(label: &str) -> (Rgba, Rgba) {
+    match label {
+        "Ahead" => (
+            theme::with_alpha(theme::palette().positive, 0.18),
+            theme::green_win(),
+        ),
+        "Behind" => (
+            theme::with_alpha(theme::palette().destructive, 0.16),
+            theme::red_chaos(),
+        ),
+        _ => (theme::secondary(), theme::text_muted()),
+    }
+}
+
+fn delta_ink(value: f32) -> Rgba {
+    let sign = if !value.is_finite() || value.abs() < 0.05 {
+        0
+    } else if value > 0.0 {
+        1
+    } else {
+        -1
+    };
+    theme::signed_delta_color(sign)
+}
+
+pub(crate) fn trinket_headline(name: &str) -> String {
+    let short = if name.contains("Farsight") {
+        "Farsight"
+    } else if name.trim().is_empty() {
+        "trinket"
+    } else {
+        name
+    };
+    format!("Swap to {short}")
+}
+
+pub(crate) fn trinket_reason_line(reason: &str) -> &'static str {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("quest") {
+        "Quest done"
+    } else if lower.contains("level 9") {
+        "Lv 9+ vision"
+    } else if lower.contains("level 6") {
+        "Lv 6+ vision"
+    } else if lower.contains("10:00") || lower.contains("past 10") {
+        "Past 10:00"
+    } else if lower.contains("8:00") || lower.contains("past 8") {
+        "Past 8:00"
+    } else {
+        "Vision"
+    }
 }
 
 fn highlight_label(highlight: BuildRowHighlight) -> &'static str {
     match highlight {
         BuildRowHighlight::Starting => "Starting",
-        BuildRowHighlight::CoreAndFourth => "Core + 4th",
-        BuildRowHighlight::FourthAndFifth => "4th + 5th",
-        BuildRowHighlight::FifthAndSixth => "5th + 6th",
+        BuildRowHighlight::CoreAndFourth => "Core",
+        BuildRowHighlight::FourthAndFifth => "Situational",
+        BuildRowHighlight::FifthAndSixth => "Situational",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{trinket_headline, trinket_reason_line};
+
+    #[test]
+    fn trinket_copy_stays_short() {
+        assert_eq!(trinket_headline("Oracle Lens"), "Swap to Oracle Lens");
+        assert_eq!(trinket_headline("Farsight Alteration"), "Swap to Farsight");
+        assert_eq!(
+            trinket_reason_line("Level 9. Swap to Farsight Alteration."),
+            "Lv 9+ vision"
+        );
+        assert_eq!(
+            trinket_reason_line("Support quest is done. Swap to Oracle Lens."),
+            "Quest done"
+        );
+        assert_eq!(
+            trinket_reason_line("Jungle at level 6. Swap to Oracle Lens."),
+            "Lv 6+ vision"
+        );
     }
 }

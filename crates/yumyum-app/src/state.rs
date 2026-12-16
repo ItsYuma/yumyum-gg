@@ -353,6 +353,9 @@ pub(crate) struct OverlayPlan {
     pub anchor: Option<LeagueWindowRect>,
     pub gold_show: bool,
     pub build_show: bool,
+    pub skill_show: bool,
+    pub trinket_show: bool,
+    pub benchmark_show: bool,
 }
 
 enum Change {
@@ -488,6 +491,9 @@ pub(crate) struct AppState {
 
     pub gold_overlay_visible: bool,
     pub build_overlay_visible: bool,
+    pub benchmark_overlay_visible: bool,
+    pub skill_overlay_visible: bool,
+    pub trinket_overlay_visible: bool,
     pub tab_held: bool,
     pub league_window_rect: Option<LeagueWindowRect>,
     pub overlay_repaint_count: u64,
@@ -506,6 +512,7 @@ pub(crate) struct AppState {
     profile_request: u64,
     scouting_request: u64,
     build_request: u64,
+    live_build_fetch_key: Option<(u32, Role)>,
     tier_list_request: u64,
     builds_matchup_request: u64,
     last_auto_import_key: Option<String>,
@@ -654,6 +661,9 @@ impl AppState {
             builds_matchup_error: None,
             gold_overlay_visible: false,
             build_overlay_visible: false,
+            benchmark_overlay_visible: false,
+            skill_overlay_visible: false,
+            trinket_overlay_visible: false,
             tab_held: false,
             league_window_rect: None,
             overlay_repaint_count: 0,
@@ -670,6 +680,7 @@ impl AppState {
             profile_request: 0,
             scouting_request: 0,
             build_request: 0,
+            live_build_fetch_key: None,
             tier_list_request: 0,
             builds_matchup_request: 0,
             last_auto_import_key: None,
@@ -761,21 +772,18 @@ impl AppState {
     }
 
     pub fn hold_tab_sampling(&self) -> bool {
-        if !self.config.overlays_enabled {
-            return false;
-        }
-        let gold =
-            self.config.gold_diff_enabled && self.config.gold_diff_mode == OverlayDisplayMode::Hold;
-        let build = self.config.build_overlay_enabled
-            && self.config.build_overlay_mode == OverlayDisplayMode::Hold;
-        gold || build
+        hold_tab_wanted(&self.config)
     }
 
     pub fn overlay_plan(&self) -> OverlayPlan {
         let anchor = self.overlay_anchor();
+        let placed = anchor.is_some();
         OverlayPlan {
-            gold_show: self.gold_overlay_visible && anchor.is_some(),
-            build_show: self.build_overlay_visible && anchor.is_some(),
+            gold_show: self.gold_overlay_visible && placed,
+            build_show: self.build_overlay_visible && placed,
+            skill_show: self.skill_overlay_visible && placed,
+            trinket_show: self.trinket_overlay_visible && placed,
+            benchmark_show: self.benchmark_overlay_visible && placed,
             anchor,
         }
     }
@@ -1718,11 +1726,46 @@ impl AppState {
         self.finish(Change::Overlay, cx);
     }
 
-    pub fn set_skill_trinket_overlay(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.config.show_skill_trinket_overlay = enabled;
+    pub fn set_benchmark_mode(&mut self, mode: OverlayDisplayMode, cx: &mut Context<Self>) {
+        self.config.benchmark_overlay_mode = mode;
         let saved = self.persist_config();
         self.note_settings(saved);
         self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_skill_overlay_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.skill_overlay_enabled = enabled;
+        self.sync_legacy_skill_flag();
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_skill_mode(&mut self, mode: OverlayDisplayMode, cx: &mut Context<Self>) {
+        self.config.skill_overlay_mode = mode;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_trinket_overlay_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.trinket_overlay_enabled = enabled;
+        self.sync_legacy_skill_flag();
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn set_trinket_mode(&mut self, mode: OverlayDisplayMode, cx: &mut Context<Self>) {
+        self.config.trinket_overlay_mode = mode;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    fn sync_legacy_skill_flag(&mut self) {
+        self.config.show_skill_trinket_overlay =
+            self.config.skill_overlay_enabled || self.config.trinket_overlay_enabled;
     }
 
     pub fn set_gold_mode(&mut self, mode: OverlayDisplayMode, cx: &mut Context<Self>) {
@@ -1734,6 +1777,37 @@ impl AppState {
 
     pub fn set_build_mode(&mut self, mode: OverlayDisplayMode, cx: &mut Context<Self>) {
         self.config.build_overlay_mode = mode;
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn nudge_skill_bar_x(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.config.skill_bar_offset_x = (self.config.skill_bar_offset_x + delta).clamp(-400, 400);
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn nudge_skill_bar_y(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.config.skill_bar_offset_y = (self.config.skill_bar_offset_y + delta).clamp(-400, 400);
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn nudge_skill_bar_scale(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.config.skill_bar_scale = (self.config.skill_bar_scale + delta).clamp(0.60, 1.80);
+        let saved = self.persist_config();
+        self.note_settings(saved);
+        self.finish(Change::Overlay, cx);
+    }
+
+    pub fn reset_skill_bar_calibration(&mut self, cx: &mut Context<Self>) {
+        let defaults = AppConfig::default();
+        self.config.skill_bar_offset_x = defaults.skill_bar_offset_x;
+        self.config.skill_bar_offset_y = defaults.skill_bar_offset_y;
+        self.config.skill_bar_scale = defaults.skill_bar_scale;
         let saved = self.persist_config();
         self.note_settings(saved);
         self.finish(Change::Overlay, cx);
@@ -2851,7 +2925,13 @@ impl AppState {
                 Change::Overlay
             }
             AppRuntimeEvent::LiveGameUpdated { state, gold_diff } => {
+                if self.using_preview_samples {
+                    self.available_builds.clear();
+                    self.selected_build_idx = 0;
+                    self.live_build_fetch_key = None;
+                }
                 self.using_preview_samples = false;
+                self.maybe_queue_live_build(&state);
                 self.live_state = Some(state);
                 self.gold_diff = gold_diff;
                 self.recompute_build_progress();
@@ -3194,6 +3274,9 @@ impl AppState {
         self.recompute_gold();
         self.recompute_build_progress();
         self.recompute_live_intel();
+        if let Some(state) = self.live_state.clone() {
+            self.maybe_queue_live_build(&state);
+        }
         if self.session_active() {
             Change::Overlay
         } else {
@@ -4053,8 +4136,9 @@ impl AppState {
     }
 
     fn refresh_overlay_flags(&mut self) {
-        let in_foreground = self.preview_overlay_mode || self.league_is_foreground();
-        let effective_tab = self.tab_held || self.preview_overlay_mode;
+        let preview = self.preview_overlay_mode;
+        let in_foreground = preview || self.league_is_foreground();
+        let effective_tab = self.tab_held || preview;
         let session = self.session_active() && in_foreground;
         self.gold_overlay_visible = overlay_should_show(
             self.config.overlays_enabled,
@@ -4072,10 +4156,46 @@ impl AppState {
             effective_tab,
             session,
         );
+        let gate = |feature_enabled, mode| OverlayGate {
+            overlays_enabled: self.config.overlays_enabled,
+            feature_enabled,
+            mode,
+            tab_held: self.tab_held,
+            session_active: session,
+            preview,
+        };
+        self.benchmark_overlay_visible = gate(
+            self.config.show_live_benchmark_overlay,
+            self.config.benchmark_overlay_mode,
+        )
+        .visible();
+        let level_up = self
+            .live_skill_trinket
+            .as_ref()
+            .is_some_and(|advice| advice.level_up_now);
+        self.skill_overlay_visible = gate(
+            self.config.skill_overlay_enabled,
+            self.config.skill_overlay_mode,
+        )
+        .skill(level_up);
+        let has_trinket = self
+            .live_skill_trinket
+            .as_ref()
+            .is_some_and(|advice| advice.trinket.is_some());
+        self.trinket_overlay_visible = gate(
+            self.config.trinket_overlay_enabled,
+            self.config.trinket_overlay_mode,
+        )
+        .trinket(has_trinket);
     }
 
     fn bump_overlay_repaint(&mut self) {
-        if self.gold_overlay_visible || self.build_overlay_visible {
+        if self.gold_overlay_visible
+            || self.build_overlay_visible
+            || self.benchmark_overlay_visible
+            || self.skill_overlay_visible
+            || self.trinket_overlay_visible
+        {
             self.overlay_repaint_count = self.overlay_repaint_count.saturating_add(1);
         }
     }
@@ -4125,6 +4245,7 @@ impl AppState {
         self.live_benchmark = None;
         self.live_skill_trinket = None;
         self.live_win_prob = None;
+        self.live_build_fetch_key = None;
         if preview {
             self.draft_win_prob_for_match = None;
         }
@@ -4141,26 +4262,79 @@ impl AppState {
     }
 
     fn recompute_live_intel_with(&mut self, swaps: &[(usize, usize)]) {
-        let Some(state) = self.live_state.clone() else {
+        if let Some(state) = self.live_state.clone() {
+            let inventory = self.local_inventory_gold(&state);
+            self.live_benchmark = Some(live_benchmark(&state, swaps, inventory));
+            let build = self.available_builds.get(self.selected_build_idx);
+            self.live_skill_trinket = Some(skill_and_trinket_advice(&state, build));
+            let gold_diff = self
+                .gold_diff
+                .as_ref()
+                .map(|snapshot| snapshot.team_gold_diff)
+                .unwrap_or(0);
+            self.live_win_prob = Some(live_win_probability(live_win_input(
+                &state,
+                gold_diff,
+                self.draft_win_prob_for_match,
+            )));
+        } else {
             self.live_benchmark = None;
             self.live_skill_trinket = None;
             self.live_win_prob = None;
+        }
+        self.prefetch_overlay_icons();
+    }
+
+    fn maybe_queue_live_build(&mut self, state: &LiveGameState) {
+        let Some(player) = find_local_player(state) else {
             return;
         };
-        let inventory = self.local_inventory_gold(&state);
-        self.live_benchmark = Some(live_benchmark(&state, swaps, inventory));
+        let champion_id = {
+            let catalog = self
+                .champ_catalog
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            catalog.find_id_loose(&player.champion_name)
+        };
+        let Some((champion_id, role)) = live_build_fetch_request(
+            self.available_builds.is_empty(),
+            self.live_build_fetch_key,
+            champion_id,
+            player.position,
+        ) else {
+            return;
+        };
+        self.live_build_fetch_key = Some((champion_id, role));
+        self.queue_build_fetch(champion_id, role, None);
+    }
+
+    fn prefetch_overlay_icons(&self) {
         let build = self.available_builds.get(self.selected_build_idx);
-        self.live_skill_trinket = Some(skill_and_trinket_advice(&state, build));
-        let gold_diff = self
-            .gold_diff
+        let suggested = self.live_skill_trinket.as_ref().and_then(|advice| {
+            advice
+                .trinket
+                .as_ref()
+                .map(|hint| hint.suggested_trinket_id)
+        });
+        let mut keys: Vec<IconKey> = overlay_prefetch_item_ids(build, suggested)
+            .into_iter()
+            .map(IconKey::Item)
+            .collect();
+        if let Some(name) = self
+            .live_benchmark
             .as_ref()
-            .map(|snapshot| snapshot.team_gold_diff)
-            .unwrap_or(0);
-        self.live_win_prob = Some(live_win_probability(live_win_input(
-            &state,
-            gold_diff,
-            self.draft_win_prob_for_match,
-        )));
+            .and_then(|bench| bench.opponent_champion.clone())
+        {
+            let catalog = self
+                .champ_catalog
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(key) = resolve_champion_key(&catalog, 0, &name) {
+                keys.push(IconKey::Champion(key));
+            }
+        }
+        self.icons
+            .ensure_batch(keys, &self.ddragon_patch, &self.rt, self.ui_tx.clone());
     }
 
     fn local_inventory_gold(&self, state: &LiveGameState) -> u32 {
@@ -4341,14 +4515,12 @@ pub(crate) fn scouting_seat_for_profile(
         .find(|player| riot_ids_match(&player.riot_id, profile))
     {
         (player, "Blue")
-    } else if let Some(player) = scouting
-        .team_chaos
-        .iter()
-        .find(|player| riot_ids_match(&player.riot_id, profile))
-    {
-        (player, "Red")
     } else {
-        return None;
+        let player = scouting
+            .team_chaos
+            .iter()
+            .find(|player| riot_ids_match(&player.riot_id, profile))?;
+        (player, "Red")
     };
     if player.is_anonymous {
         return None;
@@ -5135,6 +5307,110 @@ pub(crate) fn should_restore_main(phase: GameflowPhase) -> bool {
     matches!(phase, GameflowPhase::EndOfGame | GameflowPhase::None)
 }
 
+pub(crate) fn hold_tab_wanted(config: &AppConfig) -> bool {
+    if !config.overlays_enabled {
+        return false;
+    }
+    let hold =
+        |enabled: bool, mode: OverlayDisplayMode| enabled && mode == OverlayDisplayMode::Hold;
+    hold(config.gold_diff_enabled, config.gold_diff_mode)
+        || hold(config.build_overlay_enabled, config.build_overlay_mode)
+        || hold(
+            config.show_live_benchmark_overlay,
+            config.benchmark_overlay_mode,
+        )
+        || hold(config.skill_overlay_enabled, config.skill_overlay_mode)
+        || hold(config.trinket_overlay_enabled, config.trinket_overlay_mode)
+}
+
+#[derive(Clone, Copy)]
+struct OverlayGate {
+    overlays_enabled: bool,
+    feature_enabled: bool,
+    mode: OverlayDisplayMode,
+    tab_held: bool,
+    session_active: bool,
+    preview: bool,
+}
+
+impl OverlayGate {
+    fn base(self) -> bool {
+        overlay_should_show(
+            self.overlays_enabled,
+            self.feature_enabled,
+            self.mode,
+            true,
+            self.tab_held || self.preview,
+            self.session_active,
+        )
+    }
+
+    fn visible(self) -> bool {
+        self.base()
+    }
+
+    fn skill(self, level_up_now: bool) -> bool {
+        self.gated(level_up_now)
+    }
+
+    fn trinket(self, has_hint: bool) -> bool {
+        self.gated(has_hint)
+    }
+
+    fn gated(self, content_ready: bool) -> bool {
+        if !self.base() {
+            return false;
+        }
+        match self.mode {
+            OverlayDisplayMode::Never => false,
+            OverlayDisplayMode::Hold => true,
+            OverlayDisplayMode::Always => content_ready || self.preview,
+        }
+    }
+}
+
+pub(crate) fn live_build_fetch_request(
+    builds_empty: bool,
+    fetched: Option<(u32, Role)>,
+    champion_id: Option<u32>,
+    role: Role,
+) -> Option<(u32, Role)> {
+    if !builds_empty {
+        return None;
+    }
+    let champion_id = champion_id.filter(|id| *id > 0)?;
+    let role = lane_or(role, Role::Mid);
+    let key = (champion_id, role);
+    if fetched == Some(key) {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+pub(crate) fn overlay_prefetch_item_ids(
+    build: Option<&ChampionBuild>,
+    suggested_trinket: Option<u32>,
+) -> Vec<u32> {
+    let mut ids = vec![3340, 3364, 3363];
+    if let Some(build) = build {
+        ids.extend(build.starting_items.iter().copied());
+        ids.extend(build.core_items.iter().copied());
+        for options in [
+            &build.fourth_options,
+            &build.fifth_options,
+            &build.sixth_options,
+        ] {
+            ids.extend(options.iter().map(|option| option.item_id));
+        }
+    }
+    if let Some(id) = suggested_trinket {
+        ids.push(id);
+    }
+    ids.retain(|id| *id > 0);
+    ids
+}
+
 pub(crate) fn overlay_should_show(
     overlays_enabled: bool,
     feature_enabled: bool,
@@ -5347,6 +5623,7 @@ async fn run_import(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_item(
     id: u32,
     name: &str,
@@ -5454,6 +5731,7 @@ pub(crate) fn preview_item_catalog() -> ItemCatalog {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_player(
     riot_id: &str,
     champion: &str,
@@ -5810,6 +6088,93 @@ mod tests {
         let defaults = AppConfig::default();
         assert_eq!(defaults.gold_diff_mode, OverlayDisplayMode::Hold);
         assert_eq!(defaults.build_overlay_mode, OverlayDisplayMode::Hold);
+        assert_eq!(defaults.benchmark_overlay_mode, OverlayDisplayMode::Always);
+        assert_eq!(defaults.skill_overlay_mode, OverlayDisplayMode::Always);
+        assert_eq!(defaults.trinket_overlay_mode, OverlayDisplayMode::Always);
+        assert!(defaults.skill_overlay_enabled);
+        assert!(defaults.trinket_overlay_enabled);
+        assert_eq!(defaults.skill_bar_scale, 1.0);
+    }
+
+    #[test]
+    fn skill_trinket_and_benchmark_overlays_have_separate_visibility() {
+        let mut gate = OverlayGate {
+            overlays_enabled: true,
+            feature_enabled: true,
+            mode: OverlayDisplayMode::Always,
+            tab_held: false,
+            session_active: true,
+            preview: false,
+        };
+        assert!(!gate.skill(false));
+        assert!(gate.skill(true));
+        assert!(!gate.trinket(false));
+        assert!(gate.trinket(true));
+        assert!(gate.visible());
+
+        gate.mode = OverlayDisplayMode::Hold;
+        assert!(!gate.skill(true));
+        gate.tab_held = true;
+        assert!(gate.skill(false));
+        assert!(gate.trinket(false));
+        assert!(gate.visible());
+
+        gate.tab_held = false;
+        gate.preview = true;
+        gate.mode = OverlayDisplayMode::Always;
+        assert!(gate.skill(false));
+        assert!(gate.trinket(false));
+
+        gate.preview = false;
+        gate.feature_enabled = false;
+        gate.tab_held = true;
+        gate.mode = OverlayDisplayMode::Always;
+        assert!(!gate.skill(true));
+        assert!(!gate.visible());
+
+        gate.feature_enabled = true;
+        gate.session_active = false;
+        assert!(!gate.visible());
+
+        gate.session_active = true;
+        gate.mode = OverlayDisplayMode::Never;
+        assert!(!gate.skill(true));
+        assert!(!gate.trinket(true));
+        assert!(!gate.visible());
+    }
+
+    #[test]
+    fn mid_game_build_fetch_runs_once_when_no_build_is_loaded() {
+        assert_eq!(
+            live_build_fetch_request(true, None, Some(222), Role::Adc),
+            Some((222, Role::Adc))
+        );
+        assert_eq!(
+            live_build_fetch_request(true, Some((222, Role::Adc)), Some(222), Role::Adc),
+            None
+        );
+        assert_eq!(
+            live_build_fetch_request(false, None, Some(222), Role::Adc),
+            None
+        );
+        assert_eq!(live_build_fetch_request(true, None, None, Role::Mid), None);
+        assert_eq!(
+            live_build_fetch_request(true, None, Some(103), Role::None),
+            Some((103, Role::Mid))
+        );
+        assert_eq!(
+            live_build_fetch_request(true, None, Some(0), Role::Mid),
+            None
+        );
+    }
+
+    #[test]
+    fn overlay_icon_prefetch_includes_build_slots_and_trinkets() {
+        let build = preview_build();
+        let ids = overlay_prefetch_item_ids(Some(&build), Some(3364));
+        for id in [1055, 2003, 3031, 6672, 3089, 3340, 3363, 3364] {
+            assert!(ids.contains(&id), "missing {id}");
+        }
     }
 
     #[test]

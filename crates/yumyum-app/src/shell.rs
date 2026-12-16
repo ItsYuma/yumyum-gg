@@ -1,13 +1,13 @@
 //! Desktop window lifecycle.
 //!
-//! The main window is a normal GPUI surface. The two overlays are borderless
+//! The main window is a normal GPUI surface. The overlay windows are borderless
 //! popups: click-through, non-activating, and repositioned only when the League
-//! window rect changes. Entering a match drops the main window so its GPU
-//! surface goes away; End of Game, a return to idle, or Ctrl+Shift+Y brings it back.
+//! window rect or HUD calibration changes. Entering a match drops the main window
+//! so its GPU surface goes away; End of Game, a return to idle, or Ctrl+Shift+Y
+//! brings it back.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use gpui::{
     App, Bounds, Context, Entity, Global, Point, Subscription, Window, WindowBackgroundAppearance,
@@ -20,10 +20,13 @@ use yumyum_win32::{
     set_overlay_visible,
 };
 
+use crate::overlay_layout::{OverlayCalibration, overlay_frames};
 use crate::state::{AppEvent, AppState, should_hibernate, should_restore_main};
 use crate::ui::{
-    BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH, BuildOverlayView, GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH,
-    GoldDiffOverlayView, MainWindowView,
+    BENCHMARK_OVERLAY_HEIGHT, BENCHMARK_OVERLAY_WIDTH, BUILD_OVERLAY_HEIGHT, BUILD_OVERLAY_WIDTH,
+    BenchmarkOverlayView, BuildOverlayView, GOLD_BASE_HEIGHT, GOLD_BASE_WIDTH, GoldDiffOverlayView,
+    MainWindowView, SKILL_OVERLAY_HEIGHT, SKILL_OVERLAY_WIDTH, SkillUpOverlayView,
+    TRINKET_OVERLAY_HEIGHT, TRINKET_OVERLAY_WIDTH, TrinketOverlayView,
 };
 
 struct ShellKeepAlive(Entity<AppShell>);
@@ -48,36 +51,36 @@ pub(crate) fn launch(args: LaunchArgs) {
     gpui_platform::application()
         .with_assets(crate::assets::Assets)
         .run(move |cx| {
-        cx.set_window_appearance(Some(gpui::WindowAppearance::Dark));
-        let mono_family = if cx
-            .text_system()
-            .all_font_names()
-            .iter()
-            .any(|name| name == "Cascadia Mono")
-        {
-            "Cascadia Mono"
-        } else {
-            "Consolas"
-        };
-        crate::theme::set_mono_font(mono_family);
-        let LaunchArgs {
-            deps,
-            events,
-            runtime_events,
-            platform,
-        } = args;
-        let state = cx.new(|_| AppState::new(deps));
-        let shell = cx.new({
-            let state = state.clone();
-            move |cx| AppShell::new(state, platform, events, runtime_events, cx)
+            cx.set_window_appearance(Some(gpui::WindowAppearance::Dark));
+            let mono_family = if cx
+                .text_system()
+                .all_font_names()
+                .iter()
+                .any(|name| name == "Cascadia Mono")
+            {
+                "Cascadia Mono"
+            } else {
+                "Consolas"
+            };
+            crate::theme::set_mono_font(mono_family);
+            let LaunchArgs {
+                deps,
+                events,
+                runtime_events,
+                platform,
+            } = args;
+            let state = cx.new(|_| AppState::new(deps));
+            let shell = cx.new({
+                let state = state.clone();
+                move |cx| AppShell::new(state, platform, events, runtime_events, cx)
+            });
+            state.update(cx, |app, cx| {
+                app.check_for_updates(true, cx);
+                app.boot_draft_matrix(cx);
+            });
+            cx.set_global(ShellKeepAlive(shell.clone()));
+            let _kept = cx.global::<ShellKeepAlive>().0.entity_id();
         });
-        state.update(cx, |app, cx| {
-            app.check_for_updates(true, cx);
-            app.boot_draft_matrix(cx);
-        });
-        cx.set_global(ShellKeepAlive(shell.clone()));
-        let _kept = cx.global::<ShellKeepAlive>().0.entity_id();
-    });
 }
 
 struct AppShell {
@@ -92,11 +95,15 @@ struct AppShell {
     suppress_quit: Arc<AtomicBool>,
     gold_hwnd: Arc<AtomicIsize>,
     build_hwnd: Arc<AtomicIsize>,
-    gold_scale: Arc<AtomicU32>,
-    build_scale: Arc<AtomicU32>,
+    skill_hwnd: Arc<AtomicIsize>,
+    trinket_hwnd: Arc<AtomicIsize>,
+    benchmark_hwnd: Arc<AtomicIsize>,
     rect_key: Option<RectKey>,
     gold_shown: bool,
     build_shown: bool,
+    skill_shown: bool,
+    trinket_shown: bool,
+    benchmark_shown: bool,
     opening_main: bool,
     want_main: bool,
     hibernated: bool,
@@ -117,9 +124,15 @@ struct RectKey {
     has_anchor: bool,
     gold_hwnd: isize,
     build_hwnd: isize,
+    skill_hwnd: isize,
+    trinket_hwnd: isize,
+    benchmark_hwnd: isize,
     scoreboard_scale_bits: u32,
     scoreboard_offset_x: i32,
     scoreboard_offset_y: i32,
+    skill_bar_offset_x: i32,
+    skill_bar_offset_y: i32,
+    skill_bar_scale_bits: u32,
 }
 
 impl AppShell {
@@ -143,11 +156,15 @@ impl AppShell {
             suppress_quit: Arc::new(AtomicBool::new(false)),
             gold_hwnd: Arc::new(AtomicIsize::new(0)),
             build_hwnd: Arc::new(AtomicIsize::new(0)),
-            gold_scale: Arc::new(AtomicU32::new(1f32.to_bits())),
-            build_scale: Arc::new(AtomicU32::new(1f32.to_bits())),
+            skill_hwnd: Arc::new(AtomicIsize::new(0)),
+            trinket_hwnd: Arc::new(AtomicIsize::new(0)),
+            benchmark_hwnd: Arc::new(AtomicIsize::new(0)),
             rect_key: None,
             gold_shown: false,
             build_shown: false,
+            skill_shown: false,
+            trinket_shown: false,
+            benchmark_shown: false,
             opening_main: false,
             want_main: false,
             hibernated: false,
@@ -316,24 +333,62 @@ impl AppShell {
     fn open_overlays(&mut self, cx: &mut Context<Self>) {
         let state = self.state.clone();
         let gold_hwnd = Arc::clone(&self.gold_hwnd);
-        let gold_scale = Arc::clone(&self.gold_scale);
         self.open_overlay_window(
             cx,
             overlay_options(px(80.), px(64.), GOLD_BASE_WIDTH, GOLD_BASE_HEIGHT),
             move |window, cx| {
-                capture_overlay_surface(window, &gold_hwnd, &gold_scale);
+                capture_overlay_hwnd(window, &gold_hwnd);
                 cx.new(|cx| GoldDiffOverlayView::new(state, cx))
             },
         );
         let state = self.state.clone();
         let build_hwnd = Arc::clone(&self.build_hwnd);
-        let build_scale = Arc::clone(&self.build_scale);
         self.open_overlay_window(
             cx,
             overlay_options(px(80.), px(16.), BUILD_OVERLAY_WIDTH, BUILD_OVERLAY_HEIGHT),
             move |window, cx| {
-                capture_overlay_surface(window, &build_hwnd, &build_scale);
+                capture_overlay_hwnd(window, &build_hwnd);
                 cx.new(|cx| BuildOverlayView::new(state, cx))
+            },
+        );
+        let state = self.state.clone();
+        let skill_hwnd = Arc::clone(&self.skill_hwnd);
+        self.open_overlay_window(
+            cx,
+            overlay_options(px(80.), px(16.), SKILL_OVERLAY_WIDTH, SKILL_OVERLAY_HEIGHT),
+            move |window, cx| {
+                capture_overlay_hwnd(window, &skill_hwnd);
+                cx.new(|cx| SkillUpOverlayView::new(state, cx))
+            },
+        );
+        let state = self.state.clone();
+        let trinket_hwnd = Arc::clone(&self.trinket_hwnd);
+        self.open_overlay_window(
+            cx,
+            overlay_options(
+                px(80.),
+                px(16.),
+                TRINKET_OVERLAY_WIDTH,
+                TRINKET_OVERLAY_HEIGHT,
+            ),
+            move |window, cx| {
+                capture_overlay_hwnd(window, &trinket_hwnd);
+                cx.new(|cx| TrinketOverlayView::new(state, cx))
+            },
+        );
+        let state = self.state.clone();
+        let benchmark_hwnd = Arc::clone(&self.benchmark_hwnd);
+        self.open_overlay_window(
+            cx,
+            overlay_options(
+                px(80.),
+                px(16.),
+                BENCHMARK_OVERLAY_WIDTH,
+                BENCHMARK_OVERLAY_HEIGHT,
+            ),
+            move |window, cx| {
+                capture_overlay_hwnd(window, &benchmark_hwnd);
+                cx.new(|cx| BenchmarkOverlayView::new(state, cx))
             },
         );
     }
@@ -347,21 +402,18 @@ impl AppShell {
         V: 'static + gpui::Render,
     {
         let opened = cx.open_window(options, build);
-        let gold_hwnd = Arc::clone(&self.gold_hwnd);
-        let build_hwnd = Arc::clone(&self.build_hwnd);
+        let hwnds = self.overlay_hwnds();
         cx.spawn(async move |this, async_cx| {
             if let Err(err) = opened.await {
                 tracing::error!("overlay window failed to open: {err:#}");
             }
             // Apply Win32 extended styles outside any `App` RefCell borrow so
             // synchronous `WM_MOVE`/`WM_SIZE`/`WM_PAINT` callbacks never collide.
-            let g = gold_hwnd.load(Ordering::Acquire);
-            if g != 0 {
-                apply_click_through_overlay_styles(g);
-            }
-            let b = build_hwnd.load(Ordering::Acquire);
-            if b != 0 {
-                apply_click_through_overlay_styles(b);
+            for slot in &hwnds {
+                let hwnd = slot.load(Ordering::Acquire);
+                if hwnd != 0 {
+                    apply_click_through_overlay_styles(hwnd);
+                }
             }
             this.update(async_cx, |shell, cx| shell.sync_overlays(cx))
                 .ok();
@@ -369,94 +421,117 @@ impl AppShell {
         .detach();
     }
 
+    fn overlay_hwnds(&self) -> Vec<Arc<AtomicIsize>> {
+        vec![
+            Arc::clone(&self.gold_hwnd),
+            Arc::clone(&self.build_hwnd),
+            Arc::clone(&self.skill_hwnd),
+            Arc::clone(&self.trinket_hwnd),
+            Arc::clone(&self.benchmark_hwnd),
+        ]
+    }
+
     fn sync_overlays(&mut self, cx: &mut Context<Self>) {
-        let (plan, scoreboard_scale, scoreboard_offset_x, scoreboard_offset_y) = {
+        let (plan, cal) = {
             let state = self.state.read(cx);
-            (
-                state.overlay_plan(),
-                state.config.scoreboard_scale,
-                state.config.scoreboard_offset_x,
-                state.config.scoreboard_offset_y,
-            )
+            let cal = OverlayCalibration {
+                scoreboard_scale: state.config.scoreboard_scale,
+                scoreboard_offset_x: state.config.scoreboard_offset_x,
+                scoreboard_offset_y: state.config.scoreboard_offset_y,
+                skill_bar_offset_x: state.config.skill_bar_offset_x,
+                skill_bar_offset_y: state.config.skill_bar_offset_y,
+                skill_bar_scale: state.config.skill_bar_scale,
+            };
+            (state.overlay_plan(), cal)
         };
         let gold_hwnd = self.gold_hwnd.load(Ordering::Acquire);
         let build_hwnd = self.build_hwnd.load(Ordering::Acquire);
+        let skill_hwnd = self.skill_hwnd.load(Ordering::Acquire);
+        let trinket_hwnd = self.trinket_hwnd.load(Ordering::Acquire);
+        let benchmark_hwnd = self.benchmark_hwnd.load(Ordering::Acquire);
         let key = rect_key(
             plan.anchor,
-            gold_hwnd,
-            build_hwnd,
-            scoreboard_scale,
-            scoreboard_offset_x,
-            scoreboard_offset_y,
+            [
+                gold_hwnd,
+                build_hwnd,
+                skill_hwnd,
+                trinket_hwnd,
+                benchmark_hwnd,
+            ],
+            &cal,
         );
         let mut ops: Vec<Win32OverlayOp> = Vec::new();
+        let frames = plan.anchor.map(|rect| overlay_frames(rect, &cal));
+        let surfaces = [
+            (gold_hwnd, plan.gold_show, frames.map(|frame| frame.gold)),
+            (build_hwnd, plan.build_show, frames.map(|frame| frame.build)),
+            (skill_hwnd, plan.skill_show, frames.map(|frame| frame.skill)),
+            (
+                trinket_hwnd,
+                plan.trinket_show,
+                frames.map(|frame| frame.trinket),
+            ),
+            (
+                benchmark_hwnd,
+                plan.benchmark_show,
+                frames.map(|frame| frame.benchmark),
+            ),
+        ];
+        let shown = [
+            self.gold_shown,
+            self.build_shown,
+            self.skill_shown,
+            self.trinket_shown,
+            self.benchmark_shown,
+        ];
         if self.rect_key != Some(key) {
             self.rect_key = Some(key);
-            match plan.anchor {
-                Some(rect) => {
-                    if gold_hwnd != 0 {
-                        let res_scale = (rect.height as f32 / 1080.0).max(0.5) * scoreboard_scale;
-                        let width = (GOLD_BASE_WIDTH * res_scale).round().max(320.0) as i32;
-                        let height = (GOLD_BASE_HEIGHT * res_scale).round().max(200.0) as i32;
-                        let x = rect.left + (rect.width - width) / 2 + scoreboard_offset_x;
-                        let y = rect.top
-                            + (rect.height as f32 * 0.245).round() as i32
-                            + scoreboard_offset_y;
-                        ops.push(Win32OverlayOp::SetRect {
-                            hwnd: gold_hwnd,
-                            x,
-                            y,
-                            width,
-                            height,
-                            visible: plan.gold_show,
-                        });
-                    }
-                    if build_hwnd != 0 {
-                        let width = physical(BUILD_OVERLAY_WIDTH, scale_of(&self.build_scale));
-                        let height = physical(BUILD_OVERLAY_HEIGHT, scale_of(&self.build_scale));
-                        let (x, y) = build_origin(rect, width, height);
-                        ops.push(Win32OverlayOp::SetRect {
-                            hwnd: build_hwnd,
-                            x,
-                            y,
-                            width,
-                            height,
-                            visible: plan.build_show,
-                        });
-                    }
+            for (hwnd, visible, frame) in surfaces {
+                if hwnd == 0 {
+                    continue;
                 }
-                None => {
-                    if gold_hwnd != 0 {
-                        ops.push(Win32OverlayOp::SetVisible {
-                            hwnd: gold_hwnd,
-                            visible: false,
-                        });
-                    }
-                    if build_hwnd != 0 {
-                        ops.push(Win32OverlayOp::SetVisible {
-                            hwnd: build_hwnd,
-                            visible: false,
-                        });
-                    }
+                match frame {
+                    Some(frame) => ops.push(Win32OverlayOp::SetRect {
+                        hwnd,
+                        x: frame.x,
+                        y: frame.y,
+                        width: frame.width,
+                        height: frame.height,
+                        visible,
+                    }),
+                    None => ops.push(Win32OverlayOp::SetVisible {
+                        hwnd,
+                        visible: false,
+                    }),
                 }
             }
-            self.gold_shown = plan.anchor.is_some() && plan.gold_show;
-            self.build_shown = plan.anchor.is_some() && plan.build_show;
+            let anchored = plan.anchor.is_some();
+            self.gold_shown = anchored && plan.gold_show;
+            self.build_shown = anchored && plan.build_show;
+            self.skill_shown = anchored && plan.skill_show;
+            self.trinket_shown = anchored && plan.trinket_show;
+            self.benchmark_shown = anchored && plan.benchmark_show;
         } else if plan.anchor.is_some() {
-            if self.gold_shown != plan.gold_show && gold_hwnd != 0 {
-                ops.push(Win32OverlayOp::SetVisible {
-                    hwnd: gold_hwnd,
-                    visible: plan.gold_show,
-                });
-                self.gold_shown = plan.gold_show;
+            let wants = [
+                plan.gold_show,
+                plan.build_show,
+                plan.skill_show,
+                plan.trinket_show,
+                plan.benchmark_show,
+            ];
+            for (index, (hwnd, _, _)) in surfaces.into_iter().enumerate() {
+                if shown[index] != wants[index] && hwnd != 0 {
+                    ops.push(Win32OverlayOp::SetVisible {
+                        hwnd,
+                        visible: wants[index],
+                    });
+                }
             }
-            if self.build_shown != plan.build_show && build_hwnd != 0 {
-                ops.push(Win32OverlayOp::SetVisible {
-                    hwnd: build_hwnd,
-                    visible: plan.build_show,
-                });
-                self.build_shown = plan.build_show;
-            }
+            self.gold_shown = plan.gold_show;
+            self.build_shown = plan.build_show;
+            self.skill_shown = plan.skill_show;
+            self.trinket_shown = plan.trinket_show;
+            self.benchmark_shown = plan.benchmark_show;
         }
         if !ops.is_empty() {
             // Execute Win32 SetWindowPos / ShowWindow outside any mutable `App`
@@ -496,21 +571,32 @@ impl Win32OverlayOp {
                 width,
                 height,
                 visible,
-            } => set_overlay_rect(hwnd, x, y, width, height, visible),
-            Self::SetVisible { hwnd, visible } => set_overlay_visible(hwnd, visible),
+            } => {
+                apply_click_through_overlay_styles(hwnd);
+                set_overlay_rect(hwnd, x, y, width, height, visible);
+            }
+            Self::SetVisible { hwnd, visible } => {
+                apply_click_through_overlay_styles(hwnd);
+                set_overlay_visible(hwnd, visible);
+            }
         }
     }
 }
 
 fn rect_key(
     anchor: Option<yumyum_core::LeagueWindowRect>,
-    gold_hwnd: isize,
-    build_hwnd: isize,
-    scoreboard_scale: f32,
-    scoreboard_offset_x: i32,
-    scoreboard_offset_y: i32,
+    hwnds: [isize; 5],
+    cal: &OverlayCalibration,
 ) -> RectKey {
-    let scoreboard_scale_bits = scoreboard_scale.to_bits();
+    let [
+        gold_hwnd,
+        build_hwnd,
+        skill_hwnd,
+        trinket_hwnd,
+        benchmark_hwnd,
+    ] = hwnds;
+    let scoreboard_scale_bits = cal.scoreboard_scale.to_bits();
+    let skill_bar_scale_bits = cal.skill_bar_scale.to_bits();
     match anchor {
         Some(rect) => RectKey {
             anchor_left: rect.left,
@@ -521,9 +607,15 @@ fn rect_key(
             has_anchor: true,
             gold_hwnd,
             build_hwnd,
+            skill_hwnd,
+            trinket_hwnd,
+            benchmark_hwnd,
             scoreboard_scale_bits,
-            scoreboard_offset_x,
-            scoreboard_offset_y,
+            scoreboard_offset_x: cal.scoreboard_offset_x,
+            scoreboard_offset_y: cal.scoreboard_offset_y,
+            skill_bar_offset_x: cal.skill_bar_offset_x,
+            skill_bar_offset_y: cal.skill_bar_offset_y,
+            skill_bar_scale_bits,
         },
         None => RectKey {
             anchor_left: 0,
@@ -534,9 +626,15 @@ fn rect_key(
             has_anchor: false,
             gold_hwnd,
             build_hwnd,
+            skill_hwnd,
+            trinket_hwnd,
+            benchmark_hwnd,
             scoreboard_scale_bits,
-            scoreboard_offset_x,
-            scoreboard_offset_y,
+            scoreboard_offset_x: cal.scoreboard_offset_x,
+            scoreboard_offset_y: cal.scoreboard_offset_y,
+            skill_bar_offset_x: cal.skill_bar_offset_x,
+            skill_bar_offset_y: cal.skill_bar_offset_y,
+            skill_bar_scale_bits,
         },
     }
 }
@@ -582,7 +680,9 @@ fn overlay_options(
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
-        inactive_frame_interval: Some(Duration::from_millis(250)),
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
+        thermal_frame_interval: None,
         ..WindowOptions::default()
     }
 }
@@ -598,33 +698,13 @@ fn bind_main_close(window: &mut Window, cx: &mut App, suppress: Arc<AtomicBool>)
     });
 }
 
-fn capture_overlay_surface(window: &Window, hwnd_slot: &AtomicIsize, scale_slot: &AtomicU32) {
+fn capture_overlay_hwnd(window: &Window, hwnd_slot: &AtomicIsize) {
     // `Window::window_handle` is GPUI's `AnyWindowHandle`. The Win32 HWND comes
     // from the `HasWindowHandle` impl on the same window.
-    scale_slot.store(window.scale_factor().to_bits(), Ordering::Release);
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
     if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-        let hwnd = win32.hwnd.get();
-        hwnd_slot.store(hwnd, Ordering::Release);
+        hwnd_slot.store(win32.hwnd.get(), Ordering::Release);
     }
-}
-
-fn scale_of(slot: &AtomicU32) -> f32 {
-    let value = f32::from_bits(slot.load(Ordering::Acquire));
-    if value.is_finite() && value >= 1.0 {
-        value
-    } else {
-        1.0
-    }
-}
-
-fn physical(logical: f32, scale: f32) -> i32 {
-    (logical * scale).round().max(1.0) as i32
-}
-
-fn build_origin(rect: yumyum_core::LeagueWindowRect, width: i32, _height: i32) -> (i32, i32) {
-    let x = rect.left + ((rect.width - width) / 2).max(12);
-    (x, rect.top + 14)
 }
